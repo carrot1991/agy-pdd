@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.3).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.4).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -3389,6 +3389,73 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
                 assert all(m == "Gemini Neon (Medium)" for _, m in p2_models_seen), p2_models_seen
             assert all("可行动改进建议" in p for p in p2_prompts_seen)
 
+    # 14g: recheck-light routes dual-session by inc_diff bytes (not cumulative baseline patch_bytes)
+    for inc_case in ("small-inc", "large-inc"):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            tid = f"20261223-perf14-recheck-bytes-{inc_case}"
+            _setup_perf_repo(ws, tid)
+            big_base = (
+                "def greet() -> str:\n    return 'big-r1'\nDATA = [\n"
+                + ("    'baseline_row_over_fifty_kilobytes_payload_data',\n" * 1150)
+                + "]\n"
+            )
+
+            class SeedBigP2Agent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text(big_base, encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        axis = "standards" if "Standards Reviewer" in self.role else "spec"
+                        return {
+                            "axis": axis,
+                            "passed": True,
+                            "p0_issues": [],
+                            "p1_issues": [],
+                            "p2_issues": (["minor polish"] if axis == "standards" else []),
+                            "markdown_report": "ok",
+                            "summary": "ok",
+                        }
+
+                    return _turn()
+
+            _, seed_logs = _exec_workflow({"task_id": tid, "skip_plan": True}, ws, SeedBigP2Agent)
+            assert any("mode=dual-session-parallel" in l for l in seed_logs), seed_logs
+
+            class RecheckBytesAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            if inc_case == "small-inc":
+                                (ws / "app.py").write_text(big_base + "# tiny p2 tweak\n", encoding="utf-8")
+                            else:
+                                extra = "".join(f"    'large_inc_diff_row_{i:04d}_padding_for_threshold',\n" for i in range(1200))
+                                (ws / "app.py").write_text(big_base + "EXTRA = [\n" + extra + "]\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        axis = "standards" if "Standards 轴" in prompt else "spec"
+                        return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                    return _turn()
+
+            _, r2_logs = _exec_workflow(
+                {"task_id": tid, "p2_fix_all": True, "commit_mode": "template", "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                ws,
+                RecheckBytesAgent,
+            )
+            routing_line = next((l for l in r2_logs if "[Review Routing]" in l), "")
+            assert "prefix=recheck-light" in routing_line and "total_patch_bytes=" in routing_line, routing_line
+            if inc_case == "small-inc":
+                assert "mode=single-session-two-turn" in routing_line, routing_line
+            else:
+                assert "mode=dual-session-parallel" in routing_line, routing_line
+
     # 14f (P1-3): Anchor & bounded read contracts present across all target docs & prompts
     plan_skill = (PLUGIN_ROOT / "skills" / "plan-handoff" / "SKILL.md").read_text(encoding="utf-8")
     impl_skill = (PLUGIN_ROOT / "skills" / "impl-handoff" / "SKILL.md").read_text(encoding="utf-8")
@@ -3403,7 +3470,8 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
     assert "< 270s" in proto_md and "50k" in proto_md and "18000" in proto_md
     assert "p2_reviewer_model" in agy_skill and "50000" in agy_skill and "270s" in agy_skill
     assert "p2_reviewer_model" in readme_text and "50000" in readme_text and "TTL<270s" in readme_text
-    assert "badge/Release-v2.1.3" in readme_text and "### v2.1.3" in readme_text
+    cur_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
+    assert f"badge/Release-v{cur_ver}" in readme_text and f"### v{cur_ver}" in readme_text
 
 
 def main() -> None:

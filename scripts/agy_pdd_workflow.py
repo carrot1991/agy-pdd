@@ -1,4 +1,4 @@
-"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.1.3).
+"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.1.4).
 
 Cache-First, Tier-Routed, Context-Budgeted Architecture:
   0. Deterministic Pre-Flight (0 Token):
@@ -1133,9 +1133,11 @@ def _capture_task_diff_bundle(ws: Path, initial_dirty: list[str]) -> dict:
     }
 
 
-def _compute_incremental_patch(prev_patch: str, curr_patch: str, max_chars: int = 16000) -> str:
+def _compute_incremental_patch_with_bytes(
+    prev_patch: str, curr_patch: str, max_chars: int = 16000
+) -> tuple[str, int]:
     if not prev_patch:
-        return curr_patch[:max_chars]
+        return curr_patch[:max_chars], len(curr_patch.encode("utf-8"))
     delta = "\n".join(
         difflib.unified_diff(
             prev_patch.splitlines(),
@@ -1147,10 +1149,15 @@ def _compute_incremental_patch(prev_patch: str, curr_patch: str, max_chars: int 
         )
     )
     if not delta.strip():
-        return _NO_INCREMENTAL_DIFF_MARKER
+        return _NO_INCREMENTAL_DIFF_MARKER, 0
+    raw_bytes = len(delta.encode("utf-8"))
     if len(delta) > max_chars:
-        return delta[:max_chars] + "\n... [incremental diff truncated]"
-    return delta
+        return delta[:max_chars] + "\n... [incremental diff truncated]", raw_bytes
+    return delta, raw_bytes
+
+
+def _compute_incremental_patch(prev_patch: str, curr_patch: str, max_chars: int = 16000) -> str:
+    return _compute_incremental_patch_with_bytes(prev_patch, curr_patch, max_chars=max_chars)[0]
 
 
 def _compress_cmd_output(stdout: str, stderr: str, exit_code: int, max_err_chars: int = 6000) -> str:
@@ -3266,7 +3273,11 @@ try:
         curr_changed_files = set(diff_bundle.get("changed_files") or [])
         is_first_loop_round = round_num == start_round
         is_p2_first_recheck = p2_fix_mode and is_first_loop_round
-        inc_diff = _compute_incremental_patch(prev_patch_text, curr_patch_text) if (round_num >= 2 and prev_patch_text) else ""
+        inc_diff, inc_diff_raw_bytes = (
+            _compute_incremental_patch_with_bytes(prev_patch_text, curr_patch_text)
+            if (round_num >= 2 and prev_patch_text)
+            else ("", 0)
+        )
         prev_blocking_all = [*(final_review.get("p0_issues") or []), *(final_review.get("p1_issues") or [])] if (final_review and not is_p2_first_recheck) else []
         oop_files = gate_res.get("out_of_plan_files") or []
 
@@ -3282,7 +3293,12 @@ try:
         # Decide Review Architecture on first loop round by measured payload tokens + patch bytes + tier
         if is_first_loop_round:
             payload_tokens = _est_tokens(active_cold_prefix)
-            patch_bytes = int(diff_bundle.get("patch_bytes") or 0)
+            cumulative_patch_bytes = int(diff_bundle.get("patch_bytes") or 0)
+            routing_patch_bytes = (
+                inc_diff_raw_bytes
+                if use_recheck_cold_prefix
+                else cumulative_patch_bytes
+            )
             p2_rev_model = models.get("p2_reviewer") or models.get("reviewer") or "Gemini Neon (Medium)"
             single_rev_model = p2_rev_model if p2_fix_mode else models["reviewer"]
             std_rev_model = p2_rev_model if p2_fix_mode else models["standards_reviewer"]
@@ -3291,7 +3307,7 @@ try:
                 force_dual_session_review
                 or tier == "L"
                 or payload_tokens > single_session_review_max_tokens
-                or patch_bytes > dual_session_patch_bytes
+                or routing_patch_bytes > dual_session_patch_bytes
             )
             if use_dual_sessions:
                 review_mode = "dual-session-parallel"
@@ -3325,10 +3341,10 @@ try:
                 reviewer_label = single_rev_model
             log(
                 f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) "
-                f"patch_bytes={patch_bytes} (threshold={dual_session_patch_bytes}) "
+                f"patch_bytes={routing_patch_bytes} (threshold={dual_session_patch_bytes}) "
                 f"tier={tier} -> mode={review_mode}"
                 + (f" p2_rev={p2_rev_model}" if p2_fix_mode else "")
-                + (" prefix=recheck-light" if use_recheck_cold_prefix else "")
+                + (f" prefix=recheck-light total_patch_bytes={cumulative_patch_bytes}" if use_recheck_cold_prefix else "")
             )
 
         phase(f"4. Independent Dual-Axis Review ({review_mode} · Round {round_num})")

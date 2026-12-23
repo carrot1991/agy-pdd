@@ -9,6 +9,19 @@
 
 ## [Unreleased]
 
+## [v2.1.4] - 2026-12-23
+
+### 优化
+- **R2+ 复审冷启动轻量化前缀与 Turn 2 增量去重（P0 降本）**：新增 `_build_recheck_cold_prefix` 与 `_NO_INCREMENTAL_DIFF_MARKER`，在 R2+ Scope Lock 与 P2 顺手修复复审冷启动且存在真实增量 Diff 时，仅内联核心规范、精简 AC 摘要、本地门禁与 `diff_stat`/补丁路径而不再重灌全量基线 Diff；`single-session-two-turn` 热复用 Turn 2（Spec 轴）自动去重 Turn 1 已提供的 `inc_diff` 与待核验清单（冷重启回退仍保持自包含）。
+- **`recheck-light` 按原始 `inc_diff` 字节数路由双会话**：新增 `_compute_incremental_patch_with_bytes` 保留 16KB 截断展示同时测算截断前原始增量字节数，避免大基线仓库下的小范围 P2 顺手修复被误路由为双会话冷启动。
+- **核心规范内联预算扩容与截断目录索引（P0 降本/提质）**：`_collect_standards_excerpt` 默认预算提升至 `18000` 字符优先保障 `AGENTS.md`/`CLAUDE.md`/`CODING_STANDARDS.md` 完整内联；超限时通过 `_extract_markdown_toc_after` 自动附带未内联章节的 Markdown 标题与 1-based 行号索引（支持跨截断点标题与代码块围栏识别），避免漏看测试纪律或反复整文件重读。
+- **缓存 TTL 与双会话补丁阈值调优（P1 提速降本）**：默认 `cache_ttl_seconds` 上调至 `270s`、`dual_session_patch_bytes` 下调至 `50000`（50KB），使中等以上补丁在 R1 更早并行双轴评审并提高 Work R2 缓存热复用率。
+- **P2 复审独立降档模型与 `p2_issues` 可行动约束（P1 降本）**：`TIER_MODEL_MATRIX` 全部 9 档新增 `p2_reviewer` 槽位（`balanced` M/L 默认 `Gemini Neon (Medium)`，支持 `p2_reviewer_model` 覆盖并兼容旧 `state.json` 回退），同步正确归因 `phase_metrics`/`by_model`；双轴评审 Prompt、`agents/planner-reviewer.md` 与 `skills/review-handoff/SKILL.md` 约束 `p2_issues` 仅收录需修改代码的可行动改进建议。
+- **Tier M/S Planner 精确行号锚点下沉（P1 降本）**：要求 Planner 在规划中输出既有改动与测试文件的 `file:start-end` 行号锚点及核心符号签名，约束 Work Agent 优先有界读取、严禁对 >800 行既有大文件无界逐段通读。
+
+### 工程化
+- **回归测试补齐**：`scripts/validate_plugin.py` 新增第 14 组全套 E2E 回归用例（覆盖轻量化复审前缀、Turn 2 去重与冷重启回退、`recheck-light` 大小增量 Diff 双分支路由、18KB 规范与截断目录、TTL=270/50KB 默认值、`p2_reviewer` 路由归因及文档契约），并将 README 版本徽章断言改为基于 `plugin.json` 动态校验。
+
 ## [v2.1.3] - 2026-12-23
 
 ### 修复
@@ -82,7 +95,8 @@
 ### 新增
 - 重构为 Cache-First、Tier-Routed（S/M/L）、0-Token 本地门禁与 0-Token Python Gatekeeper 双轴评审闭环架构。
 
-[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.1.3...main
+[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.1.4...main
+[v2.1.4]: https://github.com/carrot1991/agy-pdd/compare/v2.1.3...v2.1.4
 [v2.1.3]: https://github.com/carrot1991/agy-pdd/compare/v2.1.2...v2.1.3
 [v2.1.2]: https://github.com/carrot1991/agy-pdd/compare/v2.1.1...v2.1.2
 [v2.1.1]: https://github.com/carrot1991/agy-pdd/compare/v2.1.0...v2.1.1

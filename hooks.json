@@ -1,0 +1,12 @@
+{
+  "handoff-p0-gate": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/handoff_stop_guard.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

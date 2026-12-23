@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "handoff": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/handoff_mcp_server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

@@ -1,0 +1,33 @@
+---
+trigger: glob
+globs: ".handoff/**/*.md"
+description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, and Evidence-Backed P0/P1/P2 Review protocol
+---
+
+# Handoff & Review 文档规范（v2）
+
+所有位于 `.handoff/<task-id>/` 目录下的交接、补丁、日志与评审文档必须严格遵循以下约定：
+
+1. **文件命名与目录约定**：
+   - 规划交接文档：`01-plan-handoff.md`
+   - 实施交接文档：`02-impl-handoff-r<round>.md`（第 1 轮为 `r1`，阻断打回修复后递增为 `r2`、`r3`）
+   - 评审报告文档：`03-review-r<round>.md`（动态工作流由 0-Token Python Gatekeeper 确定性渲染）
+   - 净变更快照与门禁日志：`diffs/r<round>.patch`、`logs/gate-r<round>-*.log`
+   - 状态机元数据：`state.json`（记录 `tier`、`profile`、`blocking_policy`、`models`、`git_baseline`、`plan_contract`、`last_review`，禁止手工破坏 JSON 结构）
+
+2. **任务分级（Tier）与缓存/窗口策略**：
+   - 按复杂度分 `S` / `M`（默认） / `L` 三档，并支持 `economy` / `balanced`（默认） / `quality` 成本偏好。
+   - **锁模保缓存**：持久 Work Agent 与持久独立 Reviewer 全程锁定 `(model, effort)`，绝不在会话中途切档导致前缀缓存失效。
+   - **TTL + 水位双因子熔断**：闲置 `< 240s` 且估算上下文 `< 100k` 时走热复用（Append-Only 增量追加）；超时或超水位时执行 Checkpoint 干净接力重启，避开长上下文计费悬崖与注意力衰减。
+   - **Phase 3.5 确定性本地门禁**：进入 LLM Review 前必须通过测试/Lint/`git diff --check`/密钥正则检查，失败以 0 Review Token 直接回退 Work Agent。
+
+3. **证据驱动的严重级别定义（默认 `P0+P1` 必修复门禁，可选 `P0`）**：
+   - **P0（阻断性严重缺陷，必须回退修复）**：核心 AC 缺失或严重偏离、编译/构建/单测失败、安全漏洞（注入/越权/密钥泄露）、数据损坏或并发竞态、破坏性接口变更未兼容、上一轮 P0 未彻底修复。
+   - **P1（重要问题，默认必须回退修复）**：必须具备**可验证证据**（触发输入/失效场景/违反的具体规范或 AC 条款），如边界条件漏洞、性能/健壮性隐患、关键错误处理缺失、高风险坏味道或非预期范围蔓延。
+   - **P2（建议优化，不阻断收尾）**：命名、注释、局部可读性、缺乏明确故障触发场景的主观优化建议。阻断项清零后即可 `APPROVED` 收尾，并在最终汇总中向用户汇报全部 P2 供选修。
+   - **复审范围锁定（Scope Lock on Round ≥ 2）**：第 2 轮起禁止对未改动的老代码新开主观 P1，仅核验上一轮阻断项修复情况与本轮修复引入的新回归。
+
+4. **文档完整性要求**：
+   - **规划 Handoff**：目标与背景、改动文件清单（新建标 `new:`）、接口/数据契约、分步实施清单、编号验收标准（`AC-1`, `AC-2`...）、真实可执行的 `fast_verify_commands` 与 `full_verify_commands`、非目标与风险（L 级可选非重叠 `parallel_groups`）。
+   - **实施 Handoff**：本轮改动摘要、完整 Git 变更统计（含 staged/unstaged/untracked 与越界改动预警）、AC 完成度、本地门禁结果、偏差说明、P0/P1 逐条修复证据（R2+）。
+   - **评审报告**：分级与模式标注、双轴结论摘要、独立分栏 `## Standards 轴评审` 与 `## Spec 轴评审`（互不掩盖）、带 `[Standards]`/`[Spec]` 来源与证据字段的 P0/P1/P2 清单、AC 核对表。

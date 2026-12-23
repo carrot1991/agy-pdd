@@ -1,0 +1,2329 @@
+"""Antigravity Dynamic Workflow (/run-workflow) script for Plan -> Work Agent -> Dual-Axis Review (v2).
+
+Cache-First, Tier-Routed, Context-Budgeted Architecture:
+  0. Deterministic Pre-Flight (0 Token):
+     - Auto-detects or loads `tier` (S/M/L) & `profile` (economy/balanced/quality)
+     - Captures `git_baseline` (`base_head`, `initial_dirty_files`) and repo standards excerpt
+  1. Phase 1 — Tiered Planning (skipped automatically when `skip_plan=True` or plan exists):
+     - L tier: parallel `Helium (Low)` read-only Scouts -> `Neon (High)` Architect (+ optional Plan Critique)
+     - M tier: `Neon (Medium)` Planner with pre-injected repo layout & standards
+     - S tier: `Helium (High)` lightweight Planner
+     - Deterministic 0-token plan contract validation (AC count, existing file checks, verify commands)
+  2. Phase 2-3 — Cache-Locked Work Agent Implementation (+ optional L-tier disjoint `parallel_groups`):
+     - Work Agent locks `(model, effort)` for the entire persistent session (zero mid-session cache reset)
+     - Injects repo standards upfront to maximize first-pass approval rate
+  3. Phase 3.5 — 0-Token Deterministic Local Quality Gate (before ANY LLM Review):
+     - Enforces `tests_passed`, runs `full_verify_commands` with log compression, checks `git diff --check`,
+       secret regex guard, and `out_of_plan_files`
+     - Fails -> bounces straight back to Work Agent at 0 LLM Review cost (escalates to 1-shot Surgeon after 2 fails)
+  4. Phase 4 — Cache-First, Context-Budgeted Independent Dual-Axis Review + 0-Token Python Gatekeeper:
+     - Dynamic split by measured payload size: `<= 35k` tokens (S/M) -> single isolated persistent Reviewer
+       executing Turn 1 Standards -> Turn 2 Spec (~90% prefix cache reuse); `> 35k` or L tier -> parallel
+       dual Reviewers with byte-for-byte identical static prefix (Layer 1 + Layer 2) and axis role at tail
+     - Zero LLM Gatekeeper: deterministic Python merges axes, deduplicates, enforces P0/P1 gate, renders
+       `03-review-r<N>.md`, and updates `state.json`
+     - Round >= 2: TTL (<240s) + Watermark (<100k tokens) guard decides Warm Reuse vs Checkpoint Clean Reboot;
+       already-PASS axes without touched scope are skipped; Scope Lock forbids new subjective P1s on untouched code
+  5. Phase 5 — Bounce-Back Fix with TTL+Watermark Guard & Compact Surgeon Escalation:
+     - Warm reuse appends ONLY blocking P0/P1 delta (never re-dumps full plan/impl docs)
+     - Persistent P0 stall escalates to a compact 1-shot `Neon` Surgeon without invalidating Work Agent cache
+"""
+
+# Built-ins injected by Antigravity's Dynamic Workflows runtime:
+#   phase(name), log(*args), agent(...), parallel(...), tokens_used(...), args, WORKSPACES
+
+import datetime as dt
+import difflib
+import json
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# 0. Configuration, Model Routing Matrix & Deterministic Helpers (Stdlib-only)
+# ---------------------------------------------------------------------------
+STANDARDS_CANDIDATES = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CODING_STANDARDS.md",
+    "CONTRIBUTING.md",
+    "STYLE_GUIDE.md",
+    ".github/CONTRIBUTING.md",
+    "docs/CODING_STANDARDS.md",
+)
+
+DISPLAY_TO_CLI_MODEL = {
+    "Gemini Neon (XHigh)": "gemini-4-neon-xhigh",
+    "Gemini Neon (High)": "gemini-4-neon-high",
+    "Gemini Neon (Medium)": "gemini-4-neon-medium",
+    "Gemini Neon (Low)": "gemini-4-neon-low",
+    "Gemini Carbon (High)": "gemini-4-carbon-high",
+    "Gemini Carbon (Medium)": "gemini-4-carbon-medium",
+    "Gemini Carbon (Low)": "gemini-4-carbon-low",
+    "Gemini Helium (XHigh)": "gemini-helium-xhigh",
+    "Gemini Helium (High)": "gemini-helium-high",
+    "Gemini Helium (Medium)": "gemini-helium-medium",
+    "Gemini Helium (Low)": "gemini-helium-low",
+    "Gemini Hydrogen (High)": "gemini-4-hydrogen-high",
+    "Gemini Hydrogen (Medium)": "gemini-4-hydrogen-medium",
+    "Gemini Hydrogen (Low)": "gemini-4-hydrogen-low",
+    "Orchestrator (Neon)": "gemini-pro-orchestrator-neon",
+    "Orchestrator (Carbon)": "gemini-pro-orchestrator",
+}
+
+WORKFLOW_MODEL_TIERS = ("inherit", "flash_lite", "flash", "pro")
+
+# Antigravity `run_workflow` `agent(..., model=...)` only accepts the 4 canonical
+# model tiers (`inherit` / `flash_lite` / `flash` / `pro`). Passing display names
+# like "Gemini Helium (High)" is silently ignored and falls back to `inherit`.
+MODEL_TO_WORKFLOW_TIER = {
+    "Gemini Neon (XHigh)": "pro",
+    "Gemini Neon (High)": "pro",
+    "Gemini Neon (Medium)": "pro",
+    "Gemini Neon (Low)": "pro",
+    "Gemini Carbon (High)": "pro",
+    "Gemini Carbon (Medium)": "pro",
+    "Gemini Carbon (Low)": "pro",
+    "Gemini Helium (XHigh)": "flash",
+    "Gemini Helium (High)": "flash",
+    "Gemini Helium (Medium)": "flash",
+    "Gemini Helium (Low)": "flash_lite",
+    "Gemini Hydrogen (High)": "flash",
+    "Gemini Hydrogen (Medium)": "flash",
+    "Gemini Hydrogen (Low)": "flash_lite",
+    "Orchestrator (Neon)": "pro",
+    "Orchestrator (Carbon)": "pro",
+}
+
+# Kept as alias for backwards compatibility; also used for quota-downgrade fallback.
+MODEL_FALLBACK_TIER = MODEL_TO_WORKFLOW_TIER
+TIER_DOWNGRADE_MAP = {
+    "pro": "flash",
+    "flash": "flash_lite",
+}
+
+TIER_MODEL_MATRIX = {
+    "balanced": {
+        "S": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Helium (High)",
+            "plan_critic": "Gemini Helium (High)",
+            "implementer": "Gemini Helium (Medium)",
+            "surgeon": "Gemini Neon (Medium)",
+            "reviewer": "Gemini Neon (Medium)",
+            "standards_reviewer": "Gemini Neon (Medium)",
+            "spec_reviewer": "Gemini Neon (Medium)",
+        },
+        "M": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (Medium)",
+            "plan_critic": "Gemini Neon (Medium)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (High)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (Medium)",
+        },
+        "L": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (High)",
+            "plan_critic": "Gemini Neon (Medium)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (High)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (High)",
+        },
+    },
+    "economy": {
+        "S": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Helium (Medium)",
+            "plan_critic": "Gemini Helium (Medium)",
+            "implementer": "Gemini Helium (Medium)",
+            "surgeon": "Gemini Neon (Low)",
+            "reviewer": "Gemini Helium (High)",
+            "standards_reviewer": "Gemini Helium (High)",
+            "spec_reviewer": "Gemini Helium (High)",
+        },
+        "M": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (Low)",
+            "plan_critic": "Gemini Helium (High)",
+            "implementer": "Gemini Helium (Medium)",
+            "surgeon": "Gemini Neon (Medium)",
+            "reviewer": "Gemini Neon (Medium)",
+            "standards_reviewer": "Gemini Neon (Medium)",
+            "spec_reviewer": "Gemini Helium (High)",
+        },
+        "L": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (Medium)",
+            "plan_critic": "Gemini Neon (Low)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (High)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (Medium)",
+        },
+    },
+    "quality": {
+        "S": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (Medium)",
+            "plan_critic": "Gemini Neon (Low)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (High)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (Medium)",
+        },
+        "M": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (High)",
+            "plan_critic": "Gemini Neon (Medium)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (High)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (High)",
+        },
+        "L": {
+            "scout": "Gemini Helium (Medium)",
+            "planner": "Gemini Neon (High)",
+            "plan_critic": "Gemini Neon (High)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (XHigh)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (High)",
+        },
+    },
+}
+
+L_TIER_KEYWORDS = (
+    "架构", "重构", "迁移", "分布式", "并发", "竞态", "安全", "鉴权", "支付", "账务",
+    "数据库迁移", "多模块", "全量", "核心引擎", "refactor", "architecture", "migration",
+    "concurrency", "distributed", "security", "auth", "payment", "rewrite",
+)
+S_TIER_KEYWORDS = (
+    "typo", "文案", "注释", "单测", "日志", "配置", "小修复", "热修", "bugfix", "hotfix",
+    "rename", "lint", "format", "readme", "doc", "文档",
+)
+
+SECRET_PATTERNS = (
+    ("AWS Access Key", re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("Private Key Block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    ("Generic Secret Assignment", re.compile(r"""(?i)(?:api_key|secret_key|access_token)\s*[:=]\s*['"][A-Za-z0-9_\-]{20,}['"]""")),
+)
+
+STANDARDS_SMELL_BASELINE = """Fowler Code Smells 启发式基线（仓库已有规范文档优先；跳过已由 linter/formatter 强制检查的项）：
+- Mysterious Name / Duplicated Code / Feature Envy / Data Clumps / Primitive Obsession
+- Repeated Switches / Shotgun Surgery / Divergent Change / Speculative Generality
+- Message Chains / Middle Man / Refused Bequest"""
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _slugify(text: str, max_len: int = 32) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", text.strip().lower()).strip("-")
+    return (cleaned[:max_len].strip("-") or "task") if cleaned else "task"
+
+
+def _est_tokens(text: str) -> int:
+    """Conservative token estimator (~3 chars per token to safely cover mixed CJK + code)."""
+    return max(1, (len(text) + 2) // 3) if text else 0
+
+
+def _matches_any_keyword(text: str, keywords: tuple[str, ...]) -> bool:
+    lowered = text.lower()
+    for kw in keywords:
+        if kw.isascii():
+            if re.search(rf"\b{re.escape(kw)}\b", lowered):
+                return True
+        elif kw in lowered:
+            return True
+    return False
+
+
+def _infer_tier(req: str, requested: str) -> str:
+    norm = (requested or "auto").strip().upper()
+    if norm in ("S", "M", "L"):
+        return norm
+    # Do NOT escalate to Tier L merely because a pasted PRD/Confluence brief is >400 chars;
+    # rely on explicit architectural/high-risk keywords and let Planner refine via recommended_tier.
+    if _matches_any_keyword(req, L_TIER_KEYWORDS):
+        return "L"
+    if _matches_any_keyword(req, S_TIER_KEYWORDS) and len(req) < 200:
+        return "S"
+    return "M"
+
+
+def _resolve_workflow_model_tier(model_spec: str) -> str:
+    """Normalize any display name, CLI model ID, or tier alias into a valid run_workflow model tier."""
+    spec = (model_spec or "").strip()
+    if not spec:
+        return "inherit"
+    lowered = spec.lower()
+    if lowered in WORKFLOW_MODEL_TIERS:
+        return lowered
+    if spec in MODEL_TO_WORKFLOW_TIER:
+        return MODEL_TO_WORKFLOW_TIER[spec]
+    for display_name, cli_id in DISPLAY_TO_CLI_MODEL.items():
+        if lowered == display_name.lower() or lowered == cli_id.lower():
+            return MODEL_TO_WORKFLOW_TIER.get(display_name, "inherit")
+    if "flash_lite" in lowered or "flash-lite" in lowered:
+        return "flash_lite"
+    if ("helium" in lowered or "hydrogen" in lowered) and "low" in lowered:
+        return "flash_lite"
+    if "helium" in lowered or "hydrogen" in lowered or "flash" in lowered:
+        return "flash"
+    if any(k in lowered for k in ("neon", "carbon", "orchestrator", "pro")):
+        return "pro"
+    return "inherit"
+
+
+def _resolve_workflow_models(display_models: dict[str, str]) -> dict[str, str]:
+    return {role: _resolve_workflow_model_tier(spec) for role, spec in display_models.items()}
+
+
+def _read_agent_tokens(handle) -> dict[str, int] | None:
+    """Read real per-agent token usage via run_workflow's built-in `tokens_used(handle)` when available."""
+    if handle is None:
+        return None
+    fn = globals().get("tokens_used")
+    if not callable(fn):
+        return None
+    try:
+        raw = fn(handle)
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    inp = int(raw.get("input_tokens") or 0)
+    out = int(raw.get("output_tokens") or 0)
+    cache = int(raw.get("cache_read_tokens") or 0)
+    tot = int(raw.get("total_tokens") or (inp + out + cache))
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_read_tokens": cache,
+        "total_tokens": tot,
+    }
+
+
+def _format_usage_metrics(usage: dict[str, int] | None, duration_seconds: float | None = None) -> dict:
+    u = usage or {}
+    inp = int(u.get("input_tokens") or 0)
+    cache = int(u.get("cache_read_tokens") or 0)
+    out = int(u.get("output_tokens") or 0)
+    tot = int(u.get("total_tokens") or (inp + cache + out))
+    tot_in = inp + cache
+    hit_rate = round(cache / tot_in, 4) if tot_in > 0 else 0.0
+    result = {
+        "input_tokens": inp,
+        "cache_read_tokens": cache,
+        "output_tokens": out,
+        "total_tokens": tot,
+        "cache_hit_rate": hit_rate,
+    }
+    if duration_seconds is not None:
+        result["duration_seconds"] = round(max(0.0, duration_seconds), 2)
+    return result
+
+
+def _record_session_id(sessions: dict, key: str, handle, multi: bool = False) -> None:
+    cid = getattr(handle, "conversation_id", None) if handle is not None else None
+    if not cid:
+        return
+    cid_str = str(cid)
+    if multi:
+        arr = sessions.setdefault(key, [])
+        if cid_str not in arr:
+            arr.append(cid_str)
+    else:
+        sessions[key] = cid_str
+
+
+def _resolve_tier_models(tier_val: str, profile_val: str, overrides: dict) -> dict:
+    prof = profile_val if profile_val in TIER_MODEL_MATRIX else "balanced"
+    t = tier_val if tier_val in ("S", "M", "L") else "M"
+    resolved = dict(TIER_MODEL_MATRIX[prof][t])
+    alias_map = {
+        "scout": overrides.get("scout_model"),
+        "planner": overrides.get("planner_model"),
+        "plan_critic": overrides.get("plan_critic_model"),
+        "implementer": overrides.get("work_model") or overrides.get("impl_model"),
+        "surgeon": overrides.get("surgeon_model"),
+        "reviewer": overrides.get("reviewer_model"),
+        "standards_reviewer": overrides.get("standards_reviewer_model") or overrides.get("reviewer_model"),
+        "spec_reviewer": overrides.get("spec_reviewer_model") or overrides.get("reviewer_model"),
+    }
+    for k, v in alias_map.items():
+        if v:
+            resolved[k] = str(v)
+    return resolved
+
+
+def _run_git(ws: Path, git_args: list[str], timeout: int = 10) -> tuple[int, str]:
+    if not shutil.which("git"):
+        return 127, ""
+    try:
+        proc = subprocess.run(
+            ["git", *git_args],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout
+    except Exception:
+        return 1, ""
+
+
+IGNORED_PATH_PARTS = {".handoff", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+
+
+def _is_ignored_git_path(rel_path: str) -> bool:
+    parts = [p for p in rel_path.strip("/").split("/") if p]
+    return bool(parts) and any(p in IGNORED_PATH_PARTS for p in parts)
+
+
+def _parse_porcelain_paths(porcelain: str) -> list[str]:
+    paths: list[str] = []
+    for line in porcelain.splitlines():
+        if not line.strip():
+            continue
+        raw = line[3:].strip()
+        if " -> " in raw:
+            raw = raw.split(" -> ", 1)[1].strip()
+        raw = raw.strip('"')
+        if raw and not _is_ignored_git_path(raw):
+            paths.append(raw)
+    return sorted(set(paths))
+
+
+def _capture_git_baseline(ws: Path) -> dict:
+    rc_h, head = _run_git(ws, ["rev-parse", "HEAD"])
+    rc_b, branch = _run_git(ws, ["rev-parse", "--abbrev-ref", "HEAD"])
+    rc_s, status = _run_git(ws, ["status", "--porcelain"])
+    return {
+        "is_git_repo": rc_h == 0 or rc_b == 0,
+        "base_head": head.strip() if rc_h == 0 else "",
+        "branch": branch.strip() if rc_b == 0 else "",
+        "initial_dirty_files": _parse_porcelain_paths(status) if rc_s == 0 else [],
+    }
+
+
+def _collect_standards_excerpt(ws: Path, max_total_chars: int = 6000) -> tuple[list[str], str]:
+    found: list[str] = []
+    chunks: list[str] = []
+    used = 0
+    for rel in STANDARDS_CANDIDATES:
+        p = ws / rel
+        if not p.is_file():
+            continue
+        found.append(rel)
+        try:
+            body = p.read_text(encoding="utf-8", errors="replace").strip()
+        except Exception:
+            continue
+        if not body:
+            continue
+        remaining = max_total_chars - used
+        if remaining <= 200:
+            chunks.append(f"### `{rel}` (路径已发现，完整内容请按需 `read_file`)")
+            continue
+        clipped = body[:remaining]
+        if len(body) > remaining:
+            clipped += f"\n... [truncated; full file at `{rel}`]"
+        chunks.append(f"### `{rel}`\n{clipped}")
+        used += len(clipped)
+    if not chunks:
+        return found, "（仓库未发现显式规范文档，遵循既有代码风格与工程安全/正确性底线。）"
+    return found, "\n\n".join(chunks)
+
+
+def _collect_repo_layout(ws: Path, max_entries: int = 80) -> str:
+    skip_dirs = {".git", ".handoff", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", "target", ".next"}
+    lines: list[str] = []
+    try:
+        top_entries = sorted(ws.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+    except Exception:
+        return "(unable to list workspace)"
+    for entry in top_entries:
+        if entry.name in skip_dirs:
+            continue
+        if entry.is_dir():
+            try:
+                children = sorted(
+                    c.name + ("/" if c.is_dir() else "")
+                    for c in entry.iterdir()
+                    if c.name not in skip_dirs
+                )[:12]
+            except Exception:
+                children = []
+            lines.append(f"- {entry.name}/ ({', '.join(children)})" if children else f"- {entry.name}/")
+        else:
+            lines.append(f"- {entry.name}")
+        if len(lines) >= max_entries:
+            lines.append("- ... (truncated)")
+            break
+    return "\n".join(lines) or "(empty workspace)"
+
+
+def _run_quick_cmd(ws: Path, cmd: list[str], timeout: int = 2) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(cmd, cwd=str(ws), capture_output=True, text=True, timeout=timeout)
+        combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return proc.returncode, combined
+    except Exception:
+        return 1, ""
+
+
+def _collect_build_env_hint(ws: Path) -> str:
+    """Phase 0 0-Token build/runtime probe so Planner & Work Agent avoid wasting turns on env discovery."""
+    hints: list[str] = []
+
+    pom_path = ws / "pom.xml"
+    if pom_path.is_file():
+        try:
+            pom_head = pom_path.read_text(encoding="utf-8", errors="replace")[:24000]
+        except Exception:
+            pom_head = ""
+        m_ver = re.search(
+            r"<(?:java\.version|maven\.compiler\.source|maven\.compiler\.target|maven\.compiler\.release)>\s*([^<\s]+)\s*<",
+            pom_head,
+        )
+        req_java = m_ver.group(1).strip() if m_ver else ""
+        rc_j, j_out = _run_quick_cmd(ws, ["java", "-version"])
+        active_java = ""
+        if rc_j == 0 and j_out:
+            first_line = j_out.splitlines()[0].strip()
+            m_act = re.search(r'"([^"]+)"', first_line)
+            active_java = m_act.group(1) if m_act else first_line
+        mvn_bin = "./mvnw" if (ws / "mvnw").is_file() else ("mvn" if shutil.which("mvn") else "")
+        line = f"- **Java / Maven**: build=`{mvn_bin or 'mvn'}`"
+        if req_java:
+            line += f", `pom.xml` 目标版本=`{req_java}`"
+        if active_java:
+            line += f", 当前默认 `java`=`{active_java}`"
+        # Detect macOS JDK version mismatch and surface exact JAVA_HOME prefix
+        if req_java and active_java:
+            req_major = "8" if req_java in ("1.8", "8") else req_java.split(".")[0]
+            act_major = "8" if active_java.startswith("1.8") else active_java.split(".")[0]
+            if req_major != act_major and Path("/usr/libexec/java_home").is_file():
+                jh_arg = "1.8" if req_major == "8" else req_major
+                rc_jh, jh_out = _run_quick_cmd(ws, ["/usr/libexec/java_home", "-v", jh_arg])
+                if rc_jh == 0 and jh_out.strip():
+                    line += f" -> **版本不一致，建议前缀** `JAVA_HOME=$(/usr/libexec/java_home -v {jh_arg})`"
+        hints.append(line)
+
+    pkg_path = ws / "package.json"
+    if pkg_path.is_file():
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            pkg = {}
+        if (ws / "pnpm-lock.yaml").is_file():
+            pm = "pnpm"
+        elif (ws / "yarn.lock").is_file():
+            pm = "yarn"
+        elif (ws / "bun.lockb").is_file() or (ws / "bun.lock").is_file():
+            pm = "bun"
+        else:
+            pm = "npm"
+        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+        interesting = [k for k in ("test", "test:unit", "lint", "typecheck", "check", "build") if k in scripts]
+        rc_n, n_out = _run_quick_cmd(ws, ["node", "-v"])
+        node_v = n_out.splitlines()[0].strip() if rc_n == 0 and n_out else ""
+        hint = f"- **Node / JS**: pm=`{pm}`"
+        if node_v:
+            hint += f", node=`{node_v}`"
+        if interesting:
+            hint += f", 可用 scripts={interesting}"
+        hints.append(hint)
+
+    if any((ws / f).is_file() for f in ("pyproject.toml", "pytest.ini", "requirements.txt", "setup.py")):
+        py_bin = next(
+            (p for p in (".venv/bin/python", "venv/bin/python") if (ws / p).is_file()),
+            "python3",
+        )
+        hints.append(f"- **Python**: 推荐解释器=`{py_bin}`")
+
+    if (ws / "go.mod").is_file():
+        rc_g, g_out = _run_quick_cmd(ws, ["go", "version"])
+        hints.append(f"- **Go**: `{g_out.splitlines()[0].strip()}`" if rc_g == 0 and g_out else "- **Go**: `go.mod` detected")
+
+    if (ws / "Cargo.toml").is_file():
+        rc_r, r_out = _run_quick_cmd(ws, ["cargo", "--version"])
+        hints.append(f"- **Rust**: `{r_out.splitlines()[0].strip()}`" if rc_r == 0 and r_out else "- **Rust**: `Cargo.toml` detected")
+
+    return "\n".join(hints)
+
+
+TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:test|tests|__tests__|spec|specs)/|"
+    r"(?:Test|Tests|Spec|IT)\.(?:java|kt|scala|cs)$|"
+    r"(?:_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?)$|"
+    r"(?:^|/)test_[^/]+\.py$|"
+    r"(?:^|/)[^/]+_test\.py$",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_test_path(rel_path: str) -> bool:
+    return bool(TEST_PATH_RE.search(rel_path.replace("\\", "/")))
+
+
+def _split_unified_diff_by_file(diff_text: str, kind_label: str) -> list[dict]:
+    """Split a unified `git diff` into per-file sections with prod/test classification."""
+    sections: list[dict] = []
+    if not diff_text or not diff_text.strip():
+        return sections
+    chunks = re.split(r"(?m)^(?=diff --git )", diff_text.strip())
+    for chunk in chunks:
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        first_line = chunk.splitlines()[0]
+        m = re.match(r"^diff --git a/(.+?) b/(.+)$", first_line)
+        rel = m.group(2).strip('"') if m else "unknown"
+        tagged = f"### {kind_label}: {rel}\n{chunk}"
+        sections.append({
+            "path": rel,
+            "is_test": _is_test_path(rel),
+            "kind": kind_label,
+            "text": tagged,
+            "bytes": len(tagged.encode("utf-8")),
+        })
+    return sections
+
+
+def _capture_task_diff_bundle(ws: Path, initial_dirty: list[str]) -> dict:
+    """Capture staged + unstaged + newly untracked net changes with -U6 function-aware context."""
+    initial_set = set(initial_dirty or [])
+    rc_s, porcelain = _run_git(ws, ["status", "--porcelain"])
+    rc_b, branch = _run_git(ws, ["rev-parse", "--abbrev-ref", "HEAD"])
+    status_lines = [
+        line for line in porcelain.splitlines()
+        if line.strip() and not _is_ignored_git_path(line[3:].strip().strip('"'))
+    ] if rc_s == 0 else []
+    all_paths = _parse_porcelain_paths(porcelain) if rc_s == 0 else []
+    task_paths = [p for p in all_paths if p not in initial_set]
+
+    rc_us, unstaged_stat = _run_git(ws, ["diff", "--stat", "--", ".", ":(exclude).handoff"])
+    rc_cs, staged_stat = _run_git(ws, ["diff", "--cached", "--stat", "--", ".", ":(exclude).handoff"])
+    rc_ut, untracked_raw = _run_git(ws, ["ls-files", "--others", "--exclude-standard"])
+    untracked = [
+        f for f in untracked_raw.splitlines()
+        if f.strip() and not _is_ignored_git_path(f) and f not in initial_set
+    ] if rc_ut == 0 else []
+
+    patch_parts: list[str] = []
+    file_patches: list[dict] = []
+    if task_paths:
+        rc_cu, staged_diff = _run_git(ws, ["diff", "--cached", "-U6", "--", *task_paths])
+        if rc_cu == 0 and staged_diff.strip():
+            patch_parts.append("### Staged Diff (-U6)\n" + staged_diff.strip())
+            file_patches.extend(_split_unified_diff_by_file(staged_diff, "Staged Diff (-U6)"))
+        rc_uu, unstaged_diff = _run_git(ws, ["diff", "-U6", "--", *task_paths])
+        if rc_uu == 0 and unstaged_diff.strip():
+            patch_parts.append("### Unstaged Diff (-U6)\n" + unstaged_diff.strip())
+            file_patches.extend(_split_unified_diff_by_file(unstaged_diff, "Unstaged Diff (-U6)"))
+
+    for rel in untracked[:30]:
+        fpath = ws / rel
+        if not fpath.is_file():
+            continue
+        try:
+            raw_bytes = fpath.read_bytes()
+            if b"\x00" in raw_bytes[:1024]:
+                part = f"### New Binary File: {rel} ({len(raw_bytes)} bytes)"
+                patch_parts.append(part)
+                file_patches.append({
+                    "path": rel,
+                    "is_test": _is_test_path(rel),
+                    "kind": "New Binary File",
+                    "text": part,
+                    "bytes": len(part.encode("utf-8")),
+                })
+                continue
+            text = raw_bytes.decode("utf-8", errors="replace")
+            if len(text) > 12000:
+                text = text[:12000] + f"\n... [truncated; full file at `{rel}`]"
+            part = f"### New Untracked File: {rel}\n{text}"
+            patch_parts.append(part)
+            file_patches.append({
+                "path": rel,
+                "is_test": _is_test_path(rel),
+                "kind": "New Untracked File",
+                "text": part,
+                "bytes": len(part.encode("utf-8")),
+            })
+        except Exception:
+            continue
+
+    full_patch = "\n\n".join(patch_parts)
+    return {
+        "branch": branch.strip() if rc_b == 0 else "",
+        "status": "\n".join(status_lines),
+        "diff_stat": unstaged_stat.strip() if rc_us == 0 else "",
+        "staged_diff_stat": staged_stat.strip() if rc_cs == 0 else "",
+        "untracked_files": untracked,
+        "changed_files": task_paths,
+        "full_patch": full_patch,
+        "patch_bytes": len(full_patch.encode("utf-8")),
+        "file_patches": file_patches,
+    }
+
+
+def _compute_incremental_patch(prev_patch: str, curr_patch: str, max_chars: int = 16000) -> str:
+    if not prev_patch:
+        return curr_patch[:max_chars]
+    delta = "\n".join(
+        difflib.unified_diff(
+            prev_patch.splitlines(),
+            curr_patch.splitlines(),
+            fromfile="prev-round.patch",
+            tofile="curr-round.patch",
+            n=3,
+            lineterm="",
+        )
+    )
+    if not delta.strip():
+        return "(本轮 patch 与上一轮无差异)"
+    if len(delta) > max_chars:
+        return delta[:max_chars] + "\n... [incremental diff truncated]"
+    return delta
+
+
+def _compress_cmd_output(stdout: str, stderr: str, exit_code: int, max_err_chars: int = 6000) -> str:
+    combined = ((stdout or "") + ("\n" + stderr if stderr else "")).strip()
+    if not combined:
+        return "(no output)"
+    if exit_code == 0:
+        lines = combined.splitlines()
+        tail = lines[-20:]
+        prefix = f"... ({len(lines) - 20} earlier lines omitted)\n" if len(lines) > 20 else ""
+        return prefix + "\n".join(tail)
+    if len(combined) > max_err_chars:
+        return f"... ({len(combined) - max_err_chars} leading chars omitted)\n" + combined[-max_err_chars:]
+    return combined
+
+
+def _run_local_quality_gate(
+    ws: Path,
+    tdir: Path,
+    round_num: int,
+    attempt: int,
+    impl_tests_passed: bool,
+    verify_commands: list[str],
+    diff_bundle: dict,
+    planned_files: list[str],
+    execute_commands: bool = True,
+) -> dict:
+    """Phase 3.5: 0-Token deterministic local gate before ANY LLM Review."""
+    failures: list[str] = []
+    warnings: list[str] = []
+    cmd_results: list[dict] = []
+
+    if not impl_tests_passed:
+        failures.append("Work Agent reported `tests_passed=False`. All tests/checks must pass before Review.")
+
+    # 1. git diff --check (conflict markers / whitespace errors)
+    rc_chk, out_chk = _run_git(ws, ["diff", "--check", "--", ".", ":(exclude).handoff"])
+    if rc_chk not in (0, 127) and out_chk.strip():
+        failures.append(f"`git diff --check` detected issues:\n{out_chk.strip()[:1500]}")
+
+    # 2. Hardcoded secret scan on added lines of net diff
+    added_lines = [
+        line[1:] for line in (diff_bundle.get("full_patch") or "").splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    ]
+    added_blob = "\n".join(added_lines)
+    for label, pattern in SECRET_PATTERNS:
+        if pattern.search(added_blob):
+            failures.append(f"Potential hardcoded secret detected in diff ({label}). Remove or externalize it.")
+
+    # 3. Out-of-plan files check (warning injected into Review & Impl Handoff)
+    planned_set = set(planned_files or [])
+    changed = diff_bundle.get("changed_files") or []
+    out_of_plan = sorted(f for f in changed if planned_set and f not in planned_set)
+    if out_of_plan:
+        warnings.append(f"Modified files outside Plan file list: {', '.join(out_of_plan)}")
+
+    # 4. Run declared verification commands with compressed output
+    if execute_commands and verify_commands:
+        logs_dir = tdir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        for idx, cmd in enumerate(verify_commands, start=1):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=str(ws),
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                rc = proc.returncode
+                raw_log = (proc.stdout or "") + ("\n--- STDERR ---\n" + proc.stderr if proc.stderr else "")
+                log_file = logs_dir / f"gate-r{round_num}-try{attempt}-cmd{idx}.log"
+                log_file.write_text(raw_log, encoding="utf-8")
+                summary = _compress_cmd_output(proc.stdout, proc.stderr, rc)
+                cmd_results.append({
+                    "command": cmd,
+                    "exit_code": rc,
+                    "summary": summary,
+                    "log_path": str(log_file.relative_to(ws)),
+                })
+                if rc != 0:
+                    failures.append(
+                        f"Verification command failed (exit={rc}): `{cmd}`\n"
+                        f"Log: `{log_file.relative_to(ws)}`\n{summary}"
+                    )
+            except subprocess.TimeoutExpired:
+                failures.append(f"Verification command timed out (>180s): `{cmd}`")
+            except Exception as exc:
+                failures.append(f"Verification command error `{cmd}`: {exc}")
+
+    return {
+        "passed": len(failures) == 0,
+        "failures": failures,
+        "warnings": warnings,
+        "out_of_plan_files": out_of_plan,
+        "cmd_results": cmd_results,
+    }
+
+
+def _strip_volatile_plan_headers(plan_text: str) -> str:
+    """Remove volatile timestamp lines so static prefix stays byte-stable across turns/sessions."""
+    return "\n".join(
+        line for line in plan_text.splitlines()
+        if not re.match(r"^\s*-\s*\*\*(Created At|Updated At)\*\*:", line, flags=re.IGNORECASE)
+    ).strip()
+
+
+def _format_structured_issues(items: list, axis_tag: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items or []:
+        if isinstance(item, dict):
+            loc = str(item.get("location") or item.get("file") or "").strip()
+            title = str(item.get("title") or item.get("description") or "").strip()
+            evidence = str(item.get("evidence") or "").strip()
+            fix = str(item.get("fix_criteria") or "").strip()
+            parts = [p for p in (f"`{loc}`" if loc else "", title) if p]
+            line = " — ".join(parts) if parts else json.dumps(item, ensure_ascii=False)
+            if evidence:
+                line += f" | 证据: {evidence}"
+            if fix:
+                line += f" | 修复标准: {fix}"
+        else:
+            line = str(item).strip()
+        if not line:
+            continue
+        if not (line.startswith("[Standards]") or line.startswith("[Spec]")):
+            line = f"[{axis_tag}] {line}"
+        key = re.sub(r"\s+", " ", line).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(line)
+    return out
+
+
+def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fast_cmds: list[str], full_cmds: list[str], parallel_groups: list[dict]) -> dict:
+    ac_ids = sorted(set(re.findall(r"\bAC-\d+\b", plan_md)))
+    warnings: list[str] = []
+    if not ac_ids:
+        warnings.append("Plan missing numbered AC items (AC-1, AC-2...).")
+    norm_files: list[str] = []
+    missing_existing: list[str] = []
+    for raw in planned_files or []:
+        entry = str(raw).strip()
+        if not entry:
+            continue
+        is_new = entry.startswith("new:") or entry.startswith("create:") or "(new)" in entry.lower()
+        clean = re.sub(r"^(new:|create:)\s*", "", entry, flags=re.IGNORECASE).split(" ", 1)[0].strip("`")
+        if clean:
+            norm_files.append(clean)
+            if not is_new and not (ws / clean).exists():
+                missing_existing.append(clean)
+    if missing_existing:
+        warnings.append(f"Planned existing file(s) missing: {', '.join(missing_existing)}")
+
+    placeholder = ("<command>", "<test command>", "<lint", "运行测试", "运行相关测试", "tbd", "todo")
+    clean_fast = [c.strip() for c in (fast_cmds or []) if isinstance(c, str) and c.strip() and not any(p in c.lower() for p in placeholder)]
+    clean_full = [c.strip() for c in (full_cmds or []) if isinstance(c, str) and c.strip() and not any(p in c.lower() for p in placeholder)]
+
+    valid_groups: list[dict] = []
+    seen_files: set[str] = set()
+    overlap = False
+    for idx, g in enumerate(parallel_groups or []):
+        if not isinstance(g, dict):
+            continue
+        g_files = [str(f).strip() for f in (g.get("files") or []) if str(f).strip()]
+        if not g_files:
+            continue
+        if seen_files.intersection(g_files):
+            overlap = True
+        seen_files.update(g_files)
+        valid_groups.append({"name": str(g.get("name") or f"group-{idx + 1}"), "files": g_files, "goal": str(g.get("goal") or "")})
+    if overlap:
+        warnings.append("Overlapping parallel_groups detected; falling back to single Work Agent.")
+        valid_groups = []
+
+    return {
+        "contract_ok": len(warnings) == 0,
+        "warnings": warnings,
+        "ac_ids": ac_ids,
+        "planned_files": sorted(set(norm_files)),
+        "missing_existing_files": missing_existing,
+        "fast_verify_commands": clean_fast,
+        "full_verify_commands": clean_full,
+        "parallel_groups": valid_groups,
+    }
+
+
+def _persist_state(ws: Path, tid: str, state: dict) -> Path:
+    tdir = ws / ".handoff" / tid
+    tdir.mkdir(parents=True, exist_ok=True)
+    state["updated_at"] = _utc_now()
+    state_path = tdir / "state.json"
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    ptr_path = ws / ".handoff" / ".active-workflow.json"
+    ptr_path.write_text(
+        json.dumps({"task_id": tid, "state_path": str(state_path), "updated_at": state["updated_at"]}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return state_path
+
+
+def _write_impl_handoff(ws: Path, tid: str, round_num: int, state: dict, impl_res: dict, diff_bundle: dict, gate_res: dict | None = None) -> str:
+    tdir = ws / ".handoff" / tid
+    impl_file = tdir / f"02-impl-handoff-r{round_num}.md"
+    body = str(impl_res.get("impl_markdown") or impl_res.get("summary") or f"# Implementation Handoff (Round {round_num})").strip()
+    appendix = ["\n\n---\n## 附录：自动采集的 Git 变更与本地门禁"]
+    if diff_bundle.get("branch"):
+        appendix.append(f"- **Branch**: `{diff_bundle['branch']}`")
+    if diff_bundle.get("status"):
+        appendix.append(f"\n### `git status --porcelain`\n```text\n{diff_bundle['status']}\n```")
+    if diff_bundle.get("diff_stat"):
+        appendix.append(f"\n### `git diff --stat` (Unstaged)\n```text\n{diff_bundle['diff_stat']}\n```")
+    if diff_bundle.get("staged_diff_stat"):
+        appendix.append(f"\n### `git diff --cached --stat` (Staged)\n```text\n{diff_bundle['staged_diff_stat']}\n```")
+    if diff_bundle.get("untracked_files"):
+        appendix.append("\n### 新增未跟踪文件\n" + "\n".join(f"- `{f}`" for f in diff_bundle["untracked_files"]))
+    if gate_res:
+        appendix.append(f"\n### Phase 3.5 本地确定性门禁\n- **Passed**: `{gate_res['passed']}`")
+        if gate_res.get("out_of_plan_files"):
+            appendix.append("- **越界改动文件**: " + ", ".join(f"`{f}`" for f in gate_res["out_of_plan_files"]))
+        for cr in gate_res.get("cmd_results") or []:
+            appendix.append(f"- `{cr['command']}` -> exit `{cr['exit_code']}` (log: `{cr['log_path']}`)")
+    impl_file.write_text(body + "\n".join(appendix) + "\n", encoding="utf-8")
+    rel = str(impl_file.relative_to(ws))
+    impl_list = state["artifacts"].setdefault("impl_handoffs", [])
+    if rel not in impl_list:
+        impl_list.append(rel)
+    state["round"] = round_num
+    state["status"] = "READY_FOR_REVIEW"
+    state["last_impl"] = {
+        "round": round_num,
+        "impl_path": rel,
+        "tests_passed": bool(impl_res.get("tests_passed", True)) and (gate_res["passed"] if gate_res else True),
+        "changed_files": diff_bundle.get("changed_files") or [],
+        "out_of_plan_files": (gate_res or {}).get("out_of_plan_files") or [],
+        "updated_at": _utc_now(),
+    }
+    _persist_state(ws, tid, state)
+    return rel
+
+
+def _deterministic_gatekeeper_merge(
+    ws: Path,
+    tid: str,
+    round_num: int,
+    max_rounds_val: int,
+    state: dict,
+    standards_res: dict,
+    spec_res: dict,
+    reviewer_label: str,
+    review_mode: str,
+) -> dict:
+    """0-Token Deterministic Gatekeeper: merges dual-axis findings, renders 03-review-r<N>.md, updates state."""
+    blocking_policy = str(state.get("blocking_policy") or "P0+P1").upper()
+
+    std_p0 = _format_structured_issues(standards_res.get("p0_issues"), "Standards")
+    spec_p0 = _format_structured_issues(spec_res.get("p0_issues"), "Spec")
+    std_p1 = _format_structured_issues(standards_res.get("p1_issues"), "Standards")
+    spec_p1 = _format_structured_issues(spec_res.get("p1_issues"), "Spec")
+    std_p2 = _format_structured_issues(standards_res.get("p2_issues"), "Standards")
+    spec_p2 = _format_structured_issues(spec_res.get("p2_issues"), "Spec")
+
+    def _dedup(xs: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for x in xs:
+            k = re.sub(r"\s+", " ", re.sub(r"^\[(Standards|Spec)\]\s*", "", x)).lower()
+            if k not in seen:
+                seen.add(k)
+                out.append(x)
+        return out
+
+    p0_issues = _dedup([*std_p0, *spec_p0])
+    p1_issues = _dedup([*std_p1, *spec_p1])
+    p2_issues = _dedup([*std_p2, *spec_p2])
+
+    if blocking_policy == "P0":
+        blocking_count = len(p0_issues)
+        standards_passed = len(std_p0) == 0
+        spec_passed = len(spec_p0) == 0
+    else:
+        blocking_count = len(p0_issues) + len(p1_issues)
+        standards_passed = (len(std_p0) + len(std_p1)) == 0
+        spec_passed = (len(spec_p0) + len(spec_p1)) == 0
+
+    verdict = "APPROVED" if blocking_count == 0 else "CHANGES_REQUESTED"
+    if verdict == "APPROVED":
+        new_status = "APPROVED"
+        next_round = round_num
+    elif round_num >= max_rounds_val:
+        new_status = "ESCALATED"
+        next_round = round_num
+    else:
+        new_status = "CHANGES_REQUESTED"
+        next_round = round_num + 1
+
+    def _bullets(xs: list[str]) -> str:
+        return "\n".join(f"- {item}" for item in xs) if xs else "无"
+
+    md = f"""# Dual-Axis Code Review Report (Round {round_num}) — {state.get("title", tid)}
+
+- **Task ID**: `{tid}`
+- **Tier / Profile**: `{state.get("tier", "M")}` / `{state.get("profile", "balanced")}`
+- **Round**: `{round_num}`
+- **Reviewer Model**: `{reviewer_label}`
+- **Review Mode**: `{review_mode}` (0-Token Deterministic Gatekeeper)
+- **Blocking Policy**: `{blocking_policy}`
+- **Verdict**: `{verdict}`
+- **Blocking Count**: `P0: {len(p0_issues)}` (Standards: `{len(std_p0)}`, Spec: `{len(spec_p0)}`) | `P1: {len(p1_issues)}` (Standards: `{len(std_p1)}`, Spec: `{len(spec_p1)}`)
+- **Optional P2 Count**: `{len(p2_issues)}`
+- **Reviewed At**: `{_utc_now()}`
+
+## 1. 双轴评审结论摘要
+- **Standards 轴结论**: `{"PASS" if standards_passed else "FAIL"}` — {standards_res.get("summary", "")}
+- **Spec 轴结论**: `{"PASS" if spec_passed else "FAIL"}` — {spec_res.get("summary", "")}
+- **门禁决策**: {"阻断项已清零，APPROVED 收尾（P2 汇报给用户可选修复）" if verdict == "APPROVED" else f"存在 {blocking_count} 项阻断问题，CHANGES_REQUESTED 回退 Work Agent"}
+
+## 2. Standards 轴评审（代码规范与工程质量）
+{standards_res.get("markdown_report", "无")}
+
+## 3. Spec 轴评审（规划与需求对齐）
+{spec_res.get("markdown_report", "无")}
+
+## 4. P0 阻断性问题汇总
+{_bullets(p0_issues)}
+
+## 5. P1 重要问题汇总
+{_bullets(p1_issues)}
+
+## 6. P2 建议优化（不阻断收尾，结束后供用户可选修复）
+{_bullets(p2_issues)}
+"""
+    tdir = ws / ".handoff" / tid
+    review_file = tdir / f"03-review-r{round_num}.md"
+    review_file.write_text(md, encoding="utf-8")
+    rel = str(review_file.relative_to(ws))
+    rev_list = state["artifacts"].setdefault("reviews", [])
+    if rel not in rev_list:
+        rev_list.append(rel)
+
+    state["status"] = new_status
+    state["round"] = next_round
+    state["last_review"] = {
+        "round": round_num,
+        "verdict": verdict,
+        "dual_axis": True,
+        "blocking_policy": blocking_policy,
+        "standards_passed": standards_passed,
+        "spec_passed": spec_passed,
+        "p0_count": len(p0_issues),
+        "standards_p0_count": len(std_p0),
+        "spec_p0_count": len(spec_p0),
+        "p1_count": len(p1_issues),
+        "standards_p1_count": len(std_p1),
+        "spec_p1_count": len(spec_p1),
+        "blocking_count": blocking_count,
+        "p2_count": len(p2_issues),
+        "p0_issues": p0_issues,
+        "standards_p0_issues": std_p0,
+        "spec_p0_issues": spec_p0,
+        "p1_issues": p1_issues,
+        "standards_p1_issues": std_p1,
+        "spec_p1_issues": spec_p1,
+        "p2_issues": p2_issues,
+        "review_path": rel,
+        "reviewed_at": _utc_now(),
+    }
+    _persist_state(ws, tid, state)
+
+    return {
+        "round": round_num,
+        "verdict": verdict,
+        "status": new_status,
+        "standards_passed": standards_passed,
+        "spec_passed": spec_passed,
+        "p0_count": len(p0_issues),
+        "p1_count": len(p1_issues),
+        "p2_count": len(p2_issues),
+        "blocking_count": blocking_count,
+        "p0_issues": p0_issues,
+        "p1_issues": p1_issues,
+        "p2_issues": p2_issues,
+        "standards_p0_count": len(std_p0),
+        "spec_p0_count": len(spec_p0),
+        "standards_p1_count": len(std_p1),
+        "spec_p1_count": len(spec_p1),
+        "review_path": rel,
+    }
+
+
+class ManagedSession:
+    """Cache-Aware Persistent Agent Session enforcing TTL (<240s) + Context Watermark (<100k) guard.
+
+    Never switches model tier on a live session (which would invalidate 100% of prefix cache).
+    Measures real context growth via `tokens_used(handle)` (falling back to heuristic estimation
+    when unavailable) and performs a Checkpoint Clean Reboot when TTL expires or watermark is reached.
+    """
+
+    def __init__(
+        self,
+        role_base: str,
+        type_name: str,
+        model: str,
+        ttl_seconds: int,
+        watermark_tokens: int,
+        display_model: str | None = None,
+    ):
+        self.role_base = role_base
+        self.type_name = type_name
+        self.display_model = display_model or model
+        self.model = _resolve_workflow_model_tier(model)
+        self.ttl_seconds = ttl_seconds
+        self.watermark_tokens = watermark_tokens
+        self.handle = None
+        self.last_active_ts = 0.0
+        self.est_tokens = 0
+        self.ctx_source = "estimated"
+        self.last_usage: dict[str, int] | None = None
+        self.retired_usage: dict[str, int] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "total_tokens": 0,
+        }
+        self.turns = 0
+        self.reboots = 0
+        self.conversation_ids: list[str] = []
+        self.total_duration_seconds = 0.0
+
+    def _capture_conversation_id(self) -> None:
+        cid = getattr(self.handle, "conversation_id", None) if self.handle is not None else None
+        if cid and str(cid) not in self.conversation_ids:
+            self.conversation_ids.append(str(cid))
+
+    def _retire_current_usage(self) -> None:
+        usage = _read_agent_tokens(self.handle) or self.last_usage
+        if usage:
+            for k in self.retired_usage:
+                self.retired_usage[k] += int(usage.get(k) or 0)
+        self.last_usage = None
+
+    def total_usage(self) -> dict[str, int]:
+        live = _read_agent_tokens(self.handle) or self.last_usage or {}
+        return {
+            k: self.retired_usage[k] + int(live.get(k) or 0)
+            for k in self.retired_usage
+        }
+
+    def can_warm_reuse(self, now_ts: float, incoming_tokens: int) -> tuple[bool, str]:
+        if self.handle is None:
+            return False, "cold_start"
+        idle = now_ts - self.last_active_ts
+        if idle >= self.ttl_seconds:
+            return False, f"ttl_expired({idle:.0f}s>={self.ttl_seconds}s)"
+        projected = self.est_tokens + incoming_tokens
+        if projected >= self.watermark_tokens:
+            return False, f"watermark_exceeded({projected}>={self.watermark_tokens}, {self.ctx_source})"
+        return True, f"warm_reuse(idle={idle:.0f}s, ctx={self.est_tokens} [{self.ctx_source}])"
+
+    async def run_turn(self, warm_prompt: str, cold_prompt: str, schema: dict, turn_label: str) -> tuple[dict, str]:
+        now_ts = time.monotonic()
+        warm_ok, reason = self.can_warm_reuse(now_ts, _est_tokens(warm_prompt))
+        if warm_ok:
+            prompt_to_send = warm_prompt
+        else:
+            if self.handle is not None:
+                self._retire_current_usage()
+                self.reboots += 1
+            suffix = f" [Checkpoint #{self.reboots}]" if self.reboots > 0 else ""
+            self.handle = agent(
+                role=f"{self.role_base}{suffix}",
+                type_name=self.type_name,
+                workspace="inherit",
+                model=self.model,
+            )
+            self.est_tokens = 12000  # conservative system + tools baseline before tokens_used() is measured
+            self.ctx_source = "estimated"
+            prompt_to_send = cold_prompt
+
+        turn_t0 = time.monotonic()
+        try:
+            res = await self.handle(prompt_to_send, schema=schema)
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            fallback = TIER_DOWNGRADE_MAP.get(self.model)
+            if fallback and any(k in err_lower for k in ("model", "invalid", "unsupported", "entitlement", "quota")):
+                log(f"[Model Fallback] {self.role_base}: {self.model} -> {fallback} ({exc})")
+                self._capture_conversation_id()
+                self._retire_current_usage()
+                self.model = fallback
+                self.handle = agent(
+                    role=f"{self.role_base} [Fallback:{fallback}]",
+                    type_name=self.type_name,
+                    workspace="inherit",
+                    model=fallback,
+                )
+                self.est_tokens = 12000
+                self.ctx_source = "estimated"
+                res = await self.handle(cold_prompt, schema=schema)
+                reason = f"fallback({fallback})"
+            else:
+                self._capture_conversation_id()
+                raise
+
+        now_done = time.monotonic()
+        self.total_duration_seconds += max(0.0, now_done - turn_t0)
+        self._capture_conversation_id()
+        self.last_active_ts = now_done
+        self.turns += 1
+        res_est = _est_tokens(json.dumps(res, ensure_ascii=False))
+        usage = _read_agent_tokens(self.handle)
+        if usage and usage["input_tokens"] > 0:
+            self.last_usage = usage
+            # Cumulative uncached `input_tokens` across a single handle equals the active
+            # context length prior to the final assistant reply (within ~1% when cache is warm,
+            # and safely conservative if a mid-turn cache miss occurs).
+            self.est_tokens = usage["input_tokens"] + res_est
+            self.ctx_source = "measured"
+            tot_in = usage["input_tokens"] + usage["cache_read_tokens"]
+            hit_pct = (usage["cache_read_tokens"] / tot_in * 100.0) if tot_in > 0 else 0.0
+            usage_note = f", cache_hit={hit_pct:.1f}%, out={usage['output_tokens']}"
+        else:
+            self.est_tokens += _est_tokens(prompt_to_send) + res_est + 2500
+            self.ctx_source = "estimated"
+            usage_note = ""
+        log(
+            f"[Session:{self.role_base}] {turn_label} -> {reason} "
+            f"(model={self.model}, ctx={self.est_tokens} [{self.ctx_source}]{usage_note})"
+        )
+        return res, reason
+
+
+# ---------------------------------------------------------------------------
+# 1. Input Parsing & Pre-Flight Initialization (Phase 0)
+# ---------------------------------------------------------------------------
+requirement = str(args.get("requirement") or "").strip()
+task_id = str(args.get("task_id") or "").strip()
+plan_path = str(args.get("plan_handoff_path") or args.get("plan_path") or "").strip()
+skip_plan = bool(args.get("skip_plan", False))
+max_rounds = int(args.get("max_rounds", 3))
+max_gate_retries = int(args.get("max_gate_retries", 2))
+run_local_gate = bool(args.get("run_local_gate", True))
+requested_tier = str(args.get("tier") or "auto").strip()
+profile = str(args.get("profile") or "balanced").strip().lower()
+blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
+cache_ttl_seconds = int(args.get("cache_ttl_seconds", 240))
+context_watermark_tokens = int(args.get("context_watermark_tokens", 100_000))
+single_session_review_max_tokens = int(args.get("single_session_review_max_tokens", 35_000))
+inline_diff_max_bytes = int(args.get("inline_diff_max_bytes", 45_000))
+force_dual_session_review = bool(args.get("force_dual_session_review", False))
+wf_start_ts = time.monotonic()
+
+workspace_root = Path(WORKSPACES[0]).resolve() if WORKSPACES else Path.cwd().resolve()
+
+# Resolve existing active workflow when skipping plan OR when invoked bare (no requirement / task_id / plan_path)
+if not task_id and (skip_plan or plan_path or not requirement):
+    active_ptr = workspace_root / ".handoff" / ".active-workflow.json"
+    if active_ptr.exists():
+        ptr_data = json.loads(active_ptr.read_text(encoding="utf-8"))
+        cand_tid = str(ptr_data.get("task_id") or "").strip()
+        cand_state_path = workspace_root / ".handoff" / cand_tid / "state.json" if cand_tid else None
+        cand_plan_path = workspace_root / ".handoff" / cand_tid / "01-plan-handoff.md" if cand_tid else None
+        if skip_plan or plan_path:
+            task_id = cand_tid
+        elif cand_tid and cand_state_path and cand_state_path.exists() and cand_plan_path and cand_plan_path.exists():
+            cand_state = json.loads(cand_state_path.read_text(encoding="utf-8"))
+            if str(cand_state.get("status") or "").upper() != "APPROVED":
+                task_id = cand_tid
+                plan_path = str(cand_plan_path.relative_to(workspace_root))
+                skip_plan = True
+
+if task_id and not plan_path:
+    candidate = workspace_root / ".handoff" / task_id / "01-plan-handoff.md"
+    if candidate.exists():
+        plan_path = str(candidate.relative_to(workspace_root))
+        skip_plan = True
+elif plan_path:
+    resolved_plan = Path(plan_path)
+    if not resolved_plan.is_absolute():
+        resolved_plan = workspace_root / resolved_plan
+    if not resolved_plan.exists():
+        raise FileNotFoundError(f"Plan handoff file not found: {resolved_plan}")
+    skip_plan = True
+
+if skip_plan:
+    if not task_id:
+        raise ValueError(
+            "skip_plan=True requires an initialized workflow task_id (call init_workflow + "
+            "save_plan_handoff first, or pass args['task_id'] for an existing .handoff/<task-id>/)."
+        )
+    state_file = workspace_root / ".handoff" / task_id / "state.json"
+    if not state_file.exists():
+        raise FileNotFoundError(f"Workflow state not found for task_id={task_id!r}: {state_file}")
+    if not plan_path:
+        raise ValueError(
+            f"skip_plan=True requires an existing plan file for task_id={task_id!r} "
+            "(expected .handoff/<task-id>/01-plan-handoff.md or args['plan_handoff_path'])."
+        )
+elif not requirement:
+    raise ValueError(
+        "Missing required workflow argument: provide args['requirement'] to run planning, "
+        "or pass an existing args['task_id'] / args['plan_handoff_path'] with skip_plan=True."
+    )
+
+phase("0. Pre-Flight Context, Tier & Baseline Discovery (0 Token)")
+if not task_id:
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    task_id = f"{stamp}-{_slugify(requirement[:60])}"
+
+task_dir = workspace_root / ".handoff" / task_id
+state_path = task_dir / "state.json"
+standards_files, standards_excerpt = _collect_standards_excerpt(workspace_root)
+repo_layout = _collect_repo_layout(workspace_root)
+build_env_hint = _collect_build_env_hint(workspace_root)
+phase_metrics: dict[str, dict] = {}
+
+if state_path.exists():
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if not requirement:
+        requirement = str(state.get("requirement") or state.get("title") or task_id)
+    tier = _infer_tier(requirement, requested_tier if requested_tier.lower() != "auto" else str(state.get("tier") or "auto"))
+    if args.get("profile") is None and state.get("profile"):
+        profile = str(state["profile"])
+    if args.get("blocking_policy") is None and state.get("blocking_policy"):
+        blocking_policy = str(state["blocking_policy"]).upper()
+    git_baseline = state.get("git_baseline") or _capture_git_baseline(workspace_root)
+else:
+    tier = _infer_tier(requirement, requested_tier)
+    git_baseline = _capture_git_baseline(workspace_root)
+    state = {
+        "task_id": task_id,
+        "title": requirement[:60],
+        "requirement": requirement,
+        "workspace_path": str(workspace_root),
+        "status": "PLANNING",
+        "round": 1,
+        "max_rounds": max_rounds,
+        "tier": tier,
+        "profile": profile,
+        "blocking_policy": blocking_policy,
+        "git_baseline": git_baseline,
+        "standards_files": standards_files,
+        "plan_contract": None,
+        "sessions": {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []},
+        "artifacts": {"plan_handoff": None, "impl_handoffs": [], "reviews": [], "diffs": []},
+        "last_review": None,
+        "created_at": _utc_now(),
+        "updated_at": _utc_now(),
+    }
+
+models = _resolve_tier_models(tier, profile, args)
+wf_models = _resolve_workflow_models(models)
+state["tier"] = tier
+state["profile"] = profile
+state["blocking_policy"] = blocking_policy
+state["max_rounds"] = max_rounds
+state["standards_files"] = standards_files
+state["git_baseline"] = git_baseline
+state["model_display_names"] = models
+state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
+state["workflow_model_tiers"] = wf_models
+state.setdefault("sessions", {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []})
+state["context_policy"] = {
+    "cache_ttl_seconds": cache_ttl_seconds,
+    "context_watermark_tokens": context_watermark_tokens,
+    "single_session_review_max_tokens": single_session_review_max_tokens,
+    "inline_diff_max_bytes": inline_diff_max_bytes,
+}
+_persist_state(workspace_root, task_id, state)
+
+log(
+    f"[Pre-Flight] task_id={task_id} tier={tier} profile={profile} policy={blocking_policy} "
+    f"models(plan={models['planner']}->{wf_models['planner']}, "
+    f"work={models['implementer']}->{wf_models['implementer']}, "
+    f"rev={models['reviewer']}->{wf_models['reviewer']}) "
+    f"standards={standards_files}"
+    + (f" build_env=detected" if build_env_hint else "")
+)
+
+# ---------------------------------------------------------------------------
+# 2. Structured Schemas
+# ---------------------------------------------------------------------------
+SCOUT_SCHEMA = {
+    "type": "object",
+    "required": ["focus", "relevant_files", "key_symbols", "test_commands", "brief_markdown"],
+    "properties": {
+        "focus": {"type": "string"},
+        "relevant_files": {"type": "array", "items": {"type": "string"}},
+        "key_symbols": {"type": "array", "items": {"type": "string"}},
+        "test_commands": {"type": "array", "items": {"type": "string"}},
+        "brief_markdown": {"type": "string"},
+    },
+}
+
+PLAN_SCHEMA = {
+    "type": "object",
+    "required": ["plan_markdown", "planned_files", "fast_verify_commands", "full_verify_commands", "summary"],
+    "properties": {
+        "plan_markdown": {"type": "string"},
+        "recommended_tier": {"type": "string", "enum": ["S", "M", "L"]},
+        "planned_files": {"type": "array", "items": {"type": "string"}},
+        "fast_verify_commands": {"type": "array", "items": {"type": "string"}},
+        "full_verify_commands": {"type": "array", "items": {"type": "string"}},
+        "parallel_groups": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "files": {"type": "array", "items": {"type": "string"}},
+                    "goal": {"type": "string"},
+                },
+            },
+        },
+        "summary": {"type": "string"},
+    },
+}
+
+PLAN_CRITIQUE_SCHEMA = {
+    "type": "object",
+    "required": ["approved", "critical_gaps", "addendum_markdown"],
+    "properties": {
+        "approved": {"type": "boolean"},
+        "critical_gaps": {"type": "array", "items": {"type": "string"}},
+        "addendum_markdown": {"type": "string"},
+    },
+}
+
+IMPL_SCHEMA = {
+    "type": "object",
+    "required": ["round", "tests_passed", "impl_markdown", "summary"],
+    "properties": {
+        "round": {"type": "integer"},
+        "tests_passed": {"type": "boolean"},
+        "impl_markdown": {"type": "string"},
+        "summary": {"type": "string"},
+    },
+}
+
+ISSUE_ITEM_SCHEMA = {
+    "anyOf": [
+        {"type": "string"},
+        {
+            "type": "object",
+            "required": ["location", "title", "evidence", "fix_criteria"],
+            "properties": {
+                "location": {"type": "string"},
+                "title": {"type": "string"},
+                "evidence": {"type": "string"},
+                "fix_criteria": {"type": "string"},
+            },
+        },
+    ]
+}
+
+AXIS_REVIEW_SCHEMA = {
+    "type": "object",
+    "required": ["axis", "passed", "p0_issues", "p1_issues", "p2_issues", "markdown_report", "summary"],
+    "properties": {
+        "axis": {"type": "string", "enum": ["standards", "spec"]},
+        "passed": {"type": "boolean"},
+        "p0_issues": {"type": "array", "items": ISSUE_ITEM_SCHEMA},
+        "p1_issues": {"type": "array", "items": ISSUE_ITEM_SCHEMA},
+        "p2_issues": {"type": "array", "items": ISSUE_ITEM_SCHEMA},
+        "markdown_report": {"type": "string"},
+        "summary": {"type": "string"},
+    },
+}
+
+SURGEON_SCHEMA = {
+    "type": "object",
+    "required": ["root_cause", "fix_steps", "target_files"],
+    "properties": {
+        "root_cause": {"type": "string"},
+        "fix_steps": {"type": "array", "items": {"type": "string"}},
+        "target_files": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+# ---------------------------------------------------------------------------
+# 3. Phase 1: Tiered Planning (+ L-tier Scout & Critique) or Reuse Existing Plan
+# ---------------------------------------------------------------------------
+enable_plan_critique = bool(args.get("enable_plan_critique", tier == "L" and profile in ("balanced", "quality")))
+
+if skip_plan:
+    phase("1. Reuse Existing Plan Handoff (Planner Skipped)")
+    resolved_plan_file = Path(plan_path) if Path(plan_path).is_absolute() else (workspace_root / plan_path)
+    plan_markdown = resolved_plan_file.read_text(encoding="utf-8")
+    plan_contract = state.get("plan_contract") or _validate_plan_contract(
+        workspace_root, plan_markdown, [], [], [], []
+    )
+    state["plan_contract"] = plan_contract
+    state["artifacts"]["plan_handoff"] = str(resolved_plan_file.relative_to(workspace_root)) if resolved_plan_file.is_relative_to(workspace_root) else str(resolved_plan_file)
+    _persist_state(workspace_root, task_id, state)
+    log(f"[Plan Reused] task_id={task_id} -> {plan_path}")
+else:
+    scout_brief = ""
+    if tier == "L":
+        phase(f"1a. Parallel Read-Only Codebase Scouts ({models['scout']})")
+        scout_tasks = [
+            (
+                "Codebase & Call-Graph Scout",
+                f"""你是高信噪比只读摸底侦察员（严禁修改文件）。请针对需求快速扫描代码结构、受影响模块、核心接口签名与真实调用链：
+
+需求：{requirement}
+
+仓库顶层结构：
+{repo_layout}
+
+要求：
+1. 仅读取与需求强相关的模块、接口定义与调用方，跳过 lockfile / 构建产物 / 无关目录。
+2. 给出精确文件路径、关键符号签名与潜在耦合点，控制在 1500 字以内。""",
+            ),
+            (
+                "Tests & Conventions Scout",
+                f"""你是高信噪比只读摸底侦察员（严禁修改文件）。请快速核实当前仓库的构建/Lint/单测框架、真实可执行命令与同模块测试样例：
+
+需求：{requirement}
+
+已发现规范摘要：
+{standards_excerpt}
+
+要求：
+1. 找出现有的测试目录、1 个同模块代表性单测文件及真实可运行的快速单测命令与全量校验命令。
+2. 禁止编造占位命令，控制在 1000 字以内。""",
+            ),
+        ]
+        scout_handles = [
+            agent(
+                item[1],
+                schema=SCOUT_SCHEMA,
+                role=f"{item[0]} ({wf_models['scout']})",
+                type_name="planner-reviewer",
+                workspace="inherit",
+                model=wf_models["scout"],
+            )
+            for item in scout_tasks
+        ]
+        t_scouts = time.monotonic()
+        scout_results = await parallel(scout_handles, lambda h: h)
+        scouts_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        for sh in scout_handles:
+            _record_session_id(state["sessions"], "scout_session_ids", sh, multi=True)
+            su = _read_agent_tokens(sh)
+            if su:
+                for k in scouts_usage:
+                    scouts_usage[k] += su[k]
+        phase_metrics["scouts"] = _format_usage_metrics(scouts_usage, time.monotonic() - t_scouts)
+        scout_brief = "\n\n".join(
+            f"### Scout: {r['focus']}\n- Relevant files: {r['relevant_files']}\n- Test cmds: {r['test_commands']}\n{r['brief_markdown']}"
+            for r in scout_results
+        )[:12000]
+        log(f"[Scouts] collected ~{_est_tokens(scout_brief)} tokens brief")
+
+    phase(f"1. Plan & Plan Handoff ({models['planner']} · Tier {tier})")
+    build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
+    plan_prompt = f"""## 仓库既有编码与工程规范（静态基线，方案必须严格遵循）
+{standards_excerpt}
+
+## 仓库目录结构概览
+{repo_layout}{build_env_block}
+{f'''
+## 只读摸底摘要（Scout Brief — 请对其中 2-3 个最核心的文件直接 `read_file` 核验细节，防止摘要失真）
+{scout_brief}''' if scout_brief else ''}
+
+---
+请按只读 `/plan` 规范为以下需求输出结构化、无歧义的 **Plan Handoff**（严禁修改业务源代码，也无需手动调用 MCP 落盘，返回结构化 JSON 后由工作流引擎确定性落盘与契约校验）：
+
+- **Task ID**: `{task_id}`
+- **当前判定等级**: `Tier {tier}`（若核验代码后认为复杂度更高或更低，可在 `recommended_tier` 中修正为 `S`/`M`/`L`）
+- **需求**: {requirement}
+
+输出要求：
+1. `plan_markdown` 必须包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
+2. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）。
+3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符）。
+4. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。"""
+
+    t_plan = time.monotonic()
+    plan_handle = agent(
+        plan_prompt,
+        schema=PLAN_SCHEMA,
+        role=f"Planner ({wf_models['planner']})",
+        type_name="planner-reviewer",
+        workspace="inherit",
+        model=wf_models["planner"],
+    )
+    plan_res = await plan_handle
+    _record_session_id(state["sessions"], "planner_session_id", plan_handle, multi=False)
+    phase_metrics["planner"] = _format_usage_metrics(_read_agent_tokens(plan_handle), time.monotonic() - t_plan)
+
+    plan_markdown = plan_res["plan_markdown"].strip()
+    rec_tier = str(plan_res.get("recommended_tier") or "").strip().upper()
+    if rec_tier in ("S", "M", "L") and rec_tier != tier and requested_tier.lower() == "auto":
+        log(f"[Tier Refined] {tier} -> {rec_tier} by Planner")
+        tier = rec_tier
+        models = _resolve_tier_models(tier, profile, args)
+        wf_models = _resolve_workflow_models(models)
+        state["tier"] = tier
+        state["model_display_names"] = models
+        state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
+        state["workflow_model_tiers"] = wf_models
+
+    # Optional L-tier lightweight pre-implementation Plan Critique
+    if tier == "L" and enable_plan_critique:
+        phase(f"1b. Pre-Impl Plan Critique ({models['plan_critic']})")
+        critique_prompt = f"""## 仓库规范基线
+{standards_excerpt}
+
+## 待审技术规划（Plan Handoff）
+{plan_markdown}
+
+---
+你是独立视角的轻量架构挑刺审查员（严禁改代码，单轮快速审查）。请重点检查该方案是否存在：
+1. 遗漏的调用方、破坏性兼容变更或边界条件漏洞；
+2. 并发竞态、数据一致性或安全隐患；
+3. 不可执行的验收标准或遗漏的关键测试覆盖。
+仅报告真正会引发返工的 `critical_gaps`（无关键漏洞则 `approved=true`）。"""
+        t_crit = time.monotonic()
+        critique_handle = agent(
+            critique_prompt,
+            schema=PLAN_CRITIQUE_SCHEMA,
+            role=f"Plan Critic ({wf_models['plan_critic']})",
+            type_name="planner-reviewer",
+            workspace="inherit",
+            model=wf_models["plan_critic"],
+        )
+        critique_res = await critique_handle
+        _record_session_id(state["sessions"], "plan_critic_session_id", critique_handle, multi=False)
+        phase_metrics["plan_critic"] = _format_usage_metrics(_read_agent_tokens(critique_handle), time.monotonic() - t_crit)
+        if not critique_res.get("approved") and critique_res.get("critical_gaps"):
+            gaps_md = "\n".join(f"- {g}" for g in critique_res["critical_gaps"])
+            addendum = critique_res.get("addendum_markdown") or ""
+            plan_markdown += f"\n\n---\n## Plan Critique 补充约束（实施前必遵守）\n{gaps_md}\n\n{addendum}".strip()
+            log(f"[Plan Critique] folded {len(critique_res['critical_gaps'])} critical gap(s) into Plan Handoff")
+        else:
+            log("[Plan Critique] APPROVED (no critical gaps)")
+
+    plan_file = task_dir / "01-plan-handoff.md"
+    plan_file.parent.mkdir(parents=True, exist_ok=True)
+    plan_file.write_text(plan_markdown + "\n", encoding="utf-8")
+    plan_path = str(plan_file.relative_to(workspace_root))
+
+    plan_contract = _validate_plan_contract(
+        workspace_root,
+        plan_markdown,
+        plan_res.get("planned_files") or [],
+        plan_res.get("fast_verify_commands") or [],
+        plan_res.get("full_verify_commands") or [],
+        plan_res.get("parallel_groups") or [],
+    )
+    state["plan_contract"] = plan_contract
+    state["status"] = "READY_FOR_IMPL"
+    state["artifacts"]["plan_handoff"] = plan_path
+    _persist_state(workspace_root, task_id, state)
+    log(
+        f"[Plan Saved] {plan_path} ac={len(plan_contract['ac_ids'])} "
+        f"planned_files={len(plan_contract['planned_files'])} warnings={len(plan_contract['warnings'])}"
+    )
+
+static_plan_text = _strip_volatile_plan_headers(plan_markdown)
+plan_contract = state.get("plan_contract") or {}
+planned_files = plan_contract.get("planned_files") or []
+fast_verify_cmds = plan_contract.get("fast_verify_commands") or []
+full_verify_cmds = plan_contract.get("full_verify_commands") or plan_contract.get("verify_commands") or fast_verify_cmds
+parallel_groups = plan_contract.get("parallel_groups") or []
+
+# ---------------------------------------------------------------------------
+# 4. Phase 2-3: Cache-Locked Work Agent Implementation (+ Optional L-tier Parallel Groups)
+# ---------------------------------------------------------------------------
+work_session = ManagedSession(
+    role_base=f"Work Agent ({wf_models['implementer']})",
+    type_name="code-implementer",
+    model=wf_models["implementer"],
+    ttl_seconds=cache_ttl_seconds,
+    watermark_tokens=context_watermark_tokens,
+    display_model=models["implementer"],
+)
+
+parallel_notes = ""
+if tier == "L" and len(parallel_groups) >= 2:
+    phase(f"2a. Disjoint Sub-Module Parallel Implementation ({models['implementer']} x{len(parallel_groups)})")
+
+    def _build_group_prompt(grp: dict) -> str:
+        return f"""## 仓库既有规范基线（静态前缀）
+{standards_excerpt}
+
+## 完整技术规划（Plan Handoff）
+{static_plan_text}
+
+---
+你是 L 级并行实施子工（严格只修改分配给本分组的文件，严禁越界修改其他分组文件）：
+- **分组名称**: `{grp['name']}`
+- **专属文件列表**: {grp['files']}
+- **子目标**: {grp['goal']}
+
+要求：
+1. 只读必要上下游接口，精准实施本分组代码与单测。
+2. 运行本分组快速验证命令（如有：{fast_verify_cmds}）。
+3. 返回精简实施摘要（无需手动调用 MCP 落盘）。"""
+
+    grp_handles = [
+        agent(
+            _build_group_prompt(g),
+            schema=IMPL_SCHEMA,
+            role=f"Parallel Worker:{g['name']} ({wf_models['implementer']})",
+            type_name="code-implementer",
+            workspace="inherit",
+            model=wf_models["implementer"],
+        )
+        for g in parallel_groups
+    ]
+    t_par = time.monotonic()
+    grp_results = await parallel(grp_handles, lambda h: h)
+    par_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    for gh in grp_handles:
+        _record_session_id(state["sessions"], "parallel_worker_session_ids", gh, multi=True)
+        gu = _read_agent_tokens(gh)
+        if gu:
+            for k in par_usage:
+                par_usage[k] += gu[k]
+    phase_metrics["parallel_impl"] = _format_usage_metrics(par_usage, time.monotonic() - t_par)
+    parallel_notes = "\n".join(f"- `{g['name']}`: {r['summary']} (tests_passed={r['tests_passed']})" for g, r in zip(parallel_groups, grp_results))
+    log(f"[Parallel Impl] completed {len(grp_results)} disjoint sub-module groups")
+
+phase(f"2-3. Work Agent Implement & Local Verify ({models['implementer']} · Round 1)")
+work_build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
+work_static_prefix = f"""## 仓库既有编码与工程规范（静态基线，编码必须严格遵循）
+{standards_excerpt}{work_build_env_block}
+
+## 技术规划文档（`{plan_path}`）
+{static_plan_text}"""
+
+if run_local_gate and fast_verify_cmds:
+    verify_instruction_r1 = (
+        f"开发循环及提交前仅需跑通快速定向验证命令：`{fast_verify_cmds}`；"
+        f"**无需重复运行耗时的全量门禁命令**（Phase 3.5 本地确定性门禁将在你返回后自动统一执行一次全量校验，失败则 0 Review Token 打回）。"
+    )
+    verify_instruction_fix = (
+        f"仅需跑通快速定向校验 `{fast_verify_cmds}` 确认修复生效，**无需重复跑全量门禁**（Phase 3.5 会自动统一执行）。"
+    )
+else:
+    verify_instruction_r1 = (
+        f"迭代开发期优先运行快速定向命令：`{fast_verify_cmds or ['(按规划测试命令)']}`；"
+        f"准备提交前必须跑通全量校验命令：`{full_verify_cmds or ['(按规划测试命令)']}`。"
+    )
+    verify_instruction_fix = (
+        f"先跑快速定向校验 `{fast_verify_cmds or ['(受影响单测)']}`，确认通过后再跑全量校验 `{full_verify_cmds or ['(全量校验)']}`。"
+    )
+
+impl_r1_prompt = f"""{work_static_prefix}
+{f'''
+## 并行子模块已完成进展（请完成集成联调与全量验证）
+{parallel_notes}''' if parallel_notes else ''}
+
+---
+你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：
+1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，**禁止随意扩大改动范围**。
+2. {verify_instruction_r1}
+3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
+4. 返回 JSON 结构结果（`round=1`、`tests_passed`、`impl_markdown`、`summary`）。"""
+
+impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, IMPL_SCHEMA, "Implement R1")
+
+
+async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict) -> tuple[dict, dict, dict, str]:
+    """Run Phase 3.5 0-Token local gate; bounce back at 0 Review cost on failure; persist impl handoff."""
+    consecutive_gate_fails = 0
+    latest_impl = current_impl_res
+    while True:
+        diff_bundle = _capture_task_diff_bundle(workspace_root, git_baseline.get("initial_dirty_files") or [])
+        gate_res = _run_local_quality_gate(
+            ws=workspace_root,
+            tdir=task_dir,
+            round_num=round_num,
+            attempt=consecutive_gate_fails + 1,
+            impl_tests_passed=bool(latest_impl.get("tests_passed", True)),
+            verify_commands=full_verify_cmds,
+            diff_bundle=diff_bundle,
+            planned_files=planned_files,
+            execute_commands=run_local_gate,
+        )
+        if gate_res["passed"]:
+            impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res)
+            log(f"[Local Gate R{round_num}] PASS -> {impl_rel} (changed={len(diff_bundle['changed_files'])}, patch={diff_bundle['patch_bytes']}B)")
+            return latest_impl, diff_bundle, gate_res, impl_rel
+
+        consecutive_gate_fails += 1
+        log(f"[Local Gate R{round_num}] FAIL (attempt {consecutive_gate_fails}/{max_gate_retries}): {len(gate_res['failures'])} failure(s)")
+        if consecutive_gate_fails > max_gate_retries:
+            impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res)
+            log(f"[Local Gate R{round_num}] Exhausted local retries; proceeding to Review with recorded failures.")
+            return latest_impl, diff_bundle, gate_res, impl_rel
+
+        failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
+        surgeon_advice = ""
+        if consecutive_gate_fails >= 2:
+            phase(f"3.5b. Surgeon Escalation on Local Gate Stall ({models['surgeon']})")
+            surgeon_prompt = f"""你是短上下文外科手术诊断专家（严禁直接大改代码，仅定位根因与最小补丁方案）。
+
+## 核心规划摘要
+{static_plan_text[:6000]}
+
+## 当前变更统计
+{diff_bundle.get("diff_stat") or diff_bundle.get("status")}
+
+## 连续失败的本地质量门禁报错
+{failure_text}
+
+请直接读取报错指向的 1-3 个核心文件定位根因，输出精确的 `root_cause`、`target_files` 与逐步 `fix_steps`。"""
+            t_sg = time.monotonic()
+            surgeon_handle = agent(
+                surgeon_prompt,
+                schema=SURGEON_SCHEMA,
+                role=f"Surgeon ({wf_models['surgeon']})",
+                type_name="planner-reviewer",
+                workspace="inherit",
+                model=wf_models["surgeon"],
+            )
+            surgeon_res = await surgeon_handle
+            _record_session_id(state["sessions"], "surgeon_session_ids", surgeon_handle, multi=True)
+            phase_metrics[f"surgeon_gate_r{round_num}_{consecutive_gate_fails}"] = _format_usage_metrics(
+                _read_agent_tokens(surgeon_handle), time.monotonic() - t_sg
+            )
+            surgeon_advice = (
+                f"\n\n### 外科手术诊断建议（来自 {models['surgeon']}）\n"
+                f"- **根因**: {surgeon_res['root_cause']}\n"
+                f"- **目标文件**: {surgeon_res['target_files']}\n"
+                + "\n".join(f"- 步骤: {s}" for s in surgeon_res["fix_steps"])
+            )
+
+        phase(f"3.5. Local Gate Fast Fix Bounce-Back (0 Review Token · R{round_num} Try {consecutive_gate_fails})")
+        warm_gate_fix = f"""Phase 3.5 本地确定性质量门禁未通过（未消耗 Review 额度），请直接修复以下硬性失败项并重新跑通校验：
+
+{failure_text}{surgeon_advice}
+
+要求：仅修复上述失败项并重新执行校验命令，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`）。"""
+
+        cold_gate_fix = f"""{work_static_prefix}
+
+## 当前仓库变更概览
+{diff_bundle.get("diff_stat") or diff_bundle.get("status")}
+
+---
+{warm_gate_fix}"""
+
+        latest_impl, _ = await work_session.run_turn(warm_gate_fix, cold_gate_fix, IMPL_SCHEMA, f"LocalGateFix R{round_num}.{consecutive_gate_fails}")
+
+
+impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(1, impl_res)
+
+# ---------------------------------------------------------------------------
+# 5. Phase 4 & 5: Cache-First Dual-Axis Review + 0-Token Gatekeeper + Fix Loop
+# ---------------------------------------------------------------------------
+single_reviewer = None
+standards_reviewer = None
+spec_reviewer = None
+review_mode = ""
+prev_patch_text = ""
+prev_changed_files: set[str] = set()
+prev_standards_passed = False
+prev_spec_passed = False
+prev_p0_keys: set[str] = set()
+final_review = None
+
+
+def _build_diff_context_block(bundle: dict, patch_rel: str) -> str:
+    if bundle["patch_bytes"] <= inline_diff_max_bytes:
+        return f"""### 变更文件与状态
+```text
+{bundle.get("status") or "(clean)"}
+```
+### 任务净变更 Diff（-U6 函数上下文，完整文件亦保存于 `{patch_rel}`）
+```diff
+{bundle.get("full_patch") or "(empty diff)"}
+```"""
+
+    # Production-first tiered inlining: inline production source diffs first up to budget,
+    # then test diffs if space remains, and index omitted large files instead of dropping all diffs.
+    entries = list(bundle.get("file_patches") or [])
+    if entries:
+        ordered = [e for e in entries if not e.get("is_test")] + [e for e in entries if e.get("is_test")]
+        inlined_texts: list[str] = []
+        omitted_lines: list[str] = []
+        used_bytes = 0
+        for idx, entry in enumerate(ordered):
+            entry_bytes = int(entry.get("bytes") or len(str(entry.get("text") or "").encode("utf-8")))
+            tag = "test" if entry.get("is_test") else "prod"
+            if used_bytes + entry_bytes <= inline_diff_max_bytes:
+                inlined_texts.append(str(entry["text"]))
+                used_bytes += entry_bytes
+            elif idx == 0 and not entry.get("is_test"):
+                # Ensure Reviewer always sees at least the leading production file within budget
+                clipped = str(entry["text"])[:max(2000, inline_diff_max_bytes)] + f"\n... [truncated; full diff at `{patch_rel}`]"
+                inlined_texts.append(clipped)
+                used_bytes += len(clipped.encode("utf-8"))
+                omitted_lines.append(f"- `{entry['path']}` ({entry_bytes}B, `{tag}`, 已截断，完整见 `{patch_rel}`)")
+            else:
+                omitted_lines.append(f"- `{entry['path']}` ({entry_bytes}B, `{tag}`, 未内联，按需 `read_file` 或查 `{patch_rel}`)")
+
+        omitted_block = "\n".join(omitted_lines) or "- 无"
+        return f"""### 变更文件与分层内联策略（总 Diff {bundle['patch_bytes']}B > 阈值 {inline_diff_max_bytes}B，已优先内联生产代码）
+- **完整补丁文件**: `{patch_rel}`
+- **变更文件清单**: {bundle.get("changed_files") or []}
+- **未内联的大体积文件（多为单测或大文件，按需 `read_file` 核验）**:
+{omitted_block}
+```text
+{bundle.get("diff_stat") or ""}
+{bundle.get("staged_diff_stat") or ""}
+```
+### 优先内联 Diff（生产代码优先，-U6 上下文，已内联 {used_bytes}B）
+```diff
+{chr(10).join(inlined_texts) or "(empty diff)"}
+```"""
+
+    return f"""### 变更文件与统计（Diff 体积 {bundle['patch_bytes']}B 超过内联阈值 {inline_diff_max_bytes}B，已分层落盘防窗口膨胀）
+- **完整补丁文件**: `{patch_rel}`（请按需分段 `read_file` 或直读重点修改函数体）
+- **变更文件清单**: {bundle.get("changed_files") or []}
+```text
+{bundle.get("diff_stat") or ""}
+{bundle.get("staged_diff_stat") or ""}
+```"""
+
+
+def _build_standards_tail(round_num: int, is_recheck: bool, prev_blocking: list[str], inc_diff: str) -> str:
+    if not is_recheck:
+        return f"""---
+### 评审任务指令（Standards 轴 · 代码规范与工程质量）
+你是全新独立上下文的 **Standards 轴代码审查员**（严禁修改业务代码），负责第 {round_num} 轮评审：
+1. 基于上述静态规范与净变更 Diff 审查代码；**对存在复杂逻辑/并发/资源生命周期的改动块，务必 `read_file` 读取所在完整函数体/类上下文**，绝不仅凭孤立几行 Diff 下结论。
+2. 重点排查：违反仓库文档规范、逻辑 Bug、安全漏洞（注入/越权/密钥泄露）、数据损坏、并发竞态、破坏性接口变更，以及下述启发式基线（跳过已由 linter/formatter 强制检查的纯格式项）：
+{STANDARDS_SMELL_BASELINE}
+3. **证据门槛（强制）**：每条 `p0_issues` / `p1_issues` 必须给出 `location`（`file:line`）、`title`、`evidence`（可复现触发场景/输入或违反的具体规范条款）与 `fix_criteria`；缺乏实证的主观风格/命名建议一律归入 `p2_issues`。
+4. 返回 JSON（`axis="standards"`）。"""
+    return f"""---
+### 复审任务指令（Standards 轴 · Round {round_num} · Scope Lock）
+本轮为增量复审，严格遵守 **Scope Lock（复审范围锁定）**：
+- **上一轮未清零阻断项**:
+{chr(10).join(f'  - {x}' for x in prev_blocking) or '  - 无'}
+- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
+```diff
+{inc_diff}
+```
+要求：
+1. 逐条核验上一轮 `[Standards]` 阻断项是否彻底修复，并直读被修改函数的最新完整上下文检查是否引入新回归。
+2. **禁止对未改动的老代码新开主观 P1**；仅当上一轮问题未彻底修复或本轮修复引入新缺陷时才报 P0/P1。
+3. 返回 JSON（`axis="standards"`）。"""
+
+
+def _build_spec_tail(round_num: int, is_recheck: bool, prev_blocking: list[str], inc_diff: str, oop_files: list[str]) -> str:
+    oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
+    if not is_recheck:
+        return f"""---
+### 评审任务指令（Spec 轴 · 需求与规划规格对齐）
+你是独立视角的 **Spec 轴代码审查员**（严禁修改业务代码，**绝不被 Standards 轴结论掩盖或干扰**），负责第 {round_num} 轮评审：
+{oop_line}
+1. 逐条对照上方 `01-plan-handoff.md` 与全部 `AC-*` 验收标准及实际代码改动（必要时 `read_file` 核验关键函数行为），核查：
+   (a) 缺失或仅部分实现的规划需求 / AC；
+   (b) 未经规划要求的范围蔓延（scope creep）；
+   (c) 表面实现但行为逻辑、边界条件或接口契约与规划不符的缺陷。
+2. **证据门槛（强制）**：每条 `p0_issues` / `p1_issues` 必须引用对应 `AC-*`/规划条目，给出 `location`、`title`、`evidence` 与 `fix_criteria`；说明微调类归入 `p2_issues`。
+3. 返回 JSON（`axis="spec"`），`markdown_report` 中附逐条 AC 核对表。"""
+    return f"""---
+### 复审任务指令（Spec 轴 · Round {round_num} · Scope Lock）
+本轮为增量复审（**严禁被 Standards 轴掩盖**），严格遵守 **Scope Lock（复审范围锁定）**：
+{oop_line}
+- **上一轮未清零阻断项**:
+{chr(10).join(f'  - {x}' for x in prev_blocking) or '  - 无'}
+- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
+```diff
+{inc_diff}
+```
+要求：
+1. 逐条核验上一轮 `[Spec]` 阻断项与对应 AC 是否彻底达成，并检查本轮修复是否破坏既有 AC 或引入范围蔓延。
+2. **禁止对未改动的老代码新开主观 P1**。
+3. 返回 JSON（`axis="spec"`）。"""
+
+
+for round_num in range(1, max_rounds + 1):
+    # Save round diff patch deterministically
+    diffs_dir = task_dir / "diffs"
+    diffs_dir.mkdir(parents=True, exist_ok=True)
+    patch_file = diffs_dir / f"r{round_num}.patch"
+    curr_patch_text = diff_bundle.get("full_patch") or ""
+    patch_file.write_text(curr_patch_text + "\n", encoding="utf-8")
+    patch_rel = str(patch_file.relative_to(workspace_root))
+    if patch_rel not in state["artifacts"].setdefault("diffs", []):
+        state["artifacts"]["diffs"].append(patch_rel)
+
+    diff_block = _build_diff_context_block(diff_bundle, patch_rel)
+    gate_summary = f"Local Gate Passed: {gate_res['passed']} | Warnings: {gate_res.get('warnings') or ['无']}"
+
+    # Frozen Static Shared Prefix (Layer 1 + Layer 2) — byte-identical across both axes
+    shared_static_prefix = f"""## [Layer 1 · Static] 仓库编码规范与工程基线
+{standards_excerpt}
+
+## [Layer 1 · Static] 技术规划文档（`{plan_path}`）
+{static_plan_text}
+
+## [Layer 2 · Round Context] 实施摘要与净变更快照
+- **实施交接文档**: `{impl_handoff_rel}`
+- **实施摘要**: {impl_res.get("summary", "")}
+- **本地门禁**: {gate_summary}
+
+{diff_block}"""
+
+    curr_changed_files = set(diff_bundle.get("changed_files") or [])
+    inc_diff = _compute_incremental_patch(prev_patch_text, curr_patch_text) if round_num >= 2 else ""
+    prev_blocking_all = [*(final_review.get("p0_issues") or []), *(final_review.get("p1_issues") or [])] if final_review else []
+    oop_files = gate_res.get("out_of_plan_files") or []
+
+    # Decide Review Architecture on Round 1 by measured payload tokens + tier
+    if round_num == 1:
+        payload_tokens = _est_tokens(shared_static_prefix)
+        use_dual_sessions = force_dual_session_review or tier == "L" or payload_tokens > single_session_review_max_tokens
+        if use_dual_sessions:
+            review_mode = "dual-session-parallel"
+            standards_reviewer = ManagedSession(
+                role_base=f"Standards Reviewer ({wf_models['standards_reviewer']})",
+                type_name="planner-reviewer",
+                model=wf_models["standards_reviewer"],
+                ttl_seconds=cache_ttl_seconds,
+                watermark_tokens=context_watermark_tokens,
+                display_model=models["standards_reviewer"],
+            )
+            spec_reviewer = ManagedSession(
+                role_base=f"Spec Reviewer ({wf_models['spec_reviewer']})",
+                type_name="planner-reviewer",
+                model=wf_models["spec_reviewer"],
+                ttl_seconds=cache_ttl_seconds,
+                watermark_tokens=context_watermark_tokens,
+                display_model=models["spec_reviewer"],
+            )
+            reviewer_label = (
+                f"Standards={models['standards_reviewer']} ({wf_models['standards_reviewer']}), "
+                f"Spec={models['spec_reviewer']} ({wf_models['spec_reviewer']})"
+            )
+        else:
+            review_mode = "single-session-two-turn"
+            single_reviewer = ManagedSession(
+                role_base=f"Dual-Axis Reviewer ({wf_models['reviewer']})",
+                type_name="planner-reviewer",
+                model=wf_models["reviewer"],
+                ttl_seconds=cache_ttl_seconds,
+                watermark_tokens=context_watermark_tokens,
+                display_model=models["reviewer"],
+            )
+            reviewer_label = f"{models['reviewer']} ({wf_models['reviewer']})"
+        log(f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) tier={tier} -> mode={review_mode}")
+
+    phase(f"4. Independent Dual-Axis Review ({review_mode} · Round {round_num})")
+
+    # Round >= 2 Axis Skip Logic: skip an axis that already PASSed if no new files were added
+    newly_added_files = curr_changed_files - prev_changed_files
+    run_standards = (round_num == 1) or (not prev_standards_passed) or bool(newly_added_files)
+    run_spec = (round_num == 1) or (not prev_spec_passed) or bool(newly_added_files) or bool(oop_files)
+
+    if review_mode == "single-session-two-turn":
+        assert single_reviewer is not None
+        if run_standards:
+            std_tail = _build_standards_tail(round_num, round_num >= 2, prev_blocking_all, inc_diff)
+            std_warm = std_tail if round_num >= 2 else (shared_static_prefix + "\n\n" + std_tail)
+            std_cold = shared_static_prefix + "\n\n" + std_tail
+            standards_res, _ = await single_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
+        else:
+            standards_res = {
+                "axis": "standards",
+                "passed": True,
+                "p0_issues": [],
+                "p1_issues": [],
+                "p2_issues": [],
+                "markdown_report": "上一轮已 PASS，本轮未新增文件，增量跳过（0 Token）。",
+                "summary": "Inherited PASS (axis skipped on incremental re-review).",
+            }
+            log(f"[Axis Skip R{round_num}] Standards axis inherited PASS (0 Token)")
+
+        if run_spec:
+            spec_tail = _build_spec_tail(round_num, round_num >= 2, prev_blocking_all, inc_diff, oop_files)
+            # In single-session mode, Turn 2 reuses Turn 1's warmed prefix cache (~90% hit)!
+            spec_warm = spec_tail
+            spec_cold = shared_static_prefix + "\n\n" + spec_tail
+            spec_res, _ = await single_reviewer.run_turn(spec_warm, spec_cold, AXIS_REVIEW_SCHEMA, f"Spec R{round_num}")
+        else:
+            spec_res = {
+                "axis": "spec",
+                "passed": True,
+                "p0_issues": [],
+                "p1_issues": [],
+                "p2_issues": [],
+                "markdown_report": "上一轮已 PASS，本轮无越界或新增文件，增量跳过（0 Token）。",
+                "summary": "Inherited PASS (axis skipped on incremental re-review).",
+            }
+            log(f"[Axis Skip R{round_num}] Spec axis inherited PASS (0 Token)")
+    else:
+        assert standards_reviewer is not None and spec_reviewer is not None
+
+        async def _run_std_axis() -> dict:
+            if not run_standards:
+                log(f"[Axis Skip R{round_num}] Standards axis inherited PASS (0 Token)")
+                return {
+                    "axis": "standards",
+                    "passed": True,
+                    "p0_issues": [],
+                    "p1_issues": [],
+                    "p2_issues": [],
+                    "markdown_report": "上一轮已 PASS，本轮未新增文件，增量跳过（0 Token）。",
+                    "summary": "Inherited PASS (axis skipped on incremental re-review).",
+                }
+            std_tail = _build_standards_tail(round_num, round_num >= 2, prev_blocking_all, inc_diff)
+            std_warm = std_tail if round_num >= 2 else (shared_static_prefix + "\n\n" + std_tail)
+            std_cold = shared_static_prefix + "\n\n" + std_tail
+            res, _ = await standards_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
+            return res
+
+        async def _run_spec_axis() -> dict:
+            if not run_spec:
+                log(f"[Axis Skip R{round_num}] Spec axis inherited PASS (0 Token)")
+                return {
+                    "axis": "spec",
+                    "passed": True,
+                    "p0_issues": [],
+                    "p1_issues": [],
+                    "p2_issues": [],
+                    "markdown_report": "上一轮已 PASS，本轮无越界或新增文件，增量跳过（0 Token）。",
+                    "summary": "Inherited PASS (axis skipped on incremental re-review).",
+                }
+            spec_tail = _build_spec_tail(round_num, round_num >= 2, prev_blocking_all, inc_diff, oop_files)
+            spec_warm = spec_tail if round_num >= 2 else (shared_static_prefix + "\n\n" + spec_tail)
+            spec_cold = shared_static_prefix + "\n\n" + spec_tail
+            res, _ = await spec_reviewer.run_turn(spec_warm, spec_cold, AXIS_REVIEW_SCHEMA, f"Spec R{round_num}")
+            return res
+
+        standards_res, spec_res = await parallel(
+            [_run_std_axis, _run_spec_axis],
+            lambda fn: fn(),
+        )
+
+    # 0-Token Deterministic Gatekeeper Merge & State Persistence
+    final_review = _deterministic_gatekeeper_merge(
+        ws=workspace_root,
+        tid=task_id,
+        round_num=round_num,
+        max_rounds_val=max_rounds,
+        state=state,
+        standards_res=standards_res,
+        spec_res=spec_res,
+        reviewer_label=reviewer_label,
+        review_mode=review_mode,
+    )
+    prev_patch_text = curr_patch_text
+    prev_changed_files = curr_changed_files
+    prev_standards_passed = final_review["standards_passed"]
+    prev_spec_passed = final_review["spec_passed"]
+
+    p0_count = final_review["p0_count"]
+    p1_count = final_review["p1_count"]
+    p2_count = final_review["p2_count"]
+    blocking_count = final_review["blocking_count"]
+    verdict = final_review["verdict"]
+
+    log(
+        f"[Gatekeeper 0-Token R{round_num}] verdict={verdict} p0={p0_count} "
+        f"(standards={final_review['standards_p0_count']}, spec={final_review['spec_p0_count']}) "
+        f"p1={p1_count} (standards={final_review['standards_p1_count']}, spec={final_review['spec_p1_count']}) "
+        f"p2={p2_count} -> {final_review['review_path']}"
+    )
+
+    if verdict == "APPROVED" and blocking_count == 0:
+        log(f"[Done] Task {task_id} APPROVED with 0 blocking issues at Round {round_num} (optional P2={p2_count}).")
+        break
+
+    if round_num >= max_rounds:
+        log(
+            f"[Escalated] Task {task_id} still has {p0_count} P0 and {p1_count} P1 issue(s) "
+            f"after {max_rounds} rounds."
+        )
+        break
+
+    # Phase 5: Bounce-Back Fix with TTL+Watermark Guard & Persistent P0 Surgeon Escalation
+    next_round = round_num + 1
+    p0_issues = final_review["p0_issues"]
+    p1_issues = final_review["p1_issues"]
+    curr_p0_keys = {re.sub(r"\s+", " ", x).lower() for x in p0_issues}
+    repeated_p0 = bool(prev_p0_keys and curr_p0_keys.intersection(prev_p0_keys))
+    prev_p0_keys = curr_p0_keys
+
+    surgeon_block = ""
+    if round_num >= 2 and (repeated_p0 or p0_count > 0):
+        phase(f"5a. Surgeon Escalation for Persistent P0 ({models['surgeon']} · Round {next_round})")
+        surgeon_prompt = f"""你是短上下文外科手术专家（不替换主 Work Agent 缓存，只产出精确根因与最小补丁方案）。
+
+## 规划关键约束
+{static_plan_text[:6000]}
+
+## 持续未清零的 P0 问题
+{chr(10).join(f'- {x}' for x in p0_issues)}
+
+## 当前增量变更
+```diff
+{inc_diff or curr_patch_text[:8000]}
+```
+请直接读取相关 1-3 个核心文件，输出 `root_cause`、`target_files` 和可一步到位的 `fix_steps`。"""
+        t_sg2 = time.monotonic()
+        s_handle = agent(
+            surgeon_prompt,
+            schema=SURGEON_SCHEMA,
+            role=f"Surgeon ({wf_models['surgeon']})",
+            type_name="planner-reviewer",
+            workspace="inherit",
+            model=wf_models["surgeon"],
+        )
+        s_res = await s_handle
+        _record_session_id(state["sessions"], "surgeon_session_ids", s_handle, multi=True)
+        phase_metrics[f"surgeon_p0_r{next_round}"] = _format_usage_metrics(
+            _read_agent_tokens(s_handle), time.monotonic() - t_sg2
+        )
+        surgeon_block = (
+            f"\n\n### 外科手术诊断方案（来自 {models['surgeon']}）\n"
+            f"- **根因**: {s_res['root_cause']}\n"
+            f"- **目标文件**: {s_res['target_files']}\n"
+            + "\n".join(f"- 修复步骤: {step}" for step in s_res["fix_steps"])
+        )
+
+    phase(f"5. Blocking Fix Bounce-Back ({models['implementer']} · Round {next_round})")
+    p0_bullets = "\n".join(f"- [P0] {item}" for item in p0_issues) or "- 无"
+    p1_bullets = "\n".join(f"- [P1] {item}" for item in p1_issues) or "- 无"
+
+    # Append-Only Warm Fix Prompt (NEVER re-dump full plan/impl docs into warm Work Agent!)
+    warm_fix_prompt = f"""独立双轴 Code Review（Round {round_num}）发现 {blocking_count} 项必修复阻断问题（报告：`{final_review['review_path']}`），请在本会话直接增量修复（**无需重读全量 Plan 或上一轮 Impl Handoff**）：
+
+- **P0 阻断性问题**：
+{p0_bullets}
+- **P1 重要问题**{"（门禁必修复）" if blocking_policy != "P0" else "（当前 P0-only 策略可选）"}：
+{p1_bullets}{surgeon_block}
+
+要求：
+1. 逐条彻底修复全部必修复项（P2 暂不改动，留待收尾后汇报用户）。
+2. {verify_instruction_fix}
+3. 返回 JSON（`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`）。"""
+
+    # Compact Checkpoint Reboot Prompt (only used if Work Agent cache TTL expired or context > watermark)
+    cold_fix_prompt = f"""{work_static_prefix}
+
+## 当前仓库净变更概览（Checkpoint Clean Reboot）
+{diff_bundle.get("diff_stat") or diff_bundle.get("status")}
+
+---
+{warm_fix_prompt}"""
+
+    impl_res, _ = await work_session.run_turn(warm_fix_prompt, cold_fix_prompt, IMPL_SCHEMA, f"Fix R{next_round}")
+    impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(next_round, impl_res)
+
+final_p2 = list((final_review or {}).get("p2_issues") or [])
+rev_reboots = (
+    (single_reviewer.reboots if single_reviewer else 0)
+    + (standards_reviewer.reboots if standards_reviewer else 0)
+    + (spec_reviewer.reboots if spec_reviewer else 0)
+)
+
+# Persist real session IDs and per-phase + workflow token/timing metrics into state.json
+sessions_map = state.setdefault("sessions", {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []})
+if work_session.conversation_ids:
+    sessions_map["implementer_session_id"] = work_session.conversation_ids[-1]
+    sessions_map["implementer_session_ids"] = list(work_session.conversation_ids)
+rev_cids: list[str] = []
+for r_sess in (single_reviewer, standards_reviewer, spec_reviewer):
+    if r_sess is not None:
+        for cid in r_sess.conversation_ids:
+            if cid not in rev_cids:
+                rev_cids.append(cid)
+if rev_cids:
+    sessions_map["reviewer_session_ids"] = rev_cids
+
+phase_metrics["implementer"] = _format_usage_metrics(work_session.total_usage(), work_session.total_duration_seconds)
+if single_reviewer is not None:
+    phase_metrics["reviewer"] = _format_usage_metrics(single_reviewer.total_usage(), single_reviewer.total_duration_seconds)
+if standards_reviewer is not None:
+    phase_metrics["standards_reviewer"] = _format_usage_metrics(standards_reviewer.total_usage(), standards_reviewer.total_duration_seconds)
+if spec_reviewer is not None:
+    phase_metrics["spec_reviewer"] = _format_usage_metrics(spec_reviewer.total_usage(), spec_reviewer.total_duration_seconds)
+
+wf_usage_fn = globals().get("tokens_used")
+wf_usage_raw = None
+wf_usage_str = ""
+if callable(wf_usage_fn):
+    try:
+        wf_u = wf_usage_fn()
+        if isinstance(wf_u, dict) and int(wf_u.get("total_tokens") or 0) > 0:
+            wf_usage_raw = {
+                "input_tokens": int(wf_u.get("input_tokens") or 0),
+                "cache_read_tokens": int(wf_u.get("cache_read_tokens") or 0),
+                "output_tokens": int(wf_u.get("output_tokens") or 0),
+                "total_tokens": int(wf_u.get("total_tokens") or 0),
+            }
+            u_tot_in = wf_usage_raw["input_tokens"] + wf_usage_raw["cache_read_tokens"]
+            u_hit = (wf_usage_raw["cache_read_tokens"] / u_tot_in * 100.0) if u_tot_in > 0 else 0.0
+            wf_usage_str = (
+                f", tokens(new_in={wf_usage_raw['input_tokens']}, "
+                f"cache={wf_usage_raw['cache_read_tokens']} [{u_hit:.1f}%], "
+                f"out={wf_usage_raw['output_tokens']})"
+            )
+    except Exception:
+        wf_usage_raw = None
+        wf_usage_str = ""
+
+total_wf_dur = time.monotonic() - wf_start_ts
+state["metrics"] = {
+    "total_duration_seconds": round(max(0.0, total_wf_dur), 2),
+    "work_reboots": work_session.reboots,
+    "review_reboots": rev_reboots,
+    "workflow_total": _format_usage_metrics(wf_usage_raw, total_wf_dur) if wf_usage_raw else None,
+    "phases": phase_metrics,
+}
+_persist_state(workspace_root, task_id, state)
+
+log(
+    f"FINAL_SUMMARY: task_id={task_id}, tier={tier}, profile={profile}, review_mode={review_mode}, "
+    f"verdict={final_review['verdict']}, p0_count={final_review['p0_count']}, "
+    f"p1_count={final_review['p1_count']}, p2_count={final_review['p2_count']}, "
+    f"work_reboots={work_session.reboots}, review_reboots={rev_reboots}, "
+    f"review={final_review['review_path']}{wf_usage_str}"
+)
+if final_p2:
+    log("OPTIONAL_P2_ISSUES:\n" + "\n".join(f"- {item}" for item in final_p2))

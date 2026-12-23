@@ -1,0 +1,80 @@
+---
+name: plan-dev-review
+description: >-
+  Orchestrate the cache-first, tier-routed (S/M/L), context-budgeted Plan -> Work Agent Implement
+  -> 0-Token Local Quality Gate -> Independent Dual-Axis Code Review (0-Token Python Gatekeeper,
+  TTL/watermark cache reuse, R2+ incremental re-review) & P0/P1 Fix Loop workflow. Use when the
+  user runs /plan-dev-review or asks to automate planning, implementation, independent dual-axis
+  review, and P0/P1-gated fix loops.
+---
+
+# Plan -> Work Agent -> Local Gate -> Dual-Axis Review 自动化工作流（v2）
+
+当用户触发 `/plan-dev-review <需求描述>` 时，按「**额度经济性（缓存优先 + 分级路由）> 方案与代码质量（规范前置 + 确定性本地门禁 + 证据驱动双轴）> 端到端耗时（0-Token Gatekeeper + 动态单/双会话 + 增量复审）**」架构执行全自动闭环。
+
+## 分级模型路由与缓存/窗口约定
+
+工作流支持 `tier`（`auto` | `S` | `M` | `L`）与 `profile`（`balanced` 默认 | `economy` | `quality`）：
+
+| 阶段 / 策略 | **Tier S（轻量改动）** | **Tier M（标准功能，默认）** | **Tier L（复杂/高危）** |
+|---|---|---|---|
+| **Phase 1: 规划** | `Gemini Helium (High)` | `Gemini Neon (Medium)` | 并行 `Helium (Low)` Scout → `Neon (High)` 规划 + `Neon (Medium)` 轻量挑刺 |
+| **Phase 2-3: Work Agent** | `Gemini Helium (Medium)` **全程锁模** | `Gemini Helium (High)` **全程锁模** | `Gemini Helium (High)` **全程锁模**（可选非重叠 `parallel_groups` 并行） |
+| **Phase 3.5: 本地门禁** | **0-Token Python**（测试/Lint/diff-check/密钥/越界文件） | **0-Token Python** | **0-Token Python** |
+| **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k：单会话两轮（`Neon Medium`） | 载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；>35k 自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
+| **Phase 4: Gatekeeper 汇总** | **0-Token Python 确定性合并与落盘** | **0-Token Python** | **0-Token Python** |
+| **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<240s 且 水位<100k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
+
+> **关键缓存纪律**：持久 Work Agent 与持久独立 Reviewer **严禁中途切模型/思考强度**；当 `idle_seconds >= 240s` 或由 `tokens_used()` 实测的上下文水位 `>= 100k` 时自动执行 **Checkpoint Clean Reboot**，避免缓存过期全价重算大历史或触及长上下文悬崖。
+>
+> **通道模型路由映射**：通道 A（`run_workflow`）会自动将上表映射为运行时原生 4 档（`Helium Low -> flash_lite`、`Helium Medium/High -> flash`、`Neon/Carbon -> pro`）以确保真实生效降档；通道 B（原生 `invoke_subagent` / `agy` CLI）则直接使用精确模型与思考强度名称。
+
+## 执行步骤
+
+### 0. 判断起点（支持裸输入 `/plan-dev-review` 自动跳过规划）
+- **起点 0（用户仅输入 `/plan-dev-review`，未附带新需求文本）**——按以下优先级自动判定：
+  1. **先检查当前对话上下文**：若刚刚已生成执行计划（例如内置 `/plan` 输出或用户刚确认的实施方案），直接执行下方「情况 B2」自动落盘 `01-plan-handoff.md` 并以 `skip_plan=True` 启动（**自动跳过 Phase 1 规划**，不要再追问需求）。
+  2. **再检查仓库活跃工作流**：调用 `get_workflow_state(include_docs=False)`（或读取 `.handoff/.active-workflow.json`）；若存在**未完结（`status != "APPROVED"`）且已有 `01-plan-handoff.md`** 的任务，直接以 `Args = {}`（或显式传入该 `task_id` 与 `skip_plan=True`）启动通道 A（**自动跳过 Phase 1 规划**）。
+  3. **两者均无**：再向用户询问具体开发需求，进入起点 A。
+- **起点 A（带新需求文本，无既有计划，从头规划）**：
+  - **避免主会话与 Planner 双倍调研**：若需求来自外部文档/链接（如 Confluence/Figma），主会话**仅提取原始需求文本**（不要在主会话大范围读源码），直接进入通道 A 交给 Phase 1 Planner 一次性完成代码调研与规划。
+  - **若主会话已深度读过核心源码并与用户完成关键口径澄清**（如调用了 `ask_question` 对齐接口/边界方案），请**直接转入下方「情况 B2」**由主会话合成 `01-plan-handoff.md` 并以 `skip_plan=True` 启动通道 A，禁止再从头跑一遍冷启动 Planner 重复读同一批文件。
+  - **无需自读工作流脚本**：Phase 0 会自动完成 `state.json` 初始化、`git_baseline` 采集（自动隔离工作区既有脏文件，不触碰无关改动）、仓库规范扫描与构建环境探测（如 JDK/Maven/Node/Python 版本提示），直接传 `Args` 启动即可。
+  - 常用参数：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3}`。
+- **起点 B（已有执行计划，跳过规划直达实施 + 本地门禁 + 双轴评审闭环）**：
+  - **情况 B1：已有 `.handoff/<task-id>/01-plan-handoff.md`**（例如已通过 `/plan-handoff` 生成）：
+    直接以 `Args = {}`（自动匹配活跃未完结任务）或 `Args = {"task_id": "<task-id>", "skip_plan": True, "max_rounds": 3}` 启动通道 A。
+  - **情况 B2：已有对话中的执行计划（如刚通过内置 `/plan` 生成）或外部 Markdown 计划文件**：
+    1. 调用 `init_workflow(workspace_path=<仓库根目录>, requirement=<一句话需求摘要>, tier="auto", profile="balanced", max_rounds=3)` 获取 `task_id`。
+    2. 调用 `save_plan_handoff(workspace_path=<仓库根目录>, task_id=task_id, content=<完整既有执行计划>, planned_files=[...], fast_verify_commands=[...], full_verify_commands=[...])` 落盘为 `01-plan-handoff.md`。
+    3. 以 `Args = {"task_id": task_id, "skip_plan": True, "max_rounds": 3}` 启动通道 A。
+
+### 1. 选择执行通道
+
+#### 通道 A（推荐，全自动 + 0-Token Gatekeeper + 缓存/水位治理）：Dynamic Workflow 编排
+通过 `run_workflow` 执行本插件脚本 `scripts/plan_dev_review_workflow.py`：
+- 从头规划：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3}`
+- 已有计划直达闭环：`Args = {"task_id": "<task-id>", "skip_plan": True, "max_rounds": 3}`
+- 常用可调参数：
+  - `tier`: `"auto"` / `"S"` / `"M"` / `"L"`
+  - `profile`: `"balanced"` / `"economy"` / `"quality"`
+  - `blocking_policy`: `"P0+P1"`（默认）/ `"P0"`
+  - `run_local_gate`: `True`（默认开启 Phase 3.5 本地确定性门禁；开启时 Work Agent 仅跑 `fast_verify_commands`，由 Phase 3.5 统一执行一次 `full_verify_commands` 避免重复编译测试）
+  - `inline_diff_max_bytes`: `45000`（默认 45KB，超限时优先内联生产代码 Diff，大体积单测按路径索引）
+  - `force_dual_session_review`: `False`（默认按载荷 ≤35k / >35k 自动分流）
+
+#### 通道 B（原生 `invoke_subagent` 或 `agy` CLI 桥接）
+- **原生 `invoke_subagent`**：按上表 Tier 选型，Work Agent 全程锁定单一 `(model, effort)` 并用 `send_message` 承接 Append-Only 增量修复；Reviewer 在 R1 独立隔离创建，R2+ 复用同一独立 Reviewer 会话（超过 4 分钟或上下文过重则新开干净 Checkpoint 会话）。
+- **`agy` CLI 桥接（`run_cli_stage`）**：已自动从 `state.json` 读取 Tier 模型路由，支持 `stage="scout"|"plan"|"implement"|"fix"|"surgeon"|"review"|"review_standards"|"review_spec"`、`model` 覆盖及 R2+ `resume_reviewer=True`。
+
+#### 通道 C（人工分标签页模式）
+1. 标签页 A（按 Tier 选择 Planner 模型）：运行 `/plan-handoff <需求>` 生成 `01-plan-handoff.md`。
+2. 标签页 B（按 Tier 锁定 Helium 模型）：运行 `/impl-handoff <task-id>` 完成实施、分层自测并生成 `02-impl-handoff-r1.md`。
+3. **独立标签页 C（独立评审模型）**：运行 `/review-handoff <task-id>` 执行 Standards + Spec 双轴评审；若有阻断项则回标签页 B 增量修复，再回到**同一个独立标签页 C** 复审（热复用缓存），直至阻断项清零。
+
+## 完成输出要求
+工作流结束后，向用户呈现简洁汇总：
+- 任务 ID、Tier/Profile、评审模式（单会话两轮 / 双会话并行）、最终状态（`APPROVED` / `ESCALATED`）、总轮次与重启次数
+- 双轴最终结论（Standards 轴 / Spec 轴 P0 与 P1 数量）
+- 关键产物的相对路径（Plan Handoff、最新 Impl Handoff、最新双轴 Review 报告、净 Diff 补丁）
+- **P2 可选优化项汇报**：若最新评审报告中存在 P2 建议，逐条列出并明确询问用户是否需要针对其中全部或部分 P2 继续修复。

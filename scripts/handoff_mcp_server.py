@@ -1,0 +1,1313 @@
+#!/usr/bin/env python3
+"""Zero-dependency MCP stdio server for the plan-dev-review Antigravity plugin (v2).
+
+Manages the deterministic, cache-first, tier-routed workflow state machine under
+`<workspace>/.handoff/<task-id>/`:
+  - Tiered model & effort routing (`S` / `M` / `L` / `auto` x `economy` / `balanced` / `quality`)
+  - Baseline git snapshot (`base_head`, `initial_dirty_files`) & repo standards discovery
+  - Plan contract verification (`save_plan_handoff`: AC checks, existing file verification, commands)
+  - Implementation handoff with staged+unstaged+untracked diff stats & out-of-plan file detection
+  - Deterministic union-merged dual-axis Review report persistence & P0/P1 blocking gate
+  - Selective document loading (`get_workflow_state(docs_filter=...)`) to prevent context bloat
+  - Dynamic `agy` CLI bridge (`run_cli_stage`) reading tier-configured models from `state.json`
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+SERVER_INFO = {
+    "name": "plan-dev-review-handoff-orchestrator",
+    "version": "2.0.1",
+}
+PROTOCOL_VERSION = "2024-11-05"
+
+STANDARDS_CANDIDATES = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CODING_STANDARDS.md",
+    "CONTRIBUTING.md",
+    "STYLE_GUIDE.md",
+    ".github/CONTRIBUTING.md",
+    "docs/CODING_STANDARDS.md",
+)
+
+# Display name <-> CLI model ID mapping (verified against `agy models`)
+DISPLAY_TO_CLI_MODEL: dict[str, str] = {
+    "Gemini Neon (XHigh)": "gemini-4-neon-xhigh",
+    "Gemini Neon (High)": "gemini-4-neon-high",
+    "Gemini Neon (Medium)": "gemini-4-neon-medium",
+    "Gemini Neon (Low)": "gemini-4-neon-low",
+    "Gemini Carbon (High)": "gemini-4-carbon-high",
+    "Gemini Carbon (Medium)": "gemini-4-carbon-medium",
+    "Gemini Carbon (Low)": "gemini-4-carbon-low",
+    "Gemini Helium (XHigh)": "gemini-helium-xhigh",
+    "Gemini Helium (High)": "gemini-helium-high",
+    "Gemini Helium (Medium)": "gemini-helium-medium",
+    "Gemini Helium (Low)": "gemini-helium-low",
+    "Gemini Hydrogen (High)": "gemini-4-hydrogen-high",
+    "Gemini Hydrogen (Medium)": "gemini-4-hydrogen-medium",
+    "Gemini Hydrogen (Low)": "gemini-4-hydrogen-low",
+    "Orchestrator (Neon)": "gemini-pro-orchestrator-neon",
+    "Orchestrator (Carbon)": "gemini-pro-orchestrator",
+}
+
+# Tier x Profile model routing matrix (persistent Work Agent & Reviewer lock model/effort per session)
+TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
+    "balanced": {
+        "S": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Helium (High)",
+            "plan_critic": "Gemini Helium (High)",
+            "implementer": "Gemini Helium (Medium)",
+            "surgeon": "Gemini Neon (Medium)",
+            "reviewer": "Gemini Neon (Medium)",
+            "standards_reviewer": "Gemini Neon (Medium)",
+            "spec_reviewer": "Gemini Neon (Medium)",
+        },
+        "M": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (Medium)",
+            "plan_critic": "Gemini Neon (Medium)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (High)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (Medium)",
+        },
+        "L": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (High)",
+            "plan_critic": "Gemini Neon (Medium)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (High)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (High)",
+        },
+    },
+    "economy": {
+        "S": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Helium (Medium)",
+            "plan_critic": "Gemini Helium (Medium)",
+            "implementer": "Gemini Helium (Medium)",
+            "surgeon": "Gemini Neon (Low)",
+            "reviewer": "Gemini Helium (High)",
+            "standards_reviewer": "Gemini Helium (High)",
+            "spec_reviewer": "Gemini Helium (High)",
+        },
+        "M": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (Low)",
+            "plan_critic": "Gemini Helium (High)",
+            "implementer": "Gemini Helium (Medium)",
+            "surgeon": "Gemini Neon (Medium)",
+            "reviewer": "Gemini Neon (Medium)",
+            "standards_reviewer": "Gemini Neon (Medium)",
+            "spec_reviewer": "Gemini Helium (High)",
+        },
+        "L": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (Medium)",
+            "plan_critic": "Gemini Neon (Low)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (High)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (Medium)",
+        },
+    },
+    "quality": {
+        "S": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (Medium)",
+            "plan_critic": "Gemini Neon (Low)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (High)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (Medium)",
+        },
+        "M": {
+            "scout": "Gemini Helium (Low)",
+            "planner": "Gemini Neon (High)",
+            "plan_critic": "Gemini Neon (Medium)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (High)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (High)",
+        },
+        "L": {
+            "scout": "Gemini Helium (Medium)",
+            "planner": "Gemini Neon (High)",
+            "plan_critic": "Gemini Neon (High)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (XHigh)",
+            "reviewer": "Gemini Neon (High)",
+            "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (High)",
+        },
+    },
+}
+
+L_TIER_KEYWORDS = (
+    "架构", "重构", "迁移", "分布式", "并发", "竞态", "安全", "鉴权", "支付", "账务",
+    "数据库迁移", "多模块", "全量", "核心引擎", "refactor", "architecture", "migration",
+    "concurrency", "distributed", "security", "auth", "payment", "rewrite",
+)
+S_TIER_KEYWORDS = (
+    "typo", "文案", "注释", "单测", "日志", "配置", "小修复", "热修", "bugfix", "hotfix",
+    "rename", "lint", "format", "readme", "doc", "文档",
+)
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def slugify(text: str, max_len: int = 32) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", text.strip().lower()).strip("-")
+    if not cleaned:
+        cleaned = "task"
+    return cleaned[:max_len].strip("-") or "task"
+
+
+def resolve_workspace(workspace_path: str | None) -> Path:
+    if workspace_path:
+        return Path(workspace_path).expanduser().resolve()
+    return Path.cwd().resolve()
+
+
+def handoff_root(workspace: Path) -> Path:
+    return workspace / ".handoff"
+
+
+def active_pointer_path(workspace: Path) -> Path:
+    return handoff_root(workspace) / ".active-workflow.json"
+
+
+def task_dir(workspace: Path, task_id: str) -> Path:
+    safe_id = re.sub(r"[^a-zA-Z0-9._-]", "", task_id)
+    if not safe_id or safe_id in (".", ".."):
+        raise ValueError(f"Invalid task_id: {task_id!r}")
+    return handoff_root(workspace) / safe_id
+
+
+def read_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _matches_any_keyword(text: str, keywords: tuple[str, ...]) -> bool:
+    lowered = text.lower()
+    for kw in keywords:
+        if kw.isascii():
+            if re.search(rf"\b{re.escape(kw)}\b", lowered):
+                return True
+        elif kw in lowered:
+            return True
+    return False
+
+
+def infer_tier(requirement: str, requested_tier: str | None = None) -> str:
+    norm = (requested_tier or "auto").strip().upper()
+    if norm in ("S", "M", "L"):
+        return norm
+    # Avoid false Tier-L escalation on detailed PRD text (>400 chars) without L-tier risk signals.
+    if _matches_any_keyword(requirement, L_TIER_KEYWORDS):
+        return "L"
+    if _matches_any_keyword(requirement, S_TIER_KEYWORDS) and len(requirement) < 200:
+        return "S"
+    return "M"
+
+
+def resolve_models(tier: str, profile: str = "balanced") -> tuple[dict[str, str], dict[str, str]]:
+    prof = profile.strip().lower() if profile else "balanced"
+    if prof not in TIER_MODEL_MATRIX:
+        prof = "balanced"
+    t = tier.strip().upper() if tier else "M"
+    if t not in ("S", "M", "L"):
+        t = "M"
+    display_models = dict(TIER_MODEL_MATRIX[prof][t])
+    cli_models = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in display_models.items()}
+    return display_models, cli_models
+
+
+def discover_standards_files(workspace: Path) -> list[str]:
+    found: list[str] = []
+    for rel in STANDARDS_CANDIDATES:
+        p = workspace / rel
+        if p.is_file():
+            found.append(rel)
+    return found
+
+
+def _run_git(workspace: Path, git_args: list[str], timeout: int = 8) -> tuple[int, str]:
+    if not shutil.which("git"):
+        return 127, ""
+    try:
+        proc = subprocess.run(
+            ["git", *git_args],
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout.rstrip("\r\n")
+    except Exception:
+        return 1, ""
+
+
+IGNORED_PATH_PARTS = {".handoff", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+
+
+def _is_ignored_git_path(rel_path: str) -> bool:
+    parts = [p for p in rel_path.strip("/").split("/") if p]
+    return bool(parts) and any(p in IGNORED_PATH_PARTS for p in parts)
+
+
+def _parse_porcelain_paths(porcelain: str) -> list[str]:
+    paths: list[str] = []
+    for line in porcelain.splitlines():
+        if not line.strip():
+            continue
+        raw = line[3:].strip()
+        if " -> " in raw:
+            raw = raw.split(" -> ", 1)[1].strip()
+        raw = raw.strip('"')
+        if raw and not _is_ignored_git_path(raw):
+            paths.append(raw)
+    return sorted(set(paths))
+
+
+def capture_git_baseline(workspace: Path) -> dict[str, Any]:
+    rc_head, head = _run_git(workspace, ["rev-parse", "HEAD"])
+    rc_branch, branch = _run_git(workspace, ["rev-parse", "--abbrev-ref", "HEAD"])
+    rc_status, status = _run_git(workspace, ["status", "--porcelain"])
+    return {
+        "is_git_repo": rc_head == 0 or rc_branch == 0,
+        "base_head": head.strip() if rc_head == 0 else "",
+        "branch": branch.strip() if rc_branch == 0 else "",
+        "initial_dirty_files": _parse_porcelain_paths(status) if rc_status == 0 else [],
+    }
+
+
+def capture_git_summary(workspace: Path, initial_dirty_files: list[str] | None = None) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "branch": "",
+        "status": "",
+        "diff_stat": "",
+        "staged_diff_stat": "",
+        "untracked_files": [],
+        "changed_files": [],
+    }
+    if not shutil.which("git"):
+        return result
+
+    rc_b, branch = _run_git(workspace, ["rev-parse", "--abbrev-ref", "HEAD"])
+    if rc_b == 0:
+        result["branch"] = branch.strip()
+
+    rc_s, porcelain = _run_git(workspace, ["status", "--porcelain"])
+    if rc_s == 0 and porcelain:
+        filtered_lines = [
+            line for line in porcelain.splitlines()
+            if not _is_ignored_git_path(line[3:].strip().strip('"'))
+        ]
+        result["status"] = "\n".join(filtered_lines)
+        all_paths = _parse_porcelain_paths(porcelain)
+        initial_set = set(initial_dirty_files or [])
+        result["changed_files"] = [p for p in all_paths if p not in initial_set]
+
+    rc_u, diff_stat = _run_git(workspace, ["diff", "--stat", "--", ".", ":(exclude).handoff"])
+    if rc_u == 0:
+        result["diff_stat"] = diff_stat
+
+    rc_c, staged_stat = _run_git(workspace, ["diff", "--cached", "--stat", "--", ".", ":(exclude).handoff"])
+    if rc_c == 0:
+        result["staged_diff_stat"] = staged_stat
+
+    rc_ut, untracked = _run_git(workspace, ["ls-files", "--others", "--exclude-standard"])
+    if rc_ut == 0 and untracked:
+        initial_set = set(initial_dirty_files or [])
+        result["untracked_files"] = [
+            f for f in untracked.splitlines()
+            if f.strip() and not _is_ignored_git_path(f) and f not in initial_set
+        ]
+
+    return result
+
+
+def validate_plan_contract(
+    workspace: Path,
+    content: str,
+    planned_files: list[str] | None = None,
+    verify_commands: list[str] | None = None,
+    fast_verify_commands: list[str] | None = None,
+    full_verify_commands: list[str] | None = None,
+    parallel_groups: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Deterministic 0-token contract check on 01-plan-handoff.md."""
+    ac_ids = sorted(set(re.findall(r"\bAC-\d+\b", content)))
+    warnings: list[str] = []
+    if not ac_ids:
+        warnings.append("Plan Handoff missing numbered acceptance criteria (expected AC-1, AC-2, ...).")
+
+    all_verify = [
+        cmd.strip()
+        for cmd in [*(fast_verify_commands or []), *(full_verify_commands or []), *(verify_commands or [])]
+        if isinstance(cmd, str) and cmd.strip()
+    ]
+    placeholder_patterns = ("<command>", "<test command>", "<lint", "运行测试", "运行相关测试", "tbd", "todo")
+    for cmd in all_verify:
+        if any(pat in cmd.lower() for pat in placeholder_patterns):
+            warnings.append(f"Verification command looks like a placeholder: {cmd!r}")
+
+    norm_planned: list[str] = []
+    missing_existing: list[str] = []
+    for raw in planned_files or []:
+        entry = str(raw).strip()
+        if not entry:
+            continue
+        is_new = entry.startswith("new:") or entry.startswith("create:") or "(new)" in entry.lower()
+        clean_path = re.sub(r"^(new:|create:)\s*", "", entry, flags=re.IGNORECASE).split(" ", 1)[0].strip("`")
+        if clean_path:
+            norm_planned.append(clean_path)
+            if not is_new and not (workspace / clean_path).exists():
+                missing_existing.append(clean_path)
+
+    if missing_existing:
+        warnings.append(
+            f"Planned existing file(s) not found in workspace (verify path or mark new): {', '.join(missing_existing)}"
+        )
+
+    # Validate parallel_groups disjointness if provided
+    valid_parallel_groups: list[dict[str, Any]] = []
+    seen_group_files: set[str] = set()
+    overlap_detected = False
+    for idx, grp in enumerate(parallel_groups or []):
+        if not isinstance(grp, dict):
+            continue
+        g_files = [str(f).strip() for f in (grp.get("files") or []) if str(f).strip()]
+        if not g_files:
+            continue
+        if seen_group_files.intersection(g_files):
+            overlap_detected = True
+        seen_group_files.update(g_files)
+        valid_parallel_groups.append(
+            {
+                "name": str(grp.get("name") or f"group-{idx + 1}"),
+                "files": g_files,
+                "goal": str(grp.get("goal") or ""),
+            }
+        )
+    if overlap_detected:
+        warnings.append("parallel_groups contain overlapping file sets; parallel implementation will be disabled.")
+        valid_parallel_groups = []
+
+    return {
+        "contract_ok": len(warnings) == 0,
+        "warnings": warnings,
+        "ac_ids": ac_ids,
+        "planned_files": sorted(set(norm_planned)),
+        "missing_existing_files": missing_existing,
+        "verify_commands": [c.strip() for c in (verify_commands or []) if isinstance(c, str) and c.strip()],
+        "fast_verify_commands": [c.strip() for c in (fast_verify_commands or []) if isinstance(c, str) and c.strip()],
+        "full_verify_commands": [c.strip() for c in (full_verify_commands or []) if isinstance(c, str) and c.strip()],
+        "parallel_groups": valid_parallel_groups,
+    }
+
+
+def _normalize_issue_list(items: list[Any] | None, prefix: str | None = None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items or []:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if prefix and not (text.startswith("[Standards]") or text.startswith("[Spec]")):
+            text = f"{prefix} {text}"
+        key = re.sub(r"\s+", " ", text).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(text)
+    return out
+
+
+def merge_dual_axis_issues(
+    combined: list[Any] | None,
+    standards: list[Any] | None,
+    spec: list[Any] | None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Deterministic union merge guaranteeing consistency between axis lists and total list."""
+    std_clean = _normalize_issue_list(standards, "[Standards]")
+    spec_clean = _normalize_issue_list(spec, "[Spec]")
+    comb_clean = _normalize_issue_list(combined, None)
+
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    def _add(item: str) -> None:
+        key = re.sub(r"\s+", " ", item).lower()
+        bare_key = re.sub(r"^\[(standards|spec)\]\s*", "", key)
+        if key not in seen and bare_key not in seen:
+            seen.add(key)
+            seen.add(bare_key)
+            merged.append(item)
+
+    for item in std_clean:
+        _add(item)
+    for item in spec_clean:
+        _add(item)
+    for item in comb_clean:
+        _add(item)
+
+    # Backfill axis lists if caller only passed tagged items in combined list
+    if not std_clean:
+        std_clean = [x for x in merged if x.startswith("[Standards]")]
+    if not spec_clean:
+        spec_clean = [x for x in merged if x.startswith("[Spec]")]
+
+    return merged, std_clean, spec_clean
+
+
+def resolve_task_id(workspace: Path, task_id: str | None) -> str:
+    if task_id:
+        return task_id
+    ptr = active_pointer_path(workspace)
+    if ptr.exists():
+        data = read_json(ptr)
+        if data.get("task_id"):
+            return str(data["task_id"])
+    raise ValueError("No task_id provided and no active workflow found in .handoff/.active-workflow.json")
+
+
+def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
+    workspace = resolve_workspace(args.get("workspace_path"))
+    requirement = str(args.get("requirement", "")).strip()
+    if not requirement:
+        raise ValueError("requirement is required")
+
+    title = str(args.get("title") or requirement[:60]).strip()
+    max_rounds = int(args.get("max_rounds") or 3)
+    if max_rounds < 1 or max_rounds > 10:
+        raise ValueError("max_rounds must be between 1 and 10")
+
+    tier = infer_tier(requirement, args.get("tier"))
+    profile = str(args.get("profile") or "balanced").strip().lower()
+    if profile not in TIER_MODEL_MATRIX:
+        raise ValueError(f"profile must be one of: {', '.join(TIER_MODEL_MATRIX)}")
+
+    blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
+    if blocking_policy not in ("P0+P1", "P0"):
+        raise ValueError("blocking_policy must be 'P0+P1' or 'P0'")
+
+    display_models, cli_models = resolve_models(tier, profile)
+    git_baseline = capture_git_baseline(workspace)
+    standards_files = discover_standards_files(workspace)
+
+    custom_id = args.get("task_id")
+    if custom_id:
+        tid = str(custom_id).strip()
+    else:
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+        tid = f"{stamp}-{slugify(title)}"
+
+    tdir = task_dir(workspace, tid)
+    tdir.mkdir(parents=True, exist_ok=True)
+
+    state: dict[str, Any] = {
+        "task_id": tid,
+        "title": title,
+        "requirement": requirement,
+        "workspace_path": str(workspace),
+        "status": "PLANNING",
+        "round": 1,
+        "max_rounds": max_rounds,
+        "tier": tier,
+        "profile": profile,
+        "blocking_policy": blocking_policy,
+        "models": cli_models,
+        "model_display_names": display_models,
+        "context_policy": {
+            "cache_ttl_seconds": 240,
+            "context_watermark_tokens": 100000,
+            "single_session_review_max_tokens": 35000,
+            "inline_diff_max_bytes": 25000,
+        },
+        "git_baseline": git_baseline,
+        "standards_files": standards_files,
+        "plan_contract": None,
+        "sessions": {
+            "planner_session_id": None,
+            "implementer_session_id": None,
+            "reviewer_session_ids": [],
+        },
+        "artifacts": {
+            "plan_handoff": None,
+            "impl_handoffs": [],
+            "reviews": [],
+            "diffs": [],
+        },
+        "last_review": None,
+        "created_at": utc_now_iso(),
+        "updated_at": utc_now_iso(),
+    }
+
+    write_json(tdir / "state.json", state)
+    write_json(
+        active_pointer_path(workspace),
+        {
+            "task_id": tid,
+            "state_path": str(tdir / "state.json"),
+            "updated_at": state["updated_at"],
+        },
+    )
+
+    return {
+        "ok": True,
+        "task_id": tid,
+        "tier": tier,
+        "profile": profile,
+        "handoff_dir": str(tdir),
+        "state_path": str(tdir / "state.json"),
+        "agy_cli_available": bool(shutil.which("agy")),
+        "standards_files": standards_files,
+        "git_baseline": git_baseline,
+        "state": state,
+    }
+
+
+def tool_save_plan_handoff(args: dict[str, Any]) -> dict[str, Any]:
+    workspace = resolve_workspace(args.get("workspace_path"))
+    tid = resolve_task_id(workspace, args.get("task_id"))
+    content = str(args.get("content", "")).strip()
+    if not content:
+        raise ValueError("content is required")
+
+    tdir = task_dir(workspace, tid)
+    state_path = tdir / "state.json"
+    if not state_path.exists():
+        raise FileNotFoundError(f"Workflow state not found: {state_path}")
+
+    state = read_json(state_path)
+    plan_file = tdir / "01-plan-handoff.md"
+    plan_file.write_text(content + "\n", encoding="utf-8")
+
+    # Allow planner to refine tier after inspecting the repository
+    new_tier = str(args.get("tier") or "").strip().upper()
+    if new_tier in ("S", "M", "L") and new_tier != state.get("tier"):
+        profile = str(state.get("profile") or "balanced")
+        display_models, cli_models = resolve_models(new_tier, profile)
+        state["tier"] = new_tier
+        state["models"] = cli_models
+        state["model_display_names"] = display_models
+
+    contract = validate_plan_contract(
+        workspace=workspace,
+        content=content,
+        planned_files=args.get("planned_files"),
+        verify_commands=args.get("verify_commands"),
+        fast_verify_commands=args.get("fast_verify_commands"),
+        full_verify_commands=args.get("full_verify_commands"),
+        parallel_groups=args.get("parallel_groups"),
+    )
+    state["plan_contract"] = contract
+    state["status"] = "READY_FOR_IMPL"
+    state["artifacts"]["plan_handoff"] = str(plan_file.relative_to(workspace))
+    if args.get("planner_session_id"):
+        state["sessions"]["planner_session_id"] = str(args["planner_session_id"])
+    state["updated_at"] = utc_now_iso()
+    write_json(state_path, state)
+
+    return {
+        "ok": True,
+        "task_id": tid,
+        "tier": state.get("tier", "M"),
+        "status": state["status"],
+        "plan_handoff_path": str(plan_file),
+        "relative_path": state["artifacts"]["plan_handoff"],
+        "plan_contract": contract,
+    }
+
+
+def tool_save_impl_handoff(args: dict[str, Any]) -> dict[str, Any]:
+    workspace = resolve_workspace(args.get("workspace_path"))
+    tid = resolve_task_id(workspace, args.get("task_id"))
+    content = str(args.get("content", "")).strip()
+    if not content:
+        raise ValueError("content is required")
+
+    tdir = task_dir(workspace, tid)
+    state_path = tdir / "state.json"
+    if not state_path.exists():
+        raise FileNotFoundError(f"Workflow state not found: {state_path}")
+
+    state = read_json(state_path)
+    round_num = int(args.get("round") or state.get("round") or 1)
+    include_git = args.get("include_git_summary", True)
+    initial_dirty = (state.get("git_baseline") or {}).get("initial_dirty_files") or []
+
+    final_content = content
+    git_summary = capture_git_summary(workspace, initial_dirty) if include_git else {}
+
+    planned_files = set((state.get("plan_contract") or {}).get("planned_files") or [])
+    changed_files = git_summary.get("changed_files") or []
+    out_of_plan_files = sorted(f for f in changed_files if planned_files and f not in planned_files)
+
+    if include_git and (
+        git_summary.get("status")
+        or git_summary.get("diff_stat")
+        or git_summary.get("staged_diff_stat")
+        or git_summary.get("untracked_files")
+    ):
+        appendix = ["\n\n---\n## 附录：自动采集的 Git 变更范围"]
+        if git_summary.get("branch"):
+            appendix.append(f"- **Branch**: `{git_summary['branch']}`")
+        if git_summary.get("status"):
+            appendix.append(f"\n### `git status --porcelain`\n```text\n{git_summary['status']}\n```")
+        if git_summary.get("diff_stat"):
+            appendix.append(f"\n### `git diff --stat` (Unstaged)\n```text\n{git_summary['diff_stat']}\n```")
+        if git_summary.get("staged_diff_stat"):
+            appendix.append(f"\n### `git diff --cached --stat` (Staged)\n```text\n{git_summary['staged_diff_stat']}\n```")
+        if git_summary.get("untracked_files"):
+            ut_text = "\n".join(f"- `{f}`" for f in git_summary["untracked_files"])
+            appendix.append(f"\n### 新增未跟踪文件\n{ut_text}")
+        if out_of_plan_files:
+            oop_text = "\n".join(f"- `{f}`" for f in out_of_plan_files)
+            appendix.append(f"\n### 越界改动预警（不在 Plan 预设清单中）\n{oop_text}")
+        final_content += "\n".join(appendix)
+
+    impl_file = tdir / f"02-impl-handoff-r{round_num}.md"
+    impl_file.write_text(final_content + "\n", encoding="utf-8")
+
+    rel = str(impl_file.relative_to(workspace))
+    impl_list: list[str] = state["artifacts"].setdefault("impl_handoffs", [])
+    if rel not in impl_list:
+        impl_list.append(rel)
+
+    state["round"] = round_num
+    state["status"] = "READY_FOR_REVIEW"
+    if args.get("implementer_session_id"):
+        state["sessions"]["implementer_session_id"] = str(args["implementer_session_id"])
+    state["last_impl"] = {
+        "round": round_num,
+        "impl_path": rel,
+        "tests_passed": bool(args.get("tests_passed", True)),
+        "changed_files": changed_files,
+        "out_of_plan_files": out_of_plan_files,
+        "updated_at": utc_now_iso(),
+    }
+    state["updated_at"] = utc_now_iso()
+    write_json(state_path, state)
+
+    return {
+        "ok": True,
+        "task_id": tid,
+        "round": round_num,
+        "status": state["status"],
+        "impl_handoff_path": str(impl_file),
+        "relative_path": rel,
+        "git_summary": git_summary,
+        "out_of_plan_files": out_of_plan_files,
+    }
+
+
+def tool_save_review_report(args: dict[str, Any]) -> dict[str, Any]:
+    workspace = resolve_workspace(args.get("workspace_path"))
+    tid = resolve_task_id(workspace, args.get("task_id"))
+    content = str(args.get("content", "")).strip()
+    if not content:
+        raise ValueError("content is required")
+
+    tdir = task_dir(workspace, tid)
+    state_path = tdir / "state.json"
+    if not state_path.exists():
+        raise FileNotFoundError(f"Workflow state not found: {state_path}")
+
+    state = read_json(state_path)
+    blocking_policy = str(args.get("blocking_policy") or state.get("blocking_policy") or "P0+P1").upper()
+
+    p0_issues, standards_p0, spec_p0 = merge_dual_axis_issues(
+        args.get("p0_issues"),
+        args.get("standards_p0_issues"),
+        args.get("spec_p0_issues"),
+    )
+    p1_issues, standards_p1, spec_p1 = merge_dual_axis_issues(
+        args.get("p1_issues"),
+        args.get("standards_p1_issues"),
+        args.get("spec_p1_issues"),
+    )
+    p2_issues, standards_p2, spec_p2 = merge_dual_axis_issues(
+        args.get("p2_issues"),
+        args.get("standards_p2_issues"),
+        args.get("spec_p2_issues"),
+    )
+
+    requested_verdict = str(args.get("verdict", "")).strip().upper()
+    if blocking_policy == "P0":
+        blocking_count = len(p0_issues)
+        standards_passed = len(standards_p0) == 0
+        spec_passed = len(spec_p0) == 0
+    else:
+        blocking_count = len(p0_issues) + len(p1_issues)
+        standards_passed = (len(standards_p0) + len(standards_p1)) == 0
+        spec_passed = (len(spec_p0) + len(spec_p1)) == 0
+
+    if blocking_count > 0:
+        verdict = "CHANGES_REQUESTED"
+    elif requested_verdict in ("APPROVED", "CHANGES_REQUESTED"):
+        verdict = requested_verdict
+    else:
+        verdict = "APPROVED"
+
+    round_num = int(args.get("round") or state.get("round") or 1)
+    max_rounds = int(state.get("max_rounds") or 3)
+
+    review_file = tdir / f"03-review-r{round_num}.md"
+    review_file.write_text(content + "\n", encoding="utf-8")
+
+    rel = str(review_file.relative_to(workspace))
+    rev_list: list[str] = state["artifacts"].setdefault("reviews", [])
+    if rel not in rev_list:
+        rev_list.append(rel)
+
+    if verdict == "APPROVED" and blocking_count == 0:
+        new_status = "APPROVED"
+        next_round = round_num
+    elif round_num >= max_rounds:
+        new_status = "ESCALATED"
+        next_round = round_num
+    else:
+        new_status = "CHANGES_REQUESTED"
+        next_round = round_num + 1
+
+    reviewer_session_id = args.get("reviewer_session_id")
+    if reviewer_session_id:
+        rev_sessions: list[str] = state.setdefault("sessions", {}).setdefault("reviewer_session_ids", [])
+        sid = str(reviewer_session_id)
+        if sid not in rev_sessions:
+            rev_sessions.append(sid)
+
+    state["status"] = new_status
+    state["round"] = next_round
+    state["last_review"] = {
+        "round": round_num,
+        "verdict": verdict,
+        "dual_axis": True,
+        "blocking_policy": blocking_policy,
+        "standards_passed": standards_passed,
+        "spec_passed": spec_passed,
+        "p0_count": len(p0_issues),
+        "standards_p0_count": len(standards_p0),
+        "spec_p0_count": len(spec_p0),
+        "p1_count": len(p1_issues),
+        "standards_p1_count": len(standards_p1),
+        "spec_p1_count": len(spec_p1),
+        "blocking_count": blocking_count,
+        "p2_count": len(p2_issues),
+        "p0_issues": p0_issues,
+        "standards_p0_issues": standards_p0,
+        "spec_p0_issues": spec_p0,
+        "p1_issues": p1_issues,
+        "standards_p1_issues": standards_p1,
+        "spec_p1_issues": spec_p1,
+        "p2_issues": p2_issues,
+        "standards_p2_issues": standards_p2,
+        "spec_p2_issues": spec_p2,
+        "review_path": rel,
+        "reviewed_at": utc_now_iso(),
+    }
+    state["updated_at"] = utc_now_iso()
+    write_json(state_path, state)
+
+    return {
+        "ok": True,
+        "task_id": tid,
+        "reviewed_round": round_num,
+        "next_round": next_round,
+        "verdict": verdict,
+        "blocking_policy": blocking_policy,
+        "standards_passed": standards_passed,
+        "spec_passed": spec_passed,
+        "p0_count": len(p0_issues),
+        "standards_p0_count": len(standards_p0),
+        "spec_p0_count": len(spec_p0),
+        "p1_count": len(p1_issues),
+        "standards_p1_count": len(standards_p1),
+        "spec_p1_count": len(spec_p1),
+        "blocking_count": blocking_count,
+        "p2_count": len(p2_issues),
+        "p2_issues": p2_issues,
+        "status": new_status,
+        "must_bounce_back": new_status == "CHANGES_REQUESTED",
+        "review_path": str(review_file),
+        "relative_path": rel,
+    }
+
+
+def tool_get_workflow_state(args: dict[str, Any]) -> dict[str, Any]:
+    workspace = resolve_workspace(args.get("workspace_path"))
+    tid = resolve_task_id(workspace, args.get("task_id"))
+    include_docs = bool(args.get("include_docs", True))
+    raw_filter = args.get("docs_filter")
+
+    tdir = task_dir(workspace, tid)
+    state_path = tdir / "state.json"
+    if not state_path.exists():
+        raise FileNotFoundError(f"Workflow state not found: {state_path}")
+
+    state = read_json(state_path)
+    out: dict[str, Any] = {
+        "ok": True,
+        "task_id": tid,
+        "agy_cli_available": bool(shutil.which("agy")),
+        "state": state,
+    }
+
+    if include_docs:
+        wanted = {"plan", "impl", "review"}
+        if isinstance(raw_filter, list) and len(raw_filter) > 0:
+            wanted = {str(x).strip().lower() for x in raw_filter}
+
+        docs: dict[str, str | None] = {}
+        if "plan" in wanted:
+            plan_rel = state["artifacts"].get("plan_handoff")
+            docs["plan_handoff"] = (
+                (workspace / plan_rel).read_text(encoding="utf-8")
+                if plan_rel and (workspace / plan_rel).exists()
+                else None
+            )
+        if "impl" in wanted:
+            impls = state["artifacts"].get("impl_handoffs") or []
+            docs["latest_impl_handoff"] = (
+                (workspace / impls[-1]).read_text(encoding="utf-8")
+                if impls and (workspace / impls[-1]).exists()
+                else None
+            )
+        if "review" in wanted:
+            revs = state["artifacts"].get("reviews") or []
+            docs["latest_review"] = (
+                (workspace / revs[-1]).read_text(encoding="utf-8")
+                if revs and (workspace / revs[-1]).exists()
+                else None
+            )
+        out["docs"] = docs
+
+    return out
+
+
+def tool_list_workflows(args: dict[str, Any]) -> dict[str, Any]:
+    workspace = resolve_workspace(args.get("workspace_path"))
+    root = handoff_root(workspace)
+    items: list[dict[str, Any]] = []
+    if root.exists():
+        for entry in sorted(root.iterdir(), reverse=True):
+            sp = entry / "state.json"
+            if entry.is_dir() and sp.exists():
+                try:
+                    st = read_json(sp)
+                    items.append(
+                        {
+                            "task_id": st.get("task_id"),
+                            "title": st.get("title"),
+                            "tier": st.get("tier", "M"),
+                            "profile": st.get("profile", "balanced"),
+                            "status": st.get("status"),
+                            "round": st.get("round"),
+                            "max_rounds": st.get("max_rounds"),
+                            "updated_at": st.get("updated_at"),
+                        }
+                    )
+                except Exception:
+                    continue
+    return {"ok": True, "workspace_path": str(workspace), "workflows": items}
+
+
+def build_cli_stage_command(
+    agy_bin: str,
+    stage: str,
+    prompt: str,
+    state: dict[str, Any],
+    model_override: str | None = None,
+    resume_reviewer: bool = False,
+) -> list[str]:
+    """Build exact `agy` CLI invocation honoring tier models & warm cache session reuse."""
+    models = state.get("models") or {}
+    stage_to_role = {
+        "scout": "scout",
+        "plan": "planner",
+        "implement": "implementer",
+        "fix": "implementer",
+        "surgeon": "surgeon",
+        "review": "reviewer",
+        "review_standards": "standards_reviewer",
+        "review_spec": "spec_reviewer",
+    }
+    role_key = stage_to_role[stage]
+    raw_model = model_override or models.get(role_key) or models.get("reviewer") or "gemini-4-neon-medium"
+    cli_model = DISPLAY_TO_CLI_MODEL.get(raw_model, raw_model)
+
+    cmd = [agy_bin, "-p", prompt, "--output-format", "json", "--model", cli_model]
+    if stage in ("plan", "scout"):
+        cmd.append("--mode=plan")
+    elif stage == "fix":
+        impl_sid = (state.get("sessions") or {}).get("implementer_session_id")
+        if impl_sid:
+            cmd.extend(["--resume", str(impl_sid)])
+    elif stage in ("review", "review_standards", "review_spec") and resume_reviewer:
+        rev_sids = (state.get("sessions") or {}).get("reviewer_session_ids") or []
+        if rev_sids:
+            cmd.extend(["--resume", str(rev_sids[-1])])
+    return cmd
+
+
+def tool_run_cli_stage(args: dict[str, Any]) -> dict[str, Any]:
+    """Optional bridge for tier-routed model pinning via local `agy` CLI."""
+    agy_bin = shutil.which("agy")
+    if not agy_bin:
+        return {
+            "ok": False,
+            "agy_cli_available": False,
+            "error": (
+                "Antigravity CLI (`agy`) is not installed on PATH. "
+                "Use Antigravity App's native `/run-workflow` with "
+                "`scripts/plan_dev_review_workflow.py` or the modular `/plan-handoff`, "
+                "`/impl-handoff`, `/review-handoff` skills instead."
+            ),
+        }
+
+    workspace = resolve_workspace(args.get("workspace_path"))
+    tid = resolve_task_id(workspace, args.get("task_id"))
+    stage = str(args.get("stage", "")).strip().lower()
+    prompt = str(args.get("prompt", "")).strip()
+    timeout_sec = int(args.get("timeout_seconds") or 600)
+    model_override = args.get("model")
+    resume_reviewer = bool(args.get("resume_reviewer", False))
+
+    valid_stages = ("scout", "plan", "implement", "fix", "surgeon", "review", "review_standards", "review_spec")
+    if stage not in valid_stages:
+        raise ValueError(f"stage must be one of: {', '.join(valid_stages)}")
+    if not prompt:
+        raise ValueError("prompt is required")
+
+    tdir = task_dir(workspace, tid)
+    state_path = tdir / "state.json"
+    state = read_json(state_path)
+
+    cmd = build_cli_stage_command(
+        agy_bin=agy_bin,
+        stage=stage,
+        prompt=prompt,
+        state=state,
+        model_override=str(model_override) if model_override else None,
+        resume_reviewer=resume_reviewer,
+    )
+
+    proc = subprocess.run(
+        cmd,
+        cwd=str(workspace),
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+    )
+
+    parsed_out: Any = None
+    session_id = None
+    if proc.stdout.strip():
+        try:
+            parsed_out = json.loads(proc.stdout)
+            if isinstance(parsed_out, dict):
+                session_id = parsed_out.get("session_id") or parsed_out.get("conversation_id")
+        except json.JSONDecodeError:
+            parsed_out = proc.stdout.strip()
+
+    if session_id:
+        sessions = state.setdefault("sessions", {})
+        if stage == "plan":
+            sessions["planner_session_id"] = str(session_id)
+        elif stage in ("review", "review_standards", "review_spec"):
+            rev_sessions: list[str] = sessions.setdefault("reviewer_session_ids", [])
+            if str(session_id) not in rev_sessions:
+                rev_sessions.append(str(session_id))
+        elif stage in ("implement", "fix"):
+            sessions["implementer_session_id"] = str(session_id)
+        state["updated_at"] = utc_now_iso()
+        write_json(state_path, state)
+
+    return {
+        "ok": proc.returncode == 0,
+        "agy_cli_available": True,
+        "stage": stage,
+        "command": cmd,
+        "exit_code": proc.returncode,
+        "session_id": session_id,
+        "output": parsed_out,
+        "stderr": proc.stderr.strip()[:2000],
+    }
+
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "init_workflow",
+        "description": "Initialize a new Plan-Dev-Review workflow under <workspace>/.handoff/<task-id>/ with tier-routed models, git baseline, and repo standards discovery.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["requirement"],
+            "properties": {
+                "workspace_path": {"type": "string", "description": "Repository root path (defaults to cwd)."},
+                "requirement": {"type": "string", "description": "User feature or bug-fix requirement."},
+                "title": {"type": "string", "description": "Optional short human-readable task title."},
+                "task_id": {"type": "string", "description": "Optional custom kebab-case task identifier."},
+                "tier": {"type": "string", "enum": ["auto", "S", "M", "L"], "default": "auto"},
+                "profile": {"type": "string", "enum": ["economy", "balanced", "quality"], "default": "balanced"},
+                "blocking_policy": {"type": "string", "enum": ["P0+P1", "P0"], "default": "P0+P1"},
+                "max_rounds": {"type": "integer", "default": 3, "minimum": 1, "maximum": 10},
+            },
+        },
+    },
+    {
+        "name": "save_plan_handoff",
+        "description": "Save Stage 1 Plan Handoff markdown to 01-plan-handoff.md with deterministic contract validation and advance state to READY_FOR_IMPL.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["content"],
+            "properties": {
+                "workspace_path": {"type": "string"},
+                "task_id": {"type": "string"},
+                "content": {"type": "string", "description": "Full Markdown content of 01-plan-handoff.md."},
+                "tier": {"type": "string", "enum": ["S", "M", "L"], "description": "Optional tier refinement after exploring repo."},
+                "planned_files": {"type": "array", "items": {"type": "string"}, "default": []},
+                "verify_commands": {"type": "array", "items": {"type": "string"}, "default": []},
+                "fast_verify_commands": {"type": "array", "items": {"type": "string"}, "default": []},
+                "full_verify_commands": {"type": "array", "items": {"type": "string"}, "default": []},
+                "parallel_groups": {"type": "array", "items": {"type": "object"}, "default": []},
+                "planner_session_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "save_impl_handoff",
+        "description": "Save Stage 3 Implementation Handoff markdown (auto-appending staged+unstaged+untracked git summary and out-of-plan file warnings) and advance state to READY_FOR_REVIEW.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["content"],
+            "properties": {
+                "workspace_path": {"type": "string"},
+                "task_id": {"type": "string"},
+                "round": {"type": "integer", "minimum": 1},
+                "content": {"type": "string", "description": "Full Markdown content of 02-impl-handoff-r<round>.md."},
+                "tests_passed": {"type": "boolean", "default": True},
+                "include_git_summary": {"type": "boolean", "default": True},
+                "implementer_session_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "save_review_report",
+        "description": "Save Stage 4 Dual-Axis (Standards + Spec) Review Report with union-merged axis counts and deterministic blocking gate.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["content", "verdict"],
+            "properties": {
+                "workspace_path": {"type": "string"},
+                "task_id": {"type": "string"},
+                "round": {"type": "integer", "minimum": 1},
+                "verdict": {"type": "string", "enum": ["APPROVED", "CHANGES_REQUESTED"]},
+                "blocking_policy": {"type": "string", "enum": ["P0+P1", "P0"]},
+                "p0_issues": {"type": "array", "items": {"type": "string"}, "default": []},
+                "standards_p0_issues": {"type": "array", "items": {"type": "string"}, "default": []},
+                "spec_p0_issues": {"type": "array", "items": {"type": "string"}, "default": []},
+                "p1_issues": {"type": "array", "items": {"type": "string"}, "default": []},
+                "standards_p1_issues": {"type": "array", "items": {"type": "string"}, "default": []},
+                "spec_p1_issues": {"type": "array", "items": {"type": "string"}, "default": []},
+                "p2_issues": {"type": "array", "items": {"type": "string"}, "default": []},
+                "standards_p2_issues": {"type": "array", "items": {"type": "string"}, "default": []},
+                "spec_p2_issues": {"type": "array", "items": {"type": "string"}, "default": []},
+                "reviewer_session_id": {"type": "string"},
+                "content": {"type": "string", "description": "Full Markdown content of 03-review-r<round>.md."},
+            },
+        },
+    },
+    {
+        "name": "get_workflow_state",
+        "description": "Retrieve workflow state.json and optionally selected Handoff documents (use docs_filter to avoid redundant context bloat).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_path": {"type": "string"},
+                "task_id": {"type": "string"},
+                "include_docs": {"type": "boolean", "default": True},
+                "docs_filter": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["plan", "impl", "review"]},
+                    "description": "Optional subset of documents to load (e.g. ['review'] for R2 fixes).",
+                },
+            },
+        },
+    },
+    {
+        "name": "list_workflows",
+        "description": "List all Plan-Dev-Review workflows in <workspace>/.handoff/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_path": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "run_cli_stage",
+        "description": "Optional: Execute a workflow stage via local `agy` CLI using tier-configured models from state.json (with optional model override and warm reviewer reuse on R2+).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["stage", "prompt"],
+            "properties": {
+                "workspace_path": {"type": "string"},
+                "task_id": {"type": "string"},
+                "stage": {
+                    "type": "string",
+                    "enum": ["scout", "plan", "implement", "fix", "surgeon", "review", "review_standards", "review_spec"],
+                },
+                "prompt": {"type": "string"},
+                "model": {"type": "string", "description": "Optional explicit model display name or CLI ID override."},
+                "resume_reviewer": {"type": "boolean", "default": False, "description": "Reuse persistent independent reviewer session on R2+ for prefix cache hit."},
+                "timeout_seconds": {"type": "integer", "default": 600},
+            },
+        },
+    },
+]
+
+TOOL_HANDLERS = {
+    "init_workflow": tool_init_workflow,
+    "save_plan_handoff": tool_save_plan_handoff,
+    "save_impl_handoff": tool_save_impl_handoff,
+    "save_review_report": tool_save_review_report,
+    "get_workflow_state": tool_get_workflow_state,
+    "list_workflows": tool_list_workflows,
+    "run_cli_stage": tool_run_cli_stage,
+}
+
+
+def send_response(msg: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def handle_request(req: dict[str, Any]) -> None:
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+
+    if req_id is None:
+        return
+
+    if method == "initialize":
+        send_response(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": SERVER_INFO,
+                },
+            }
+        )
+        return
+
+    if method == "ping":
+        send_response({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        return
+
+    if method == "tools/list":
+        send_response({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        return
+
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        handler = TOOL_HANDLERS.get(name)
+        if not handler:
+            send_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Unknown tool: {name}"},
+                }
+            )
+            return
+        try:
+            payload = handler(arguments)
+            send_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                            }
+                        ],
+                        "isError": not bool(payload.get("ok", True)),
+                    },
+                }
+            )
+        except Exception as exc:
+            send_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}],
+                        "isError": True,
+                    },
+                }
+            )
+        return
+
+    send_response(
+        {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Plan-Dev-Review MCP stdio server")
+    parser.add_argument("--data-dir", default=os.environ.get("PLUGIN_DATA", ""), help="Persistent plugin data dir")
+    parser.parse_args()
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(req, dict):
+            handle_request(req)
+
+
+if __name__ == "__main__":
+    main()

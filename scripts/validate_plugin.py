@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.2).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.3).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -82,8 +82,8 @@ def validate_structure() -> list[str]:
         if name.startswith(forbidden):
             errors.append(f"Plugin name must not start with {forbidden!r}")
 
-    if manifest.get("version") != "2.1.2":
-        errors.append(f"Expected plugin.json version '2.1.2', got {manifest.get('version')!r}")
+    if manifest.get("version") != "2.1.3":
+        errors.append(f"Expected plugin.json version '2.1.3', got {manifest.get('version')!r}")
 
     logo = manifest.get("logo")
     if logo and not (PLUGIN_ROOT / logo).exists():
@@ -183,6 +183,15 @@ def validate_structure() -> list[str]:
             "_format_by_model_summary",
             "_reviewer_noise_guard",
             "cache_hit_rate",
+            "_matches_tier_l",
+            "L_TIER_COMBO_PATTERNS",
+            "_validate_suggested_commit",
+            "_extract_routed_markdown_paths",
+            "0-token-work-agent",
+            "suggested_commit",
+            "verified_fast_commands",
+            "verified_full_commands",
+            "env_pitfalls",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -192,9 +201,17 @@ def validate_structure() -> list[str]:
     mcp_path_py = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
     if mcp_path_py.exists():
         mcp_src = mcp_path_py.read_text(encoding="utf-8")
-        for mcp_tok in ("tool_cleanup_workflow", "tool_finalize_workflow", '"cleanup_workflow"', '"finalize_workflow"', "inherit_previous_p2"):
+        for mcp_tok in (
+            "tool_cleanup_workflow",
+            "tool_finalize_workflow",
+            '"cleanup_workflow"',
+            '"finalize_workflow"',
+            "inherit_previous_p2",
+            "_matches_tier_l",
+            "_extract_routed_markdown_paths",
+        ):
             if mcp_tok not in mcp_src:
-                errors.append(f"handoff_mcp_server.py missing v2.1.1 token: {mcp_tok}")
+                errors.append(f"handoff_mcp_server.py missing v2.1.3 token: {mcp_tok}")
 
     guard_path_py = PLUGIN_ROOT / "scripts" / "handoff_stop_guard.py"
     if guard_path_py.exists():
@@ -206,13 +223,17 @@ def validate_structure() -> list[str]:
     reviewer_md = PLUGIN_ROOT / "agents" / "planner-reviewer.md"
     if reviewer_md.exists():
         rev_src = reviewer_md.read_text(encoding="utf-8")
-        for r_tok in (">800 行", "严禁重复执行已通过的全量测试/校验命令"):
+        for r_tok in (">800 行", "严禁重复执行已通过的全量测试/校验命令", "p2_issues", "verified_fast_commands"):
             if r_tok not in rev_src:
-                errors.append(f"agents/planner-reviewer.md missing v2.1.2 discipline: {r_tok}")
+                errors.append(f"agents/planner-reviewer.md missing v2.1.3 discipline: {r_tok}")
+
+    impl_md = PLUGIN_ROOT / "agents" / "code-implementer.md"
+    if impl_md.exists() and "suggested_commit" not in impl_md.read_text(encoding="utf-8"):
+        errors.append("agents/code-implementer.md missing v2.1.3 suggested_commit guidance")
 
     readme_md = PLUGIN_ROOT / "README.md"
-    if readme_md.exists() and "### v2.1.2" not in readme_md.read_text(encoding="utf-8"):
-        errors.append("README.md missing ### v2.1.2 changelog entry")
+    if readme_md.exists() and "### v2.1.3" not in readme_md.read_text(encoding="utf-8"):
+        errors.append("README.md missing ### v2.1.3 changelog entry")
 
     return errors
 
@@ -263,7 +284,7 @@ def run_mcp_and_hook_tests() -> None:
             return json.loads(resp["result"]["content"][0]["text"])
 
         init_resp = rpc(1, "initialize", {})
-        assert init_resp["result"]["serverInfo"]["version"] == "2.1.2"
+        assert init_resp["result"]["serverInfo"]["version"] == "2.1.3"
 
         # 1. Init workflow with auto tier detection (M tier balanced) + git baseline + standards discovery
         (ws / "unrelated_staged.txt").write_text("wip before workflow\n", encoding="utf-8")
@@ -2267,11 +2288,11 @@ def run_workflow_v212_prompt_and_metrics_tests() -> None:
 
     # 12b. Version sync check across all doc/script entrypoints
     for rel, expected in (
-        ("scripts/agy_pdd_workflow.py", "(v2.1.2)"),
-        ("scripts/handoff_stop_guard.py", "(v2.1.2)"),
-        ("skills/agy-pdd/SKILL.md", "（v2.1.2）"),
-        ("rules/handoff-protocol.md", "（v2.1.2）"),
-        ("README.md", "（v2.1.2）"),
+        ("scripts/agy_pdd_workflow.py", "(v2.1.3)"),
+        ("scripts/handoff_stop_guard.py", "(v2.1.3)"),
+        ("skills/agy-pdd/SKILL.md", "（v2.1.3）"),
+        ("rules/handoff-protocol.md", "（v2.1.3）"),
+        ("README.md", "（v2.1.3）"),
     ):
         assert expected in (PLUGIN_ROOT / rel).read_text(encoding="utf-8"), f"{rel} missing {expected}"
 
@@ -2428,6 +2449,421 @@ def run_workflow_v212_prompt_and_metrics_tests() -> None:
             assert "严禁重复执行已通过的全量测试/校验命令" in p
 
 
+def run_workflow_v213_fixes_and_savings_tests() -> None:
+    """Scenario 13: v2.1.3 — frozen phase model attribution ([Tier Refined] + fallback),
+    p2_issues schema/prompt alignment, tightened Tier-L matching, Work Agent suggested_commit
+    0-token reuse (incl. closeout_only), routed standards safe expansion, and Scout->Planner dedup."""
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_v213", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    # Extract top-level helpers & schemas from agy_pdd_workflow.py without running the workflow body
+    helper_ns: dict = {
+        "re": re, "json": json, "Path": Path,
+        "COMMIT_TYPES": ("feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"),
+        "STANDARDS_CANDIDATES": (
+            "AGENTS.md", "CLAUDE.md", "CODING_STANDARDS.md", "CONTRIBUTING.md",
+            "STYLE_GUIDE.md", ".github/CONTRIBUTING.md", "docs/CODING_STANDARDS.md",
+        ),
+    }
+    wf_tree = ast.parse(wf_src, filename="agy_pdd_workflow.py", type_comments=False)
+    wanted_names = {
+        "L_TIER_KEYWORDS", "_L_ZH_DOMAINS", "_L_ZH_ACTIONS", "_L_EN_DOMAINS", "_L_EN_ACTIONS",
+        "L_TIER_COMBO_PATTERNS", "S_TIER_KEYWORDS",
+        "ROUTED_STANDARDS_SOURCES", "_CORE_STD_NAMES", "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
+        "_matches_any_keyword", "_matches_tier_l", "_infer_tier",
+        "_format_usage_metrics", "_format_by_model_summary",
+        "_validate_suggested_commit", "_extract_routed_markdown_paths", "_collect_standards_excerpt",
+        "_format_structured_issues",
+        "SCOUT_SCHEMA", "IMPL_SCHEMA", "ISSUE_ITEM_SCHEMA", "AXIS_REVIEW_SCHEMA",
+    }
+    for node in wf_tree.body:
+        name = None
+        if isinstance(node, ast.FunctionDef):
+            name = node.name
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        if name in wanted_names:
+            seg = ast.get_source_segment(wf_src, node)
+            assert seg, f"Unable to extract {name}"
+            exec(compile(seg, "agy_pdd_workflow.py", "exec"), helper_ns)
+
+    # 13a. AC-3: Tightened Tier L matching (exact parity between workflow and MCP)
+    infer_wf = helper_ns["_infer_tier"]
+    infer_mcp = mcp_mod.infer_tier
+    m_cases = [
+        "双模块架构新增导出按钮",
+        "绑定支付宝账号并展示脱敏信息",
+        "沿用现有鉴权新增列表筛选接口",
+        "重构单一工具函数",
+        "新增普通安全提示与表单校验",
+    ]
+    l_cases = [
+        "核心安全鉴权架构重构",
+        "数据库迁移",
+        "分布式事务",
+        "支付链路全量重写",
+        "Refactor core auth architecture",
+        "修复支付回调并发竞态",
+        "对订单权限体系进行重新设计",
+        "migrate production database schema",
+    ]
+    for text in m_cases:
+        assert infer_wf(text, "auto") == "M", f"Expected M for {text!r}, got {infer_wf(text, 'auto')}"
+        assert infer_mcp(text, "auto") == "M", f"MCP mismatch M for {text!r}"
+    for text in l_cases:
+        assert infer_wf(text, "auto") == "L", f"Expected L for {text!r}, got {infer_wf(text, 'auto')}"
+        assert infer_mcp(text, "auto") == "L", f"MCP mismatch L for {text!r}"
+    assert infer_wf("修复 README 错别字", "auto") == "S" and infer_mcp("修复 README 错别字", "auto") == "S"
+    for explicit in ("S", "M", "L"):
+        assert infer_wf("双模块架构", explicit) == explicit and infer_mcp("双模块架构", explicit) == explicit
+
+    # 13b. AC-2: p2_issues schema is pure string array, p0/p1 keep ISSUE_ITEM_SCHEMA, legacy dict compat intact
+    axis_schema = helper_ns["AXIS_REVIEW_SCHEMA"]
+    assert axis_schema["properties"]["p2_issues"] == {"type": "array", "items": {"type": "string"}}, axis_schema
+    assert axis_schema["properties"]["p0_issues"]["items"] == helper_ns["ISSUE_ITEM_SCHEMA"]
+    assert axis_schema["properties"]["p1_issues"]["items"] == helper_ns["ISSUE_ITEM_SCHEMA"]
+    fmt_issues = helper_ns["_format_structured_issues"]
+    compat = fmt_issues([
+        {"location": "a.py:1", "title": "legacy dict", "evidence": "ev", "fix_criteria": "fx"},
+        "a.py:2 — plain string",
+    ], "Standards")
+    assert len(compat) == 2 and "legacy dict" in compat[0] and "plain string" in compat[1]
+    assert "`p2_issues` 必须为纯字符串数组" in wf_src
+
+    # 13c. AC-6: SCOUT_SCHEMA optional fields
+    scout_schema = helper_ns["SCOUT_SCHEMA"]
+    for opt_k in ("verified_fast_commands", "verified_full_commands", "env_pitfalls"):
+        assert opt_k in scout_schema["properties"] and opt_k not in scout_schema["required"]
+
+    # 13d. AC-4 unit checks: _validate_suggested_commit & _format_by_model_summary 0-token-*
+    val_sc = helper_ns["_validate_suggested_commit"]
+    assert val_sc(None) is None
+    assert val_sc({"commit_type": "invalid", "subject": "ok"}) is None
+    assert val_sc({"commit_type": "feat", "subject": "   "}) is None
+    assert val_sc({"commit_type": "feat", "subject": "AI-Coding: true"}) is None
+    sc_ok = val_sc({
+        "commit_type": "FIX",
+        "scope": "工作流(核心)\n",
+        "subject": "修复模型归因错误" + ("啊" * 80) + "。",
+        "body": "补充说明\nAI-Model: Fake\nAI-Coding: false\n细节",
+    })
+    assert sc_ok is not None and sc_ok["commit_type"] == "fix" and sc_ok["scope"] == "工作流核心"
+    assert len(sc_ok["subject"]) == 72 and "AI-Model" not in sc_ok["body"] and "AI-Coding" not in sc_ok["body"]
+    assert helper_ns["_format_by_model_summary"]({
+        "0-token-work-agent": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        "0-token-template": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+    }) == ", by_model(0-token-template: 0tok; 0-token-work-agent: 0tok)"
+
+    # 13e. AC-5: Safe routed standards expansion & traversal/URL/symlink blocking
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as outside_tmp:
+        ws = Path(tmpdir)
+        outside = Path(outside_tmp)
+        secret_md = outside / "secret.md"
+        secret_md.write_text("TOP SECRET", encoding="utf-8")
+        (ws / "agent-rules").mkdir()
+        (ws / "agent-rules" / "extra.md").write_text("# Extra Rules\n" + ("E" * 600), encoding="utf-8")
+        (ws / "agent-rules" / "core.md").write_text("# Core Rules\nAlways validate inputs.", encoding="utf-8")
+        link_escape = ws / "agent-rules" / "escape.md"
+        try:
+            link_escape.symlink_to(secret_md)
+            has_symlink = True
+        except OSError:
+            has_symlink = False
+        agents_text = (
+            "# Repo Guide\n"
+            "See [extra](agent-rules/extra.md#sec), `agent-rules/core.md`, `agent-rules/core.md`.\n"
+            "Ignore `../outside/secret.md`, `/etc/passwd.md`, `https://example.com/a.md`, "
+            "`file:///tmp/x.md`, `missing.md`"
+            + (", `agent-rules/escape.md`" if has_symlink else "")
+            + ".\n"
+        )
+        (ws / "AGENTS.md").write_text(agents_text, encoding="utf-8")
+        std_files, excerpt = helper_ns["_collect_standards_excerpt"](ws, max_total_chars=520)
+        mcp_files = mcp_mod.discover_standards_files(ws)
+        assert std_files == ["AGENTS.md", "agent-rules/core.md", "agent-rules/extra.md"], std_files
+        assert mcp_files == std_files, mcp_files
+        assert "# Core Rules" in excerpt and "TOP SECRET" not in excerpt
+        assert "truncated" in excerpt or "超内联预算" in excerpt
+        skill_src = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+        assert 'tier="M"' in skill_src and "勿提前大范围通读 `agent-rules/`" in skill_src
+
+    # 13f. AC-1 & AC-6 E2E: [Tier Refined] L->M frozen planner model + Scout->Planner dedup prompts
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws, rem = Path(tmpdir), Path(rem_tmp)
+        _init_temp_git_repo(ws)
+        subprocess.run(["git", "init", "--bare", "-q", str(rem)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(rem)], cwd=str(ws), check=True)
+        usage_map: dict[int, dict[str, int]] = {}
+        ctr = [0]
+        captured: list[tuple[str, str]] = []
+
+        class TierRefineAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                ctr[0] += 1
+                self.iid = ctr[0]
+                self.role = role
+                self.model = model
+                self.conversation_id = f"v213-tr-{self.iid}"
+                self._init_prompt = prompt or ""
+                usage_map[self.iid] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+            def _exec(self, prompt: str):
+                captured.append((self.role, prompt))
+                u = usage_map[self.iid]
+                if "Scout" in self.role:
+                    u["input_tokens"] += 1200
+                    u["output_tokens"] += 100
+                    u["total_tokens"] = 1300
+                    return {
+                        "focus": "tests" if "Tests" in self.role else "code",
+                        "relevant_files": ["app.py"],
+                        "key_symbols": ["app.py:1-2 greet()"],
+                        "test_commands": ["python3 -c 'print(1)'"],
+                        "verified_fast_commands": ["python3 -c 'print(1)'"],
+                        "verified_full_commands": ["python3 -c 'print(2)'"],
+                        "env_pitfalls": ["none observed"],
+                        "brief_markdown": "app.py:1-2 defines greet()",
+                    }
+                if "Planner" in self.role:
+                    u["input_tokens"] += 5000
+                    u["cache_read_tokens"] += 1000
+                    u["output_tokens"] += 400
+                    u["total_tokens"] = 6400
+                    return {
+                        "plan_markdown": "# Plan\n- AC-1: update greet\n",
+                        "recommended_tier": "M",
+                        "planned_files": ["app.py"],
+                        "fast_verify_commands": ["python3 -c 'print(1)'"],
+                        "full_verify_commands": ["python3 -c 'print(2)'"],
+                        "parallel_groups": [],
+                        "summary": "downgraded L->M",
+                    }
+                if "Work Agent" in self.role:
+                    u["input_tokens"] += 3000
+                    u["output_tokens"] += 200
+                    u["total_tokens"] = 3200
+                    (ws / "app.py").write_text("def greet() -> str:\n    return 'v213'\n", encoding="utf-8")
+                    return {
+                        "round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok",
+                        "suggested_commit": {"commit_type": "feat", "scope": "问候", "subject": "更新问候语为 v213", "body": "验证 0-Token 提交复用"},
+                    }
+                if "Dual-Axis Reviewer" in self.role:
+                    u["input_tokens"] += 2000
+                    u["cache_read_tokens"] += 2000
+                    u["output_tokens"] += 150
+                    u["total_tokens"] = u["input_tokens"] + u["cache_read_tokens"] + u["output_tokens"]
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                raise AssertionError(f"Unexpected agent (Committer should be 0-token!): {self.role}")
+
+            def __await__(self):
+                async def _run():
+                    return self._exec(self._init_prompt)
+                return _run().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    return self._exec(prompt)
+                return _turn()
+
+        def fake_tok(handle=None):
+            if handle is None:
+                return {k: sum(u[k] for u in usage_map.values()) for k in ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens")}
+            return dict(usage_map.get(getattr(handle, "iid", -1), {}))
+
+        _, logs = _exec_workflow(
+            {"requirement": "核心安全鉴权架构重构", "tier": "auto", "auto_cleanup": False},
+            ws, TierRefineAgent, fake_tokens_used=fake_tok,
+        )
+        tdirs = [p for p in (ws / ".handoff").iterdir() if p.is_dir()]
+        assert len(tdirs) == 1
+        st = json.loads((tdirs[0] / "state.json").read_text(encoding="utf-8"))
+        # Planner ran as Gemini Neon (High) BEFORE refining L->M (which switched M planner to Neon Medium)
+        assert st["tier"] == "M"
+        assert st["metrics"]["phases"]["planner"]["model"] == "Gemini Neon (High)", st["metrics"]["phases"]["planner"]
+        assert st["metrics"]["phases"]["scouts"]["model"] == "Gemini Helium (Low)"
+        assert st["metrics"]["phases"]["committer"]["model"] == "0-token-work-agent"
+        bm = st["metrics"]["by_model"]
+        assert bm["Gemini Neon (High)"]["total_tokens"] == 6400 + 4150 * 2, bm
+        assert "Gemini Neon (Medium)" not in bm, bm
+        assert bm["0-token-work-agent"]["total_tokens"] == 0
+        assert st["closeout"]["commit_model"] == "0-token-work-agent"
+        commit_msg = subprocess.run(["git", "log", "-1", "--pretty=%B"], cwd=str(ws), capture_output=True, text=True, check=True).stdout
+        assert "feat(问候): 更新问候语为 v213" in commit_msg and "AI-Model: Gemini Helium (High)" in commit_msg
+        fin = [l for l in logs if l.startswith("FINAL_SUMMARY:")][0]
+        assert "0-token-work-agent: 0tok" in fin, fin
+        # AC-6 prompt assertions
+        planner_p = [p for r, p in captured if "Planner" in r][0]
+        assert "Verified fast cmds:" in planner_p and "Verified full cmds:" in planner_p and "Env pitfalls:" in planner_p
+        assert "禁止重复执行环境试探命令" in planner_p and "file:start-end" in planner_p
+        scout_prompts = [p for r, p in captured if "Scout" in r]
+        assert any("file:start-end" in p for p in scout_prompts)
+        assert any("verified_fast_commands" in p and "env_pitfalls" in p for p in scout_prompts)
+
+    # 13g. AC-4 E2E: AWAITING_P2_DECISION -> closeout_only=True reuses persisted suggested_commit
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws, rem = Path(tmpdir), Path(rem_tmp)
+        _init_temp_git_repo(ws)
+        subprocess.run(["git", "init", "--bare", "-q", str(rem)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(rem)], cwd=str(ws), check=True)
+        tid = "20261223-v213-p2-sc"
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        (tdir / "state.json").write_text(json.dumps({
+            "task_id": tid, "title": "p2 sc", "requirement": "p2 sc test", "tier": "M", "profile": "balanced",
+            "status": "READY_FOR_IMPL",
+            "git_baseline": {"is_git_repo": True, "base_head": base_head, "branch": branch, "initial_dirty_files": ["pre_dirty.txt"]},
+            "plan_contract": {"ac_ids": ["AC-1"], "planned_files": ["app.py"], "fast_verify_commands": [], "full_verify_commands": ["python3 -c 'print(1)'"], "parallel_groups": []},
+            "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+        }), encoding="utf-8")
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: ok\n", encoding="utf-8")
+        (ws / ".handoff" / ".active-workflow.json").write_text(json.dumps({"task_id": tid, "state_path": str(tdir / "state.json")}), encoding="utf-8")
+
+        class SeedP2SuggestedAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'p2sc'\n", encoding="utf-8")
+                        return {
+                            "round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok",
+                            "suggested_commit": {"commit_type": "feat", "scope": "p2", "subject": "持久化提交建议复用", "body": ""},
+                        }
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": (["app.py:1 — 补充注释"] if axis == "standards" else []), "markdown_report": "ok", "summary": "ok"}
+                return _turn()
+
+        _exec_workflow({"task_id": tid, "skip_plan": True}, ws, SeedP2SuggestedAgent)
+        st_pause = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_pause["closeout"]["status"] == "AWAITING_P2_DECISION"
+        assert st_pause["last_impl"]["suggested_commit"]["subject"] == "持久化提交建议复用"
+
+        class FailIfCalledAgent:
+            def __init__(self, *a, **kw):
+                raise AssertionError(f"No LLM should be called in closeout_only with persisted suggested_commit: {kw}")
+
+        _, logs_co = _exec_workflow({"task_id": tid, "closeout_only": True, "auto_cleanup": False}, ws, FailIfCalledAgent)
+        st_co = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_co["closeout"]["commit_model"] == "0-token-work-agent"
+        cmsg = subprocess.run(["git", "log", "-1", "--pretty=%B"], cwd=str(ws), capture_output=True, text=True, check=True).stdout
+        assert "feat(p2): 持久化提交建议复用" in cmsg
+        assert any("0-token-work-agent: 0tok" in l for l in logs_co), logs_co
+
+    # 13h. AC-4 fallback: invalid suggested_commit falls back to 0-token-template in economy; commit_mode=llm ignores suggested_commit
+    for mode, prof, expect_llm in (("auto", "economy", False), ("llm", "balanced", True)):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+            ws, rem = Path(tmpdir), Path(rem_tmp)
+            _init_temp_git_repo(ws)
+            subprocess.run(["git", "init", "--bare", "-q", str(rem)], check=True)
+            subprocess.run(["git", "remote", "add", "origin", str(rem)], cwd=str(ws), check=True)
+            tid = f"20261223-v213-fb-{mode}"
+            tdir = ws / ".handoff" / tid
+            tdir.mkdir(parents=True, exist_ok=True)
+            base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+            branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+            (tdir / "state.json").write_text(json.dumps({
+                "task_id": tid, "title": "fb", "requirement": "fb test", "tier": "M", "profile": prof,
+                "status": "READY_FOR_IMPL",
+                "git_baseline": {"is_git_repo": True, "base_head": base_head, "branch": branch, "initial_dirty_files": ["pre_dirty.txt"]},
+                "plan_contract": {"ac_ids": ["AC-1"], "planned_files": ["app.py"], "fast_verify_commands": [], "full_verify_commands": ["python3 -c 'print(1)'"], "parallel_groups": []},
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }), encoding="utf-8")
+            (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: ok\n", encoding="utf-8")
+            (ws / ".handoff" / ".active-workflow.json").write_text(json.dumps({"task_id": tid, "state_path": str(tdir / "state.json")}), encoding="utf-8")
+            saw_committer = [False]
+
+            class FallbackAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    if "Committer" in role:
+                        saw_committer[0] = True
+                def __await__(self):
+                    async def _run():
+                        return {"commit_type": "chore", "scope": "llm", "subject": "来自强制 LLM", "body": ""}
+                    return _run().__await__()
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text(f"def greet() -> str:\n    return '{mode}'\n", encoding="utf-8")
+                            sc = {"commit_type": "bad", "subject": ""} if not expect_llm else {"commit_type": "feat", "subject": "会被 llm 忽略"}
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok", "suggested_commit": sc}
+                        axis = "standards" if "Standards 轴" in prompt else "spec"
+                        return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                    return _turn()
+
+            _exec_workflow({"task_id": tid, "skip_plan": True, "commit_mode": mode, "profile": prof, "auto_cleanup": False}, ws, FallbackAgent)
+            assert saw_committer[0] is expect_llm, (mode, prof, saw_committer[0])
+            st_fb = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            if not expect_llm:
+                assert st_fb["closeout"]["commit_model"] == "0-token-template"
+            else:
+                assert st_fb["closeout"]["commit_model"] == "Gemini Helium (Low)"
+
+    # 13i. AC-1 fallback: ManagedSession model fallback attributes implementer metrics to fallback model
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws, rem = Path(tmpdir), Path(rem_tmp)
+        _init_temp_git_repo(ws)
+        subprocess.run(["git", "init", "--bare", "-q", str(rem)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(rem)], cwd=str(ws), check=True)
+        tid = "20261223-v213-ms-fb"
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        (tdir / "state.json").write_text(json.dumps({
+            "task_id": tid, "title": "ms fb", "requirement": "ms fb", "tier": "M", "profile": "balanced",
+            "status": "READY_FOR_IMPL",
+            "git_baseline": {"is_git_repo": True, "base_head": base_head, "branch": branch, "initial_dirty_files": ["pre_dirty.txt"]},
+            "plan_contract": {"ac_ids": ["AC-1"], "planned_files": ["app.py"], "fast_verify_commands": [], "full_verify_commands": ["python3 -c 'print(1)'"], "parallel_groups": []},
+            "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+        }), encoding="utf-8")
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: ok\n", encoding="utf-8")
+        (ws / ".handoff" / ".active-workflow.json").write_text(json.dumps({"task_id": tid, "state_path": str(tdir / "state.json")}), encoding="utf-8")
+        fb_usage: dict[int, dict[str, int]] = {}
+        fb_ctr = [0]
+
+        class MsFallbackAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                fb_ctr[0] += 1
+                self.iid = fb_ctr[0]
+                self.role = role
+                self.model = model
+                self.conversation_id = f"msfb-{self.iid}"
+                fb_usage[self.iid] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role and self.model == "Gemini Helium (High)":
+                        raise RuntimeError("unsupported model quota exceeded")
+                    u = fb_usage[self.iid]
+                    u["input_tokens"] += 1500
+                    u["output_tokens"] += 100
+                    u["total_tokens"] = 1600
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'msfb'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                return _turn()
+
+        def fb_tok(handle=None):
+            if handle is None:
+                return {k: sum(u[k] for u in fb_usage.values()) for k in ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens")}
+            return dict(fb_usage.get(getattr(handle, "iid", -1), {}))
+
+        _exec_workflow({"task_id": tid, "skip_plan": True, "commit_mode": "template", "auto_cleanup": False}, ws, MsFallbackAgent, fake_tokens_used=fb_tok)
+        st_msfb = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_msfb["metrics"]["phases"]["implementer"]["model"] == "flash"
+        assert st_msfb["metrics"]["by_model"]["flash"]["total_tokens"] == 1600
+        assert "Gemini Helium (High)" not in st_msfb["metrics"]["by_model"]
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -2469,6 +2905,9 @@ def main() -> None:
 
     run_workflow_v212_prompt_and_metrics_tests()
     print("12. Workflow E2E (v2.1.2: local gate summary, Reviewer prompt guard, by_model cache_hit_rate & FINAL_SUMMARY): PASS")
+
+    run_workflow_v213_fixes_and_savings_tests()
+    print("13. Workflow E2E (v2.1.3: frozen model attribution, p2_issues schema/prompt, Tier-L tighten, suggested_commit 0-token reuse, routed standards & Scout->Planner dedup): PASS")
 
 
 if __name__ == "__main__":

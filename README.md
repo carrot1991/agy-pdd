@@ -1,4 +1,4 @@
-# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.1.2）
+# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.1.3）
 
 **AGY PDD（反重力拼多多）** 是一款面向 **Antigravity Desktop App / CLI** 的零外部依赖自动化研发闭环插件，核心理念就是 **「快、好、省」**：
 
@@ -45,7 +45,7 @@
   │                                  • 修复全部/指定 P2 (p2_fix_all / p2_fix_items) -> 顺延轮次 -> Phase 3.5 -> 范围锁定双轴复审 -> Phase 6
   │                                  • 跳过 P2 直接收尾 (closeout_only=True) -> Phase 6
   └── APPROVED 且 P0=P1=P2=0    ──► [Phase 6: 极省模型自动收尾]
-                                     1-shot 无工具 Helium (Low) 生成中文提交信息 + 0-Token 拼装 AI Tags
+                                     优先 0-Token 复用 Work Agent `suggested_commit` (`0-token-work-agent`)；缺失时 `economy` 走 `0-token-template`，其余回退 1-shot `Helium (Low)` + 0-Token 拼装 AI Tags
                                      -> 敏感文件守卫 & 基线隔离安全提交 (--only 防误交无关暂存)
                                      -> 自动 git push (-u) -> 仅 commit 成功后清理 .handoff/<task-id>/
 ```
@@ -74,7 +74,7 @@
 
 | 组件 | 路径 | 职责 |
 |---|---|---|
-| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.1.2`） |
+| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.1.3`） |
 | 主编排技能 | `skills/agy-pdd/SKILL.md` | `/agy-pdd` 全自动闭环入口与防重复调研路由指引 |
 | 分阶段技能 | `skills/{plan,impl,review}-handoff/SKILL.md` | `/plan-handoff`、`/impl-handoff`、`/review-handoff` 独立阶段入口 |
 | 自定义 Agent | `agents/code-implementer.md`、`agents/planner-reviewer.md` | 锁模 Work Agent 与只读 Scout/Planner/Critic/Surgeon/Dual-Axis Reviewer |
@@ -118,7 +118,7 @@ cd agy-pdd
   - `auto_commit` / `auto_push` / `auto_cleanup`: `True`（Phase 6 自动提交/推送/清理开关）
   - `closeout_only`: `False`（跳过 P2 一键直达 Phase 6 极省收尾，要求状态已 `APPROVED`）
   - `p2_fix_all`: `False` / `p2_fix_items`: `[]`（P2 顺手修复续跑闭环，支持 1-based 序号、`P2-N` 与文本匹配）
-  - `commit_mode`: `"auto"`（默认：`economy` 档自动 0-Token 模板，其余 `Helium Low` 1-shot）/ `"llm"` / `"template"`
+  - `commit_mode`: `"auto"`（默认：优先 0-Token 复用 Work Agent `suggested_commit`；缺失时 `economy` 档自动 0-Token 模板，其余 `Helium Low` 1-shot）/ `"llm"` / `"template"`
   - `commit_model`: `""`（可选覆盖 Phase 6 `committer` 模型，默认 `Gemini Helium (Low)`）
   - `same_round_turn2_watermark_tokens`: `180000`（`single-session-two-turn` 同轮 Turn 2 水位豁免阈值；跨轮仍按 `100000` 约束）
   - `dual_session_patch_bytes`: `80000`（原始 `patch_bytes` 超阈值时 R1 自动路由至 `dual-session-parallel`）
@@ -134,6 +134,14 @@ python3 scripts/validate_plugin.py
 ---
 
 ## 版本记录
+
+### v2.1.3
+- **[P0 Bug] 冻结 Phase 实际执行模型，修正 `by_model` 归因**：`_format_usage_metrics` 支持持久化 `model` 字段并在调用前冻结 `scout`/`planner`/`plan_critic`/`parallel_impl`/`surgeon`/`implementer`/`reviewer`/`committer` 实际执行模型，`_resolve_phase_model_label` 优先读取冻结 `model`，彻底修复 `[Tier Refined]`（如 `L -> M`）与 model fallback 后分模型统计张冠李戴。
+- **[P1 Bug] 对齐 `p2_issues` Schema 与评审 Prompt**：`AXIS_REVIEW_SCHEMA["properties"]["p2_issues"]` 收敛为纯字符串数组 `{"type": "array", "items": {"type": "string"}}`；Standards/Spec R1、R2 Scope Lock、P2 复审 Prompt 及 `agents/planner-reviewer.md` 同步明确约束 `p0/p1` 4 字段对象与 `p2` 纯字符串数组（保留 `_format_structured_issues` / Gatekeeper 对历史 `dict` 的兼容）。
+- **[P0 降本] 收紧 `Tier L` 自动升级规则**：`agy_pdd_workflow.py` 与 `handoff_mcp_server.py` 同步引入双层 `_matches_tier_l`（高危短语 + 领域/动作组合共现正则），消除“双模块架构”“支付宝账号”“沿用现有鉴权”等常规业务描述误升 `Tier L`。
+- **[P0 降本] Work Agent `suggested_commit` 0-Token 复用（`0-token-work-agent`）**：`IMPL_SCHEMA` 新增可选 `suggested_commit` 并经 `_validate_suggested_commit` 校验持久化至 `state["last_impl"]["suggested_commit"]`；Phase 6 在 `commit_mode="auto"` 下优先 0-Token 复用（含 `AWAITING_P2_DECISION` 后 `closeout_only=True`），`_format_by_model_summary` 支持渲染所有 `0-token-*` 桶。
+- **[P1 降本] 安全展开路由式规范文档**：`_collect_standards_excerpt`（预算提升至 `9000`）与 `discover_standards_files` 同步支持单层安全展开 `AGENTS.md` / `CLAUDE.md` 引用的仓库内相对 `.md` 文件（核心规范置前、去重、越界/URL/符号链接拦截）并在各阶段 Prompt 中禁止重复通读已内联规范。
+- **[P1 降本] Scout 与 Planner 去重读**：`SCOUT_SCHEMA` 新增可选 `verified_fast_commands` / `verified_full_commands` / `env_pitfalls`，Scout 输出精确 `file:start-end` 行号与实测命令，Planner 直接复用实测命令并按精确行号有界核验 2–3 个核心改动点。
 
 ### v2.1.2
 - **[P2] 本地门禁详情注入与 Reviewer 双重降噪约束**：Phase 4 `shared_static_prefix` 注入 `_format_local_gate_summary` 输出（已执行命令、状态、耗时与 log 路径，双轴前缀保持字节一致）；`_build_standards_tail` / `_build_spec_tail`（R1、R2 Scope Lock、P2 复审全路径）与 `agents/planner-reviewer.md` 同步约束定向读取受影响函数上下文（严禁对 >800 行大文件逐段通读）及复用已通过的本地门禁结果。

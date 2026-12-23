@@ -8,7 +8,7 @@ description: >-
   planning, implementation, independent dual-axis review, and P0/P1-gated fix loops.
 ---
 
-# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.1.2）
+# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.1.3）
 
 当用户触发 `/agy-pdd <需求描述>` 时，按「**省（分级模型路由 + 前缀缓存最大化 + 实测水位熔断）> 好（规范前置 + 0-Token 本地门禁 + 证据驱动双轴评审）> 快（0-Token Gatekeeper + 生产优先分层 Diff + 动态单/双会话 + 增量复审）**」架构执行全自动闭环。
 
@@ -24,7 +24,7 @@ description: >-
 | **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k：单会话两轮（`Neon Medium`） | 载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；>35k 或原始 `patch_bytes > 80KB` 时自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
 | **Phase 4: Gatekeeper 汇总** | **0-Token Python 确定性合并与落盘** | **0-Token Python** | **0-Token Python** |
 | **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<240s 且 水位<100k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
-| **Phase 6: 极省收尾 (`committer`)** | `Gemini Helium (Low)` 1-shot 无工具中文提交信息（`commit_mode="auto"` 下 `economy` 档默认 0-Token 模板，亦支持 `commit_mode="template"`）+ 0-Token 安全提交/推送/清理 | 同左 | 同左 |
+| **Phase 6: 极省收尾 (`committer`)** | `commit_mode="auto"` 优先 0-Token 复用 Work Agent `suggested_commit`（`0-token-work-agent`）；缺失时 `economy` 档走 `0-token-template`，其余回退 1-shot `Gemini Helium (Low)`（亦支持 `commit_mode="llm"` / `"template"`）+ 0-Token 安全提交/推送/清理 | 同左 | 同左 |
 
 > **关键缓存纪律**：持久 Work Agent 与持久独立 Reviewer **严禁中途切模型/思考强度**；当 `idle_seconds >= 240s` 或由 `tokens_used()` 实测的上下文水位 `>= 100k` 时自动执行 **Checkpoint Clean Reboot**，避免缓存过期全价重算大历史或触及长上下文悬崖。Phase 4 静态前缀会注入 Phase 3.5 本地门禁已执行命令、耗时与日志路径，Reviewer 须优先复用门禁结果并定向读取变更函数上下文（严禁通读 >800 行大文件或重复跑已通过的全量校验命令）。
 >
@@ -40,8 +40,8 @@ description: >-
 - **起点 A（带新需求文本，无既有计划，从头规划）**：
   - **避免主会话与 Planner 双倍调研**：若需求来自外部文档/链接（如 Confluence/Figma），主会话**仅提取原始需求文本**（不要在主会话大范围读源码），直接进入通道 A 交给 Phase 1 Planner 一次性完成代码调研与规划。
   - **若主会话已深度读过核心源码并与用户完成关键口径澄清**（如调用了 `ask_question` 对齐接口/边界方案），请**直接转入下方「情况 B2」**由主会话合成 `01-plan-handoff.md` 并以 `skip_plan=True` 启动通道 A，禁止再从头跑一遍冷启动 Planner 重复读同一批文件。
-  - **无需自读工作流脚本**：Phase 0 会自动完成 `state.json` 初始化、`git_baseline` 采集（自动隔离工作区既有脏文件，不触碰无关改动）、仓库规范扫描与构建环境探测（如 JDK/Maven/Node/Python 版本提示），直接传 `Args` 启动即可。
-  - 常用参数：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3}`。
+  - **无需自读工作流脚本或大范围通读 `agent-rules/`**：Phase 0 会自动完成 `state.json` 初始化、`git_baseline` 采集（自动隔离工作区既有脏文件，不触碰无关改动）、仓库规范扫描（含安全展开 `AGENTS.md` / `CLAUDE.md` 引用的 `agent-rules/*.md` 相对规范）与构建环境探测（如 JDK/Maven/Node/Python 版本提示），主会话**勿提前大范围通读 `agent-rules/`**，直接传 `Args` 启动即可。
+  - 明确为标准改动时可直接指定 `tier="M"`；常用参数：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3}`。
 - **起点 B（已有执行计划，跳过规划直达实施 + 本地门禁 + 双轴评审闭环）**：
   - **情况 B1：已有 `.handoff/<task-id>/01-plan-handoff.md`**（例如已通过 `/plan-handoff` 生成）：
     直接以 `Args = {}`（自动匹配活跃未完结任务）或 `Args = {"task_id": "<task-id>", "skip_plan": True, "max_rounds": 3}` 启动通道 A。
@@ -72,7 +72,7 @@ description: >-
   - `auto_commit`: `True`（常规 `P0=P1=P2=0`、P2 续跑 `APPROVED` 或 `closeout_only=True` 时自动安全提交）
   - `auto_push`: `True`（`git commit` 成功后自动 `git push`，无 upstream 自动 `-u`）
   - `auto_cleanup`: `True`（`git commit` 成功后自动清理 `.handoff/<task-id>/` 及匹配的 `.active-workflow.json`，空 `.handoff/` 一并删除）
-  - `commit_mode`: `"auto"`（默认：`economy` 档走 0-Token 确定性提交模板，其余档位调 1-shot `Gemini Helium (Low)`）/ `"llm"`（强制调 Committer LLM）/ `"template"`（强制 0-Token 模板）
+  - `commit_mode`: `"auto"`（默认：优先 0-Token 复用 Work Agent `suggested_commit`，记为 `0-token-work-agent`；缺失时 `economy` 档走 0-Token 确定性提交模板，其余档位调 1-shot `Gemini Helium (Low)`）/ `"llm"`（强制调 Committer LLM）/ `"template"`（强制 0-Token 模板）
   - `commit_model`: `""`（可选覆盖 Phase 6 `committer` 模型，默认 `Gemini Helium (Low)`）
   - `same_round_turn2_watermark_tokens`: `180000`（`single-session-two-turn` 同轮 Turn 2 Spec 轴水位豁免阈值；跨轮 R2+ 仍受 `context_watermark_tokens=100000` 约束）
   - `dual_session_patch_bytes`: `80000`（原始 `patch_bytes` 超阈值时 R1 自动分流至 `dual-session-parallel` 双会话并行）
@@ -87,7 +87,7 @@ description: >-
 3. **独立标签页 C（独立评审模型）**：运行 `/review-handoff <task-id>` 执行 Standards + Spec 双轴评审；若有阻断项则回标签页 B 增量修复，再回到**同一个独立标签页 C** 复审（热复用缓存），直至阻断项清零。
 
 ## Phase 6 自动收尾规则与完成输出要求
-- **常规评审 `P0=0 && P1=0 && P2=0`**：自动触发 Phase 6（1-shot 无工具 `Gemini Helium (Low)` 生成中文 Conventional Commit + Python 0-Token 拼装 `AI-Coding`/`AI-Agent`/`AI-Model` → 密钥文件守卫 & `git_baseline` 净文件隔离提交 → 自动 `git push [-u]` → 仅 commit 成功后清理 `.handoff/<task-id>/`）。
+- **常规评审 `P0=0 && P1=0 && P2=0`**：自动触发 Phase 6（`commit_mode="auto"` 优先 0-Token 复用 Work Agent `suggested_commit`，缺失时 `economy` 档走 `0-token-template`，其余回退 1-shot 无工具 `Gemini Helium (Low)` 生成中文 Conventional Commit + Python 0-Token 拼装 `AI-Coding`/`AI-Agent`/`AI-Model` → 密钥文件守卫 & `git_baseline` 净文件隔离提交 → 自动 `git push [-u]` → 仅 commit 成功后清理 `.handoff/<task-id>/`）。
 - **常规评审 `P0=0 && P1=0 && P2>0`**：**暂停收尾**，保留 `.handoff/<task-id>/` 与 `.active-workflow.json`（状态 `AWAITING_P2_DECISION`），向用户展示编号 P2 清单（`P2-1`、`P2-2`...）并提供三选一：
   1. 顺手修复全部 P2：`Args = {"task_id": "<task-id>", "p2_fix_all": True}`
   2. 修复指定 P2：`Args = {"task_id": "<task-id>", "p2_fix_items": [...]}`

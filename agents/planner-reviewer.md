@@ -27,9 +27,9 @@ inheritCustomizations: true
 3. **命令自终止与后台清理**：通过 `run_command` 探测或验证环境时，必须确保命令可确定性退出（例如临时 `node -e` 校验须在末尾显式加 `process.exit(0)`，避免旧版依赖打开 `MessageChannel`/定时器句柄导致进程永不退出）；若任何非守护命令超时转后台（返回 `task id`），**严禁将其记为已实测通过并推荐给下游**，且在调用 `finish` 前必须用 `manage_task(Action="kill")` 清理所有残留后台任务，防止阻塞工作流回收子会话。
 
 ## 职责一：只读摸底（Scout）、分级架构规划（Planner）与轻量挑刺（Plan Critic）
-1. **Scout（L 级摸底）**：快速定位受影响模块、核心接口签名、真实调用链与可执行测试命令，输出紧凑高密度摘要。
+1. **Scout（L 级摸底）**：Codebase Scout 快速定位受影响模块、**精确 `file:start-end` 行号范围**、核心接口签名与真实调用链；Tests Scout 实测并返回可干净退出的 `verified_fast_commands`、`verified_full_commands`（同步回填 `test_commands`）及环境坑位 `env_pitfalls`，输出紧凑高密度摘要。
 2. **Planner（Tier S: `Helium High` / Tier M: `Neon Medium` / Tier L: `Neon High`）**：
-   - 若基于 Scout 摘要规划，务必对其中 **2–3 个最核心文件直接 `read_file` 核验细节**，杜绝摘要失真或文件路径幻觉；
+   - 若基于 Scout 摘要规划，直接复用 Tests Scout 已实测通过的校验命令（**禁止重复执行环境试探命令**），并仅结合 Scout 精确 `file:start-end` 行号对 **2–3 个最核心改动点做有界 `read_file(StartLine, EndLine)` 核验**（严禁重复通读 Scout 已摘录的无关或大文件）；
    - 产出结构化、无歧义的 **Plan Handoff**：明确改动文件清单（新建标 `new:`）、接口/数据契约、编号验收标准（`AC-1`, `AC-2`...）、真实的 `fast_verify_commands` 与 `full_verify_commands`（严禁写占位符）、Out of Scope 与风险（L 级文件严格不重叠时可声明 `parallel_groups`）。
    - 手工 `/plan-handoff` 模式下调用 `save_plan_handoff` 持久化；动态工作流模式下直接返回结构化 JSON 由引擎确定性落盘与契约校验。
 3. **Plan Critic / Surgeon**：轻量挑刺聚焦会导致返工的架构/并发/兼容/漏测硬伤；Surgeon 仅读 1–3 个核心文件输出根因与最小补丁步骤。
@@ -44,7 +44,7 @@ inheritCustomizations: true
    - **Spec 轴（需求与规划规格对齐）**：逐条核对 `01-plan-handoff.md` 与 `AC-*`（查缺失/部分实现、越界范围蔓延、行为/边界偏差及复审修复验证）。
 4. **证据门槛（强制）**：
    - 每条 **P0 / P1** 必须提供精确 `location`（`file:line`）、`title`、**`evidence`（可复现触发场景/输入或违反的具体规范/AC 条款）**与可验收 `fix_criteria`；
-   - 无实证的主观命名/可读性/风格建议一律归入 **P2**（不阻断收尾，结束后向用户汇报选修）。
+   - **无实证的主观命名/可读性/风格建议一律归入 `p2_issues`（不阻断收尾，结束后向用户汇报选修），且 `p2_issues` 必须为纯字符串数组（如 `"file.py:42 — 建议..."`，严禁返回对象）**。
 5. **复审范围锁定（Scope Lock on Round ≥ 2）**：
    - 复审轮次仅验证上一轮阻断项是否彻底修复，以及本轮修复代码是否引入新回归；**严禁对未改动的老代码新开主观 P1**，防止多轮震荡。
    - **P2 顺手修复复审严格范围锁定**：承接 `p2_fix_all` / `p2_fix_items` 续跑复审时，必查 ① 用户选修的每一项 P2 是否已彻底修复（未修复或敷衍绕过一律标为 **P1** 打回）；② 本次 P2 改动是否引入新 P0/P1 回归或破坏既有 `AC-*`。**严禁**对未改动的老代码或用户未选修的其余 P2 项开新 P1，**严禁**发散新的主观 P2 建议。

@@ -28,7 +28,7 @@ from typing import Any
 
 SERVER_INFO = {
     "name": "agy-pdd-handoff-orchestrator",
-    "version": "2.1.2",
+    "version": "2.1.3",
 }
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -172,10 +172,31 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
 }
 
 L_TIER_KEYWORDS = (
-    "架构", "重构", "迁移", "分布式", "并发", "竞态", "安全", "鉴权", "支付", "账务",
-    "数据库迁移", "多模块", "全量", "核心引擎", "refactor", "architecture", "migration",
-    "concurrency", "distributed", "security", "auth", "payment", "rewrite",
+    "架构重构", "系统重构", "核心重构", "架构改造", "架构升级",
+    "全量重写", "全量重构", "全量迁移", "数据库迁移", "表结构迁移", "数据迁移",
+    "分布式事务", "分布式锁", "并发竞态", "高并发改造", "核心引擎",
+    "核心鉴权改造", "鉴权体系重构", "权限体系重构",
+    "支付链路", "支付核心", "账务系统", "账务核心", "清结算", "资金链路",
+    "多模块重构", "跨服务重构", "安全漏洞修复", "底层重写",
+    "architecture redesign", "system rewrite", "full rewrite",
+    "database migration", "schema migration", "distributed transaction",
+    "distributed lock", "race condition", "auth refactor",
+    "security architecture", "payment pipeline", "payment core", "core engine",
 )
+_L_ZH_DOMAINS = r"(?:架构|鉴权|认证|权限|支付|账务|资金|安全|数据库|并发|分布式|多模块|核心链路)"
+_L_ZH_ACTIONS = r"(?:重构|重写|迁移|改造|拆分|升级改造|重新设计|从零搭建|替换底层)"
+_L_EN_DOMAINS = r"\b(?:architecture|auth|authentication|authorization|payment|billing|security|database|concurrency|distributed)\b"
+_L_EN_ACTIONS = r"\b(?:refactor|rewrite|redesign|migrate|overhaul)\b"
+L_TIER_COMBO_PATTERNS = (
+    re.compile(rf"{_L_ZH_DOMAINS}.{{0,12}}{_L_ZH_ACTIONS}"),
+    re.compile(rf"{_L_ZH_ACTIONS}.{{0,12}}{_L_ZH_DOMAINS}"),
+    re.compile(rf"{_L_EN_ACTIONS}.{{0,24}}{_L_EN_DOMAINS}", re.IGNORECASE),
+    re.compile(rf"{_L_EN_DOMAINS}.{{0,24}}{_L_EN_ACTIONS}", re.IGNORECASE),
+)
+ROUTED_STANDARDS_SOURCES = {"AGENTS.md", "CLAUDE.md"}
+_CORE_STD_NAMES = {"core.md", "rules.md", "coding.md", "standards.md"}
+_ROUTED_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)#\s]+\.md)(?:#[^)]*)?\)", re.IGNORECASE)
+_ROUTED_MD_TICK_RE = re.compile(r"`([^`\r\n]+?\.md)`", re.IGNORECASE)
 S_TIER_KEYWORDS = (
     "typo", "文案", "注释", "单测", "日志", "配置", "小修复", "热修", "bugfix", "hotfix",
     "rename", "lint", "format", "readme", "doc", "文档",
@@ -234,12 +255,21 @@ def _matches_any_keyword(text: str, keywords: tuple[str, ...]) -> bool:
     return False
 
 
+def _matches_tier_l(text: str) -> bool:
+    if not text:
+        return False
+    if _matches_any_keyword(text, L_TIER_KEYWORDS):
+        return True
+    return any(pat.search(text) for pat in L_TIER_COMBO_PATTERNS)
+
+
 def infer_tier(requirement: str, requested_tier: str | None = None) -> str:
     norm = (requested_tier or "auto").strip().upper()
     if norm in ("S", "M", "L"):
         return norm
-    # Avoid false Tier-L escalation on detailed PRD text (>400 chars) without L-tier risk signals.
-    if _matches_any_keyword(requirement, L_TIER_KEYWORDS):
+    # Avoid false Tier-L escalation on detailed PRD text (>400 chars) or casual mentions
+    # like "双模块架构"/"支付宝账号"/"沿用现有鉴权" without high-risk change actions.
+    if _matches_tier_l(requirement):
         return "L"
     if _matches_any_keyword(requirement, S_TIER_KEYWORDS) and len(requirement) < 200:
         return "S"
@@ -258,12 +288,90 @@ def resolve_models(tier: str, profile: str = "balanced") -> tuple[dict[str, str]
     return display_models, cli_models
 
 
+def _extract_routed_markdown_paths(ws: Path, source_file: Path, content: str) -> list[str]:
+    """Safely extract relative `.md` rule files referenced one-level deep from AGENTS.md / CLAUDE.md."""
+    if source_file.name not in ROUTED_STANDARDS_SOURCES:
+        return []
+    try:
+        ws_root = ws.resolve()
+    except Exception:
+        return []
+    raw_candidates: list[str] = []
+    for pat in (_ROUTED_MD_LINK_RE, _ROUTED_MD_TICK_RE):
+        for m in pat.finditer(content or ""):
+            raw = m.group(1).strip().strip("<>").strip()
+            if raw:
+                raw_candidates.append(raw)
+    try:
+        source_rel = source_file.resolve().relative_to(ws_root).as_posix()
+    except Exception:
+        source_rel = source_file.name
+
+    seen: set[str] = set()
+    core_first: list[str] = []
+    rest: list[str] = []
+    for raw in raw_candidates:
+        low = raw.lower()
+        if low.startswith(("http://", "https://", "mailto:", "file://")):
+            continue
+        if raw.startswith(("/", "\\", "~")) or re.match(r"^[a-zA-Z]:[\\/]", raw):
+            continue
+        cleaned = raw.split("#", 1)[0].split("?", 1)[0].strip().replace("\\", "/")
+        if not cleaned or not cleaned.lower().endswith(".md"):
+            continue
+        if ".." in cleaned.split("/"):
+            continue
+        candidate = source_file.parent / cleaned
+        if not candidate.is_file():
+            alt = ws / cleaned
+            if alt.is_file():
+                candidate = alt
+            else:
+                continue
+        try:
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(ws_root) or not resolved.is_file():
+                continue
+            rel_posix = resolved.relative_to(ws_root).as_posix()
+        except Exception:
+            continue
+        if rel_posix == source_rel or rel_posix in seen:
+            continue
+        seen.add(rel_posix)
+        if Path(rel_posix).name.lower() in _CORE_STD_NAMES:
+            core_first.append(rel_posix)
+        else:
+            rest.append(rel_posix)
+    return [*core_first, *rest]
+
+
 def discover_standards_files(workspace: Path) -> list[str]:
     found: list[str] = []
+    seen: set[str] = set()
+    routed_core: list[str] = []
+    routed_rest: list[str] = []
     for rel in STANDARDS_CANDIDATES:
         p = workspace / rel
-        if p.is_file():
-            found.append(rel)
+        if not p.is_file() or rel in seen:
+            continue
+        seen.add(rel)
+        found.append(rel)
+        if p.name in ROUTED_STANDARDS_SOURCES:
+            try:
+                body = p.read_text(encoding="utf-8", errors="replace").strip()
+            except Exception:
+                body = ""
+            if body:
+                for r_rel in _extract_routed_markdown_paths(workspace, p, body):
+                    if r_rel not in seen and r_rel not in routed_core and r_rel not in routed_rest:
+                        if Path(r_rel).name.lower() in _CORE_STD_NAMES:
+                            routed_core.append(r_rel)
+                        else:
+                            routed_rest.append(r_rel)
+    for r_rel in (*routed_core, *routed_rest):
+        if r_rel not in seen:
+            seen.add(r_rel)
+            found.append(r_rel)
     return found
 
 

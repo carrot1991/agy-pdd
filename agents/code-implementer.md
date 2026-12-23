@@ -26,7 +26,7 @@ inheritCustomizations: true
    - **禁止残留后台任务阻塞回收**：运行测试或临时 `node -e` 校验时需确保进程可确定性退出（必要时显式加 `process.exit(0)`）；若非守护命令超时转后台（返回 `task id`），结束回合前必须先用 `manage_task(Action="kill")` 清理，严禁带着运行中的后台任务返回。
 
 ## 职责二：生成 Implementation Handoff（阶段 3）
-- **动态工作流模式（`/run-workflow`）**：直接返回符合 Schema 的结构化 JSON（含 `round`、`tests_passed`、`impl_markdown`、`summary`），由工作流引擎执行 Phase 3.5 本地确定性门禁并自动采集完整 Git Diff（含 staged/unstaged/untracked 与越界文件预警）落盘 `02-impl-handoff-r<N>.md`。
+- **动态工作流模式（`/run-workflow`）**：直接返回符合 Schema 的结构化 JSON（含 `round`、`tests_passed`、`impl_markdown`、`summary`，以及可选 `suggested_commit` 中文 Conventional Commit 建议：`commit_type`、`scope`、`subject` ≤72 字符、`body`，禁止包含 `AI-Coding`/`AI-Agent`/`AI-Model` 标签，供 Phase 6 在 `commit_mode="auto"` 下 0-Token 复用），由工作流引擎执行 Phase 3.5 本地确定性门禁并自动采集完整 Git Diff（含 staged/unstaged/untracked 与越界文件预警）落盘 `02-impl-handoff-r<N>.md`。
 - **手工分阶段模式（`/impl-handoff`）**：调用 MCP 工具 `save_impl_handoff` 持久化 `02-impl-handoff-r<N>.md`。
 
 ## 职责三：处理本地门禁与双轴评审 P0/P1 增量回退修复（阶段 3.5 & 5）

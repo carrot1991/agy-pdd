@@ -1,4 +1,4 @@
-"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.1.2).
+"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.1.3).
 
 Cache-First, Tier-Routed, Context-Budgeted Architecture:
   0. Deterministic Pre-Flight (0 Token):
@@ -222,9 +222,26 @@ TIER_MODEL_MATRIX = {
 }
 
 L_TIER_KEYWORDS = (
-    "架构", "重构", "迁移", "分布式", "并发", "竞态", "安全", "鉴权", "支付", "账务",
-    "数据库迁移", "多模块", "全量", "核心引擎", "refactor", "architecture", "migration",
-    "concurrency", "distributed", "security", "auth", "payment", "rewrite",
+    "架构重构", "系统重构", "核心重构", "架构改造", "架构升级",
+    "全量重写", "全量重构", "全量迁移", "数据库迁移", "表结构迁移", "数据迁移",
+    "分布式事务", "分布式锁", "并发竞态", "高并发改造", "核心引擎",
+    "核心鉴权改造", "鉴权体系重构", "权限体系重构",
+    "支付链路", "支付核心", "账务系统", "账务核心", "清结算", "资金链路",
+    "多模块重构", "跨服务重构", "安全漏洞修复", "底层重写",
+    "architecture redesign", "system rewrite", "full rewrite",
+    "database migration", "schema migration", "distributed transaction",
+    "distributed lock", "race condition", "auth refactor",
+    "security architecture", "payment pipeline", "payment core", "core engine",
+)
+_L_ZH_DOMAINS = r"(?:架构|鉴权|认证|权限|支付|账务|资金|安全|数据库|并发|分布式|多模块|核心链路)"
+_L_ZH_ACTIONS = r"(?:重构|重写|迁移|改造|拆分|升级改造|重新设计|从零搭建|替换底层)"
+_L_EN_DOMAINS = r"\b(?:architecture|auth|authentication|authorization|payment|billing|security|database|concurrency|distributed)\b"
+_L_EN_ACTIONS = r"\b(?:refactor|rewrite|redesign|migrate|overhaul)\b"
+L_TIER_COMBO_PATTERNS = (
+    re.compile(rf"{_L_ZH_DOMAINS}.{{0,12}}{_L_ZH_ACTIONS}"),
+    re.compile(rf"{_L_ZH_ACTIONS}.{{0,12}}{_L_ZH_DOMAINS}"),
+    re.compile(rf"{_L_EN_ACTIONS}.{{0,24}}{_L_EN_DOMAINS}", re.IGNORECASE),
+    re.compile(rf"{_L_EN_DOMAINS}.{{0,24}}{_L_EN_ACTIONS}", re.IGNORECASE),
 )
 S_TIER_KEYWORDS = (
     "typo", "文案", "注释", "单测", "日志", "配置", "小修复", "热修", "bugfix", "hotfix",
@@ -268,13 +285,22 @@ def _matches_any_keyword(text: str, keywords: tuple[str, ...]) -> bool:
     return False
 
 
+def _matches_tier_l(text: str) -> bool:
+    """High-precision Tier L matcher requiring explicit high-risk phrase or domain+action co-occurrence."""
+    if not text:
+        return False
+    if _matches_any_keyword(text, L_TIER_KEYWORDS):
+        return True
+    return any(pat.search(text) for pat in L_TIER_COMBO_PATTERNS)
+
+
 def _infer_tier(req: str, requested: str) -> str:
     norm = (requested or "auto").strip().upper()
     if norm in ("S", "M", "L"):
         return norm
-    # Do NOT escalate to Tier L merely because a pasted PRD/Confluence brief is >400 chars;
-    # rely on explicit architectural/high-risk keywords and let Planner refine via recommended_tier.
-    if _matches_any_keyword(req, L_TIER_KEYWORDS):
+    # Do NOT escalate to Tier L merely because a pasted PRD/Confluence brief is >400 chars
+    # or casually mentions words like "架构"/"支付"/"鉴权" without high-risk change actions.
+    if _matches_tier_l(req):
         return "L"
     if _matches_any_keyword(req, S_TIER_KEYWORDS) and len(req) < 200:
         return "S"
@@ -341,7 +367,11 @@ def _read_agent_tokens(handle) -> dict[str, int] | None:
     }
 
 
-def _format_usage_metrics(usage: dict[str, int] | None, duration_seconds: float | None = None) -> dict:
+def _format_usage_metrics(
+    usage: dict[str, int] | None,
+    duration_seconds: float | None = None,
+    model: str | None = None,
+) -> dict:
     u = usage or {}
     inp = int(u.get("input_tokens") or 0)
     cache = int(u.get("cache_read_tokens") or 0)
@@ -358,6 +388,9 @@ def _format_usage_metrics(usage: dict[str, int] | None, duration_seconds: float 
     }
     if duration_seconds is not None:
         result["duration_seconds"] = round(max(0.0, duration_seconds), 2)
+    clean_model = str(model or "").strip()
+    if clean_model:
+        result["model"] = clean_model
     return result
 
 
@@ -378,8 +411,8 @@ def _format_by_model_summary(by_model: dict) -> str:
             tot_in = inp + cache
             hit_pct = (cache / tot_in * 100.0) if tot_in > 0 else 0.0
             parts.append(f"{model}: new={inp}, cache={cache} [{hit_pct:.1f}%], out={out}")
-        elif model == "0-token-template":
-            parts.append("0-token-template: 0tok")
+        elif str(model).startswith("0-token-"):
+            parts.append(f"{model}: 0tok")
     return ", by_model(" + "; ".join(parts) + ")" if parts else ""
 
 
@@ -494,6 +527,27 @@ def _build_commit_message_fallback(requirement: str, changed_files: list[str], t
     else:
         body = ""
     return {"commit_type": ctype, "scope": "", "subject": subject, "body": body}
+
+
+def _validate_suggested_commit(raw: object) -> dict | None:
+    """Validate optional Work Agent `suggested_commit` dict for 0-Token Phase 6 reuse."""
+    if not isinstance(raw, dict):
+        return None
+    ctype = str(raw.get("commit_type") or "").strip().lower()
+    if ctype not in COMMIT_TYPES:
+        return None
+    raw_subject = re.sub(r"\s+", " ", str(raw.get("subject") or "")).strip().rstrip("。.!?")
+    if not raw_subject or re.match(r"^\s*AI-(Coding|Agent|Model)\s*:", raw_subject, flags=re.IGNORECASE):
+        return None
+    subject = raw_subject[:72].rstrip()
+    scope = re.sub(r"[()\r\n]+", "", str(raw.get("scope") or "")).strip()
+    raw_body = str(raw.get("body") or "").strip()
+    body_lines = [
+        line for line in raw_body.splitlines()
+        if not re.match(r"^\s*AI-(Coding|Agent|Model)\s*:", line, flags=re.IGNORECASE)
+    ]
+    body = "\n".join(body_lines).strip()
+    return {"commit_type": ctype, "scope": scope, "subject": subject, "body": body}
 
 
 def _assemble_commit_message(commit_data: dict, ai_model: str) -> str:
@@ -669,28 +723,128 @@ def _capture_git_baseline(ws: Path) -> dict:
     }
 
 
-def _collect_standards_excerpt(ws: Path, max_total_chars: int = 6000) -> tuple[list[str], str]:
-    found: list[str] = []
-    chunks: list[str] = []
-    used = 0
+ROUTED_STANDARDS_SOURCES = {"AGENTS.md", "CLAUDE.md"}
+_CORE_STD_NAMES = {"core.md", "rules.md", "coding.md", "standards.md"}
+_ROUTED_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)#\s]+\.md)(?:#[^)]*)?\)", re.IGNORECASE)
+_ROUTED_MD_TICK_RE = re.compile(r"`([^`\r\n]+?\.md)`", re.IGNORECASE)
+
+
+def _extract_routed_markdown_paths(ws: Path, source_file: Path, content: str) -> list[str]:
+    """Safely extract relative `.md` rule files referenced one-level deep from AGENTS.md / CLAUDE.md."""
+    if source_file.name not in ROUTED_STANDARDS_SOURCES:
+        return []
+    try:
+        ws_root = ws.resolve()
+    except Exception:
+        return []
+    raw_candidates: list[str] = []
+    for pat in (_ROUTED_MD_LINK_RE, _ROUTED_MD_TICK_RE):
+        for m in pat.finditer(content or ""):
+            raw = m.group(1).strip().strip("<>").strip()
+            if raw:
+                raw_candidates.append(raw)
+    try:
+        source_rel = source_file.resolve().relative_to(ws_root).as_posix()
+    except Exception:
+        source_rel = source_file.name
+
+    seen: set[str] = set()
+    core_first: list[str] = []
+    rest: list[str] = []
+    for raw in raw_candidates:
+        low = raw.lower()
+        if low.startswith(("http://", "https://", "mailto:", "file://")):
+            continue
+        if raw.startswith(("/", "\\", "~")) or re.match(r"^[a-zA-Z]:[\\/]", raw):
+            continue
+        cleaned = raw.split("#", 1)[0].split("?", 1)[0].strip().replace("\\", "/")
+        if not cleaned or not cleaned.lower().endswith(".md"):
+            continue
+        if ".." in cleaned.split("/"):
+            continue
+        candidate = source_file.parent / cleaned
+        if not candidate.is_file():
+            alt = ws / cleaned
+            if alt.is_file():
+                candidate = alt
+            else:
+                continue
+        try:
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(ws_root) or not resolved.is_file():
+                continue
+            rel_posix = resolved.relative_to(ws_root).as_posix()
+        except Exception:
+            continue
+        if rel_posix == source_rel or rel_posix in seen:
+            continue
+        seen.add(rel_posix)
+        if Path(rel_posix).name.lower() in _CORE_STD_NAMES:
+            core_first.append(rel_posix)
+        else:
+            rest.append(rel_posix)
+    return [*core_first, *rest]
+
+
+def _collect_standards_excerpt(ws: Path, max_total_chars: int = 9000) -> tuple[list[str], str]:
+    ordered_entries: list[tuple[str, str]] = []
+    seen_files: set[str] = set()
+    routed_rest: list[str] = []
+
     for rel in STANDARDS_CANDIDATES:
         p = ws / rel
-        if not p.is_file():
+        if not p.is_file() or rel in seen_files:
             continue
-        found.append(rel)
         try:
             body = p.read_text(encoding="utf-8", errors="replace").strip()
         except Exception:
+            body = ""
+        seen_files.add(rel)
+        ordered_entries.append((rel, body))
+        if p.name in ROUTED_STANDARDS_SOURCES and body:
+            for r_rel in _extract_routed_markdown_paths(ws, p, body):
+                if r_rel in seen_files:
+                    continue
+                if Path(r_rel).name.lower() in _CORE_STD_NAMES:
+                    rp = ws / r_rel
+                    if not rp.is_file():
+                        continue
+                    try:
+                        r_body = rp.read_text(encoding="utf-8", errors="replace").strip()
+                    except Exception:
+                        r_body = ""
+                    seen_files.add(r_rel)
+                    ordered_entries.append((r_rel, r_body))
+                elif r_rel not in routed_rest:
+                    routed_rest.append(r_rel)
+
+    for r_rel in routed_rest:
+        if r_rel in seen_files:
             continue
+        rp = ws / r_rel
+        if not rp.is_file():
+            continue
+        try:
+            r_body = rp.read_text(encoding="utf-8", errors="replace").strip()
+        except Exception:
+            r_body = ""
+        seen_files.add(r_rel)
+        ordered_entries.append((r_rel, r_body))
+
+    found: list[str] = []
+    chunks: list[str] = []
+    used = 0
+    for rel, body in ordered_entries:
+        found.append(rel)
         if not body:
             continue
         remaining = max_total_chars - used
         if remaining <= 200:
-            chunks.append(f"### `{rel}` (路径已发现，完整内容请按需 `read_file`)")
+            chunks.append(f"### `{rel}` (路径已发现，超内联预算，请仅按需定向 `read_file`)")
             continue
         clipped = body[:remaining]
         if len(body) > remaining:
-            clipped += f"\n... [truncated; full file at `{rel}`]"
+            clipped += f"\n... [truncated; full file at `{rel}`, 请仅按需定向 `read_file`]"
         chunks.append(f"### `{rel}`\n{clipped}")
         used += len(clipped)
     if not chunks:
@@ -1215,7 +1369,16 @@ def _persist_state(ws: Path, tid: str, state: dict) -> Path:
     return state_path
 
 
-def _write_impl_handoff(ws: Path, tid: str, round_num: int, state: dict, impl_res: dict, diff_bundle: dict, gate_res: dict | None = None) -> str:
+def _write_impl_handoff(
+    ws: Path,
+    tid: str,
+    round_num: int,
+    state: dict,
+    impl_res: dict,
+    diff_bundle: dict,
+    gate_res: dict | None = None,
+    preserve_suggested_commit: bool = False,
+) -> str:
     tdir = ws / ".handoff" / tid
     impl_file = tdir / f"02-impl-handoff-r{round_num}.md"
     body = str(impl_res.get("impl_markdown") or impl_res.get("summary") or f"# Implementation Handoff (Round {round_num})").strip()
@@ -1241,9 +1404,13 @@ def _write_impl_handoff(ws: Path, tid: str, round_num: int, state: dict, impl_re
     impl_list = state["artifacts"].setdefault("impl_handoffs", [])
     if rel not in impl_list:
         impl_list.append(rel)
+    prev_last_impl = state.get("last_impl") if isinstance(state.get("last_impl"), dict) else {}
+    validated_sc = _validate_suggested_commit(impl_res.get("suggested_commit"))
+    if validated_sc is None and preserve_suggested_commit:
+        validated_sc = _validate_suggested_commit(prev_last_impl.get("suggested_commit"))
     state["round"] = round_num
     state["status"] = "READY_FOR_REVIEW"
-    state["last_impl"] = {
+    last_impl_obj = {
         "round": round_num,
         "impl_path": rel,
         "tests_passed": bool(impl_res.get("tests_passed", True)) and (gate_res["passed"] if gate_res else True),
@@ -1251,6 +1418,9 @@ def _write_impl_handoff(ws: Path, tid: str, round_num: int, state: dict, impl_re
         "out_of_plan_files": (gate_res or {}).get("out_of_plan_files") or [],
         "updated_at": _utc_now(),
     }
+    if validated_sc is not None:
+        last_impl_obj["suggested_commit"] = validated_sc
+    state["last_impl"] = last_impl_obj
     _persist_state(ws, tid, state)
     return rel
 
@@ -1798,6 +1968,9 @@ SCOUT_SCHEMA = {
         "relevant_files": {"type": "array", "items": {"type": "string"}},
         "key_symbols": {"type": "array", "items": {"type": "string"}},
         "test_commands": {"type": "array", "items": {"type": "string"}},
+        "verified_fast_commands": {"type": "array", "items": {"type": "string"}},
+        "verified_full_commands": {"type": "array", "items": {"type": "string"}},
+        "env_pitfalls": {"type": "array", "items": {"type": "string"}},
         "brief_markdown": {"type": "string"},
     },
 }
@@ -1848,6 +2021,16 @@ IMPL_SCHEMA = {
             "type": "array",
             "items": {"type": "string"},
         },
+        "suggested_commit": {
+            "type": "object",
+            "required": ["commit_type", "subject"],
+            "properties": {
+                "commit_type": {"type": "string", "enum": list(COMMIT_TYPES)},
+                "scope": {"type": "string"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+            },
+        },
     },
 }
 
@@ -1875,7 +2058,7 @@ AXIS_REVIEW_SCHEMA = {
         "passed": {"type": "boolean"},
         "p0_issues": {"type": "array", "items": ISSUE_ITEM_SCHEMA},
         "p1_issues": {"type": "array", "items": ISSUE_ITEM_SCHEMA},
-        "p2_issues": {"type": "array", "items": ISSUE_ITEM_SCHEMA},
+        "p2_issues": {"type": "array", "items": {"type": "string"}},
         "markdown_report": {"type": "string"},
         "summary": {"type": "string"},
     },
@@ -1903,10 +2086,20 @@ COMMIT_MSG_SCHEMA = {
 }
 
 
-async def _execute_phase6_closeout(impl_summary_text: str) -> dict:
-    """Phase 6: ultra-lean 1-shot commit message (or 0-token template) + 0-token safe stage/commit/push/cleanup."""
-    use_template_commit = (commit_mode == "template") or (commit_mode == "auto" and profile == "economy")
-    cm_phase_label = "0-token-template" if use_template_commit else commit_model
+async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw: object = None) -> dict:
+    """Phase 6: ultra-lean 0-token Work Agent commit / 1-shot commit message / 0-token template + safe git."""
+    reused_suggested_commit = None
+    if commit_mode == "auto":
+        reused_suggested_commit = _validate_suggested_commit(suggested_commit_raw)
+        if reused_suggested_commit is None:
+            reused_suggested_commit = _validate_suggested_commit((state.get("last_impl") or {}).get("suggested_commit"))
+    use_work_agent_commit = (commit_mode == "auto") and (reused_suggested_commit is not None)
+    use_template_commit = (commit_mode == "template") or (commit_mode == "auto" and not use_work_agent_commit and profile == "economy")
+    cm_phase_label = (
+        "0-token-work-agent"
+        if use_work_agent_commit
+        else ("0-token-template" if use_template_commit else commit_model)
+    )
     phase(f"6. Ultra-Lean Closeout ({cm_phase_label} + 0-Token Safe Git)")
     initial_dirty = git_baseline.get("initial_dirty_files") or []
     is_git_repo = bool(git_baseline.get("is_git_repo", False))
@@ -2011,12 +2204,22 @@ Diff 统计：
     commit_data = None
     t_cm = time.monotonic()
     cm_handle = None
-    if use_template_commit:
+    if use_work_agent_commit:
+        used_commit_model = "0-token-work-agent"
+        commit_data = reused_suggested_commit
+        phase_metrics["committer"] = _format_usage_metrics(
+            {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            time.monotonic() - t_cm,
+            model=used_commit_model,
+        )
+        log("[Closeout] commit_mode=auto -> reusing Work Agent suggested_commit (0-token-work-agent)")
+    elif use_template_commit:
         used_commit_model = "0-token-template"
         commit_data = _build_commit_message_fallback(requirement, task_files, task_id)
         phase_metrics["committer"] = _format_usage_metrics(
             {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0},
             time.monotonic() - t_cm,
+            model=used_commit_model,
         )
         log(f"[Closeout] commit_mode={commit_mode} profile={profile} -> using 0-token Conventional Commit template")
     else:
@@ -2054,10 +2257,19 @@ Diff 统计：
 
         if cm_handle is not None:
             _record_session_id(state.setdefault("sessions", {}), "committer_session_id", cm_handle, multi=False)
-            phase_metrics["committer"] = _format_usage_metrics(_read_agent_tokens(cm_handle), time.monotonic() - t_cm)
+            phase_metrics["committer"] = _format_usage_metrics(
+                _read_agent_tokens(cm_handle), time.monotonic() - t_cm, model=used_commit_model
+            )
 
     if not isinstance(commit_data, dict) or not str(commit_data.get("subject") or "").strip():
         commit_data = _build_commit_message_fallback(requirement, task_files, task_id)
+        used_commit_model = "0-token-template"
+        if cm_handle is None and "committer" not in phase_metrics:
+            phase_metrics["committer"] = _format_usage_metrics(
+                {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                time.monotonic() - t_cm,
+                model=used_commit_model,
+            )
         log("[Closeout] used 0-token Conventional Commit fallback template")
 
     commit_msg = _assemble_commit_message(commit_data, models.get("implementer", "Gemini Helium (High)"))
@@ -2211,7 +2423,8 @@ try:
     else:
         scout_brief = ""
         if tier == "L":
-            phase(f"1a. Parallel Read-Only Codebase Scouts ({models['scout']})")
+            scout_exec_model = models["scout"]
+            phase(f"1a. Parallel Read-Only Codebase Scouts ({scout_exec_model})")
             scout_tasks = [
                 (
                     "Codebase & Call-Graph Scout",
@@ -2224,7 +2437,7 @@ try:
 
 要求：
 1. 仅读取与需求强相关的模块、接口定义与调用方，跳过 lockfile / 构建产物 / 无关目录。
-2. 给出精确文件路径、关键符号签名与潜在耦合点，控制在 1500 字以内。""",
+2. 必须在 `key_symbols` / `brief_markdown` 中给出精确 `file:start-end` 行号范围、核心接口/符号签名、真实调用链与潜在耦合点，控制在 1500 字以内。""",
                 ),
                 (
                     "Tests & Conventions Scout",
@@ -2232,23 +2445,24 @@ try:
 
 需求：{requirement}
 
-已发现规范摘要：
+已发现规范摘要（禁止重复通读已内联文件）：
 {standards_excerpt}
 
 要求：
 1. 找出现有的测试目录、1 个同模块代表性单测文件及真实可运行的快速单测命令与全量校验命令。
-2. 禁止编造占位命令，控制在 1000 字以内。
-3. 严禁把超时转后台（未自然退出）的命令记为「已实测 exit 0」；若使用 `node -e` 探测或构造校验命令，末尾必须显式加 `process.exit(0)`，且调用 `finish` 前必须用 `manage_task(Action="kill")` 清理所有残留后台任务。""",
+2. 实测并返回可干净退出的 `verified_fast_commands` 与 `verified_full_commands`（同步回填 `test_commands`），并将发现的环境坑位写入 `env_pitfalls`。
+3. 禁止编造占位命令，控制在 1000 字以内。
+4. 严禁把超时转后台（未自然退出）的命令记为「已实测 exit 0」；若使用 `node -e` 探测或构造校验命令，末尾必须显式加 `process.exit(0)`，且调用 `finish` 前必须用 `manage_task(Action="kill")` 清理所有残留后台任务。""",
                 ),
             ]
             scout_handles = [
                 agent(
                     item[1],
                     schema=SCOUT_SCHEMA,
-                    role=f"{item[0]} ({models['scout']})",
+                    role=f"{item[0]} ({scout_exec_model})",
                     type_name="self",
                     workspace="inherit",
-                    model=models["scout"],
+                    model=scout_exec_model,
                 )
                 for item in scout_tasks
             ]
@@ -2261,23 +2475,42 @@ try:
                 if su:
                     for k in scouts_usage:
                         scouts_usage[k] += su[k]
-            phase_metrics["scouts"] = _format_usage_metrics(scouts_usage, time.monotonic() - t_scouts)
-            scout_brief = "\n\n".join(
-                f"### Scout: {r['focus']}\n- Relevant files: {r['relevant_files']}\n- Test cmds: {r['test_commands']}\n{r['brief_markdown']}"
-                for r in scout_results
-            )[:12000]
+            phase_metrics["scouts"] = _format_usage_metrics(
+                scouts_usage, time.monotonic() - t_scouts, model=scout_exec_model
+            )
+            scout_chunks: list[str] = []
+            for r in scout_results:
+                lines = [
+                    f"### Scout: {r['focus']}",
+                    f"- Relevant files: {r['relevant_files']}",
+                    f"- Test cmds: {r['test_commands']}",
+                ]
+                if r.get("verified_fast_commands"):
+                    lines.append(f"- Verified fast cmds: {r['verified_fast_commands']}")
+                if r.get("verified_full_commands"):
+                    lines.append(f"- Verified full cmds: {r['verified_full_commands']}")
+                if r.get("env_pitfalls"):
+                    lines.append(f"- Env pitfalls: {r['env_pitfalls']}")
+                lines.append(r["brief_markdown"])
+                scout_chunks.append("\n".join(lines))
+            scout_brief = "\n\n".join(scout_chunks)[:12000]
             log(f"[Scouts] collected ~{_est_tokens(scout_brief)} tokens brief")
 
-        phase(f"1. Plan & Plan Handoff ({models['planner']} · Tier {tier})")
+        planner_exec_model = models["planner"]
+        phase(f"1. Plan & Plan Handoff ({planner_exec_model} · Tier {tier})")
         build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
-        plan_prompt = f"""## 仓库既有编码与工程规范（静态基线，方案必须严格遵循）
+        plan_prompt = f"""## 仓库既有编码与工程规范（静态基线，方案必须严格遵循；已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
 {standards_excerpt}
 
 ## 仓库目录结构概览
 {repo_layout}{build_env_block}
 {f'''
-## 只读摸底摘要（Scout Brief — 请对其中 2-3 个最核心的文件直接 `read_file` 核验细节，防止摘要失真）
-{scout_brief}''' if scout_brief else ''}
+## 只读摸底摘要（Scout Brief — 请直接复用已实测校验命令，仅按 Scout 行号有界核验 2-3 个核心点）
+{scout_brief}
+
+**复用 Scout 纪律**：
+- 直接复用 Test Scout 已实测通过的 `Verified fast cmds` / `Verified full cmds`，**禁止重复执行环境试探命令**；
+- 仅对 2-3 个最核心改动点结合 Scout 精确 `file:start-end` 行号做有界 `read_file(StartLine, EndLine)` 核验，**严禁重复通读 Scout 已摘录的无关或大文件**。''' if scout_brief else ''}
 
 ---
 请按只读 `/plan` 规范为以下需求输出结构化、无歧义的 **Plan Handoff**（严禁修改业务源代码，也无需手动调用 MCP 落盘，返回结构化 JSON 后由工作流引擎确定性落盘与契约校验）：
@@ -2296,14 +2529,16 @@ try:
         plan_handle = agent(
             plan_prompt,
             schema=PLAN_SCHEMA,
-            role=f"Planner ({models['planner']})",
+            role=f"Planner ({planner_exec_model})",
             type_name="self",
             workspace="inherit",
-            model=models["planner"],
+            model=planner_exec_model,
         )
         plan_res = await plan_handle
         _record_session_id(state["sessions"], "planner_session_id", plan_handle, multi=False)
-        phase_metrics["planner"] = _format_usage_metrics(_read_agent_tokens(plan_handle), time.monotonic() - t_plan)
+        phase_metrics["planner"] = _format_usage_metrics(
+            _read_agent_tokens(plan_handle), time.monotonic() - t_plan, model=planner_exec_model
+        )
 
         plan_markdown = plan_res["plan_markdown"].strip()
         rec_tier = str(plan_res.get("recommended_tier") or "").strip().upper()
@@ -2319,8 +2554,9 @@ try:
 
         # Optional L-tier lightweight pre-implementation Plan Critique
         if tier == "L" and enable_plan_critique:
-            phase(f"1b. Pre-Impl Plan Critique ({models['plan_critic']})")
-            critique_prompt = f"""## 仓库规范基线
+            critic_exec_model = models["plan_critic"]
+            phase(f"1b. Pre-Impl Plan Critique ({critic_exec_model})")
+            critique_prompt = f"""## 仓库规范基线（已内联核心规范摘要，禁止重复通读已内联文件）
 {standards_excerpt}
 
 ## 待审技术规划（Plan Handoff）
@@ -2336,14 +2572,16 @@ try:
             critique_handle = agent(
                 critique_prompt,
                 schema=PLAN_CRITIQUE_SCHEMA,
-                role=f"Plan Critic ({models['plan_critic']})",
+                role=f"Plan Critic ({critic_exec_model})",
                 type_name="self",
                 workspace="inherit",
-                model=models["plan_critic"],
+                model=critic_exec_model,
             )
             critique_res = await critique_handle
             _record_session_id(state["sessions"], "plan_critic_session_id", critique_handle, multi=False)
-            phase_metrics["plan_critic"] = _format_usage_metrics(_read_agent_tokens(critique_handle), time.monotonic() - t_crit)
+            phase_metrics["plan_critic"] = _format_usage_metrics(
+                _read_agent_tokens(critique_handle), time.monotonic() - t_crit, model=critic_exec_model
+            )
             if not critique_res.get("approved") and critique_res.get("critical_gaps"):
                 gaps_md = "\n".join(f"- {g}" for g in critique_res["critical_gaps"])
                 addendum = critique_res.get("addendum_markdown") or ""
@@ -2426,10 +2664,11 @@ try:
     if not closeout_only:
         parallel_notes = ""
         if not skip_impl and not p2_fix_mode and tier == "L" and len(parallel_groups) >= 2:
-            phase(f"2a. Disjoint Sub-Module Parallel Implementation ({models['implementer']} x{len(parallel_groups)})")
+            par_exec_model = models["implementer"]
+            phase(f"2a. Disjoint Sub-Module Parallel Implementation ({par_exec_model} x{len(parallel_groups)})")
 
             def _build_group_prompt(grp: dict) -> str:
-                return f"""## 仓库既有规范基线（静态前缀）
+                return f"""## 仓库既有规范基线（静态前缀；已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
 {standards_excerpt}
 
 ## 完整技术规划（Plan Handoff）
@@ -2450,10 +2689,10 @@ try:
                 agent(
                     _build_group_prompt(g),
                     schema=IMPL_SCHEMA,
-                    role=f"Parallel Worker:{g['name']} ({models['implementer']})",
+                    role=f"Parallel Worker:{g['name']} ({par_exec_model})",
                     type_name="self",
                     workspace="inherit",
-                    model=models["implementer"],
+                    model=par_exec_model,
                 )
                 for g in parallel_groups
             ]
@@ -2466,12 +2705,14 @@ try:
                 if gu:
                     for k in par_usage:
                         par_usage[k] += gu[k]
-            phase_metrics["parallel_impl"] = _format_usage_metrics(par_usage, time.monotonic() - t_par)
+            phase_metrics["parallel_impl"] = _format_usage_metrics(
+                par_usage, time.monotonic() - t_par, model=par_exec_model
+            )
             parallel_notes = "\n".join(f"- `{g['name']}`: {r['summary']} (tests_passed={r['tests_passed']})" for g, r in zip(parallel_groups, grp_results))
             log(f"[Parallel Impl] completed {len(grp_results)} disjoint sub-module groups")
 
         work_build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
-        work_static_prefix = f"""## 仓库既有编码与工程规范（静态基线，编码必须严格遵循）
+        work_static_prefix = f"""## 仓库既有编码与工程规范（静态基线，编码必须严格遵循；已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
 {standards_excerpt}{work_build_env_block}
 
 ## 技术规划文档（`{plan_path}`）
@@ -2516,7 +2757,7 @@ try:
 1. **严格仅修复上述选定的 P2 项**，不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
 2. {verify_instruction_fix}
 3. 结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`。
-4. 返回 JSON 结构结果（`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`）。"""
+4. 返回 JSON 结构结果（`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
             impl_res, _ = await work_session.run_turn(p2_fix_prompt, p2_fix_prompt, IMPL_SCHEMA, f"P2 Fix R{start_round}")
             log(f"[P2 Fix Started] task_id={task_id} start_round={start_round} selected_count={len(selected_p2_items)}")
         elif skip_impl:
@@ -2544,12 +2785,16 @@ try:
 1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，**禁止随意扩大改动范围**。
 2. {verify_instruction_r1}
 3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
-4. 返回 JSON 结构结果（`round=1`、`tests_passed`、`impl_markdown`、`summary`）。"""
+4. 返回 JSON 结构结果（`round=1`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
             impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, IMPL_SCHEMA, "Implement R1")
 
 
-    async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict) -> tuple[dict, dict, dict, str]:
+    async def _ensure_local_gate_and_handoff(
+        round_num: int,
+        current_impl_res: dict,
+        preserve_suggested_commit: bool = False,
+    ) -> tuple[dict, dict, dict, str]:
         """Run Phase 3.5 0-Token local gate; bounce back at 0 Review cost on failure; persist impl handoff."""
         consecutive_gate_fails = 0
         latest_impl = current_impl_res
@@ -2592,7 +2837,10 @@ try:
                     "cmd_results": [],
                     "timed_out_commands": [],
                 }
-                impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, deadlock_gate)
+                impl_rel = _write_impl_handoff(
+                    workspace_root, task_id, round_num, state, latest_impl, diff_bundle, deadlock_gate,
+                    preserve_suggested_commit=preserve_suggested_commit,
+                )
                 log(f"[Local Gate R{round_num}] ANTI-DEADLOCK STOP -> unchanged diff & hanging command; skipping redundant retry -> {impl_rel}")
                 return latest_impl, diff_bundle, deadlock_gate, impl_rel
 
@@ -2609,7 +2857,10 @@ try:
                 cmd_timeout=local_gate_timeout_seconds,
             )
             if gate_res["passed"]:
-                impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res)
+                impl_rel = _write_impl_handoff(
+                    workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res,
+                    preserve_suggested_commit=preserve_suggested_commit,
+                )
                 log(f"[Local Gate R{round_num}] PASS -> {impl_rel} (changed={len(diff_bundle['changed_files'])}, patch={diff_bundle['patch_bytes']}B)")
                 return latest_impl, diff_bundle, gate_res, impl_rel
 
@@ -2617,14 +2868,18 @@ try:
             consecutive_gate_fails += 1
             log(f"[Local Gate R{round_num}] FAIL (attempt {consecutive_gate_fails}/{max_gate_retries}): {len(gate_res['failures'])} failure(s)")
             if consecutive_gate_fails > max_gate_retries:
-                impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res)
+                impl_rel = _write_impl_handoff(
+                    workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res,
+                    preserve_suggested_commit=preserve_suggested_commit,
+                )
                 log(f"[Local Gate R{round_num}] Exhausted local retries; proceeding to Review with recorded failures.")
                 return latest_impl, diff_bundle, gate_res, impl_rel
 
             failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
             surgeon_advice = ""
             if consecutive_gate_fails >= 2:
-                phase(f"3.5b. Surgeon Escalation on Local Gate Stall ({models['surgeon']})")
+                surgeon_exec_model = models["surgeon"]
+                phase(f"3.5b. Surgeon Escalation on Local Gate Stall ({surgeon_exec_model})")
                 surgeon_prompt = f"""你是短上下文外科手术诊断专家（严禁直接大改代码，仅定位根因与最小补丁方案；结束前清理所有残留后台任务）。
 
 ## 核心规划摘要
@@ -2641,18 +2896,18 @@ try:
                 surgeon_handle = agent(
                     surgeon_prompt,
                     schema=SURGEON_SCHEMA,
-                    role=f"Surgeon ({models['surgeon']})",
+                    role=f"Surgeon ({surgeon_exec_model})",
                     type_name="self",
                     workspace="inherit",
-                    model=models["surgeon"],
+                    model=surgeon_exec_model,
                 )
                 surgeon_res = await surgeon_handle
                 _record_session_id(state["sessions"], "surgeon_session_ids", surgeon_handle, multi=True)
                 phase_metrics[f"surgeon_gate_r{round_num}_{consecutive_gate_fails}"] = _format_usage_metrics(
-                    _read_agent_tokens(surgeon_handle), time.monotonic() - t_sg
+                    _read_agent_tokens(surgeon_handle), time.monotonic() - t_sg, model=surgeon_exec_model
                 )
                 surgeon_advice = (
-                    f"\n\n### 外科手术诊断建议（来自 {models['surgeon']}）\n"
+                    f"\n\n### 外科手术诊断建议（来自 {surgeon_exec_model}）\n"
                     f"- **根因**: {surgeon_res['root_cause']}\n"
                     f"- **目标文件**: {surgeon_res['target_files']}\n"
                     + "\n".join(f"- 步骤: {s}" for s in surgeon_res["fix_steps"])
@@ -2666,7 +2921,7 @@ try:
 要求：
 1. 若为业务代码或测试缺陷，仅修复失败项并重新跑通校验；
 2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；
-3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`）。"""
+3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
             cold_gate_fix = f"""{work_static_prefix}
 
@@ -2680,7 +2935,9 @@ try:
 
 
     if not closeout_only:
-        impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(start_round, impl_res)
+        impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(
+            start_round, impl_res, preserve_suggested_commit=bool(skip_impl)
+        )
 
     # ---------------------------------------------------------------------------
     # 5. Phase 4 & 5: Cache-First Dual-Axis Review + 0-Token Gatekeeper + Fix Loop
@@ -2752,6 +3009,14 @@ try:
         "**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（必要时仅查日志或跑最小定向单点验证）。"
     )
 
+    _p2_string_format_note = (
+        "`p2_issues` 必须为纯字符串数组（如 `\"file.py:42 — 建议...\"`，严禁返回对象）。"
+    )
+    _p01_object_format_note = (
+        "`p0_issues` / `p1_issues` 必须提供 `location`（`file:line`）、`title`、`evidence` 与 `fix_criteria` 4 字段对象"
+        "（或完整含证据字符串）；" + _p2_string_format_note
+    )
+
     def _build_standards_tail(
         round_num: int,
         is_recheck: bool,
@@ -2775,8 +3040,9 @@ try:
 要求：
 1. 核心核验：① 上述选修 P2 项是否已彻底修复（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否引入新的 P0/P1 规范或逻辑回归（直读被修改函数完整上下文）。
 2. **严格范围锁定**：严禁对未改动的老代码或用户未选修的其余 P2 项开新 P1，严禁发散新的主观 P2 建议。
+3. **返回格式约束**：{_p01_object_format_note}
 {_reviewer_noise_guard}
-3. 返回 JSON（`axis="standards"`）。"""
+4. 返回 JSON（`axis="standards"`）。"""
         if not is_recheck:
             return f"""---
 ### 评审任务指令（Standards 轴 · 代码规范与工程质量）
@@ -2785,7 +3051,7 @@ try:
 {_reviewer_noise_guard}
 2. 重点排查：违反仓库文档规范、逻辑 Bug、安全漏洞（注入/越权/密钥泄露）、数据损坏、并发竞态、破坏性接口变更，以及下述启发式基线（跳过已由 linter/formatter 强制检查的纯格式项）：
 {STANDARDS_SMELL_BASELINE}
-3. **证据门槛（强制）**：每条 `p0_issues` / `p1_issues` 必须给出 `location`（`file:line`）、`title`、`evidence`（可复现触发场景/输入或违反的具体规范条款）与 `fix_criteria`；缺乏实证的主观风格/命名建议一律归入 `p2_issues`。
+3. **证据门槛与返回格式（强制）**：{_p01_object_format_note} 缺乏实证的主观风格/命名建议一律归入 `p2_issues`。
 4. 返回 JSON（`axis="standards"`）。"""
         return f"""---
 ### 复审任务指令（Standards 轴 · Round {round_num} · Scope Lock）
@@ -2799,8 +3065,9 @@ try:
 要求：
 1. 逐条核验上一轮 `[Standards]` 阻断项是否彻底修复，并直读被修改函数的最新完整上下文检查是否引入新回归。
 2. **禁止对未改动的老代码新开主观 P1**；仅当上一轮问题未彻底修复或本轮修复引入新缺陷时才报 P0/P1。
+3. **返回格式约束**：{_p01_object_format_note}
 {_reviewer_noise_guard}
-3. 返回 JSON（`axis="standards"`）。"""
+4. 返回 JSON（`axis="standards"`）。"""
 
 
     def _build_spec_tail(
@@ -2829,8 +3096,9 @@ try:
 要求：
 1. 核心核验：① 上述选修 P2 项是否彻底按要求落实（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否破坏既有 `AC-*` 或引入范围蔓延。
 2. **严格范围锁定**：严禁对未改动的老代码或用户未选修的其余 P2 项开新 P1，严禁发散新的主观 P2 建议。
+3. **返回格式约束**：{_p01_object_format_note}
 {_reviewer_noise_guard}
-3. 返回 JSON（`axis="spec"`）。"""
+4. 返回 JSON（`axis="spec"`）。"""
         if not is_recheck:
             return f"""---
 ### 评审任务指令（Spec 轴 · 需求与规划规格对齐）
@@ -2841,7 +3109,7 @@ try:
    (b) 未经规划要求的范围蔓延（scope creep）；
    (c) 表面实现但行为逻辑、边界条件或接口契约与规划不符的缺陷。
 {_reviewer_noise_guard}
-2. **证据门槛（强制）**：每条 `p0_issues` / `p1_issues` 必须引用对应 `AC-*`/规划条目，给出 `location`、`title`、`evidence` 与 `fix_criteria`；说明微调类归入 `p2_issues`。
+2. **证据门槛与返回格式（强制）**：每条 `p0_issues` / `p1_issues` 必须引用对应 `AC-*`/规划条目并提供 `location`、`title`、`evidence`、`fix_criteria` 4 字段对象（或完整含证据字符串）；{_p2_string_format_note} 说明微调类归入 `p2_issues`。
 3. 返回 JSON（`axis="spec"`），`markdown_report` 中附逐条 AC 核对表。"""
         return f"""---
 ### 复审任务指令（Spec 轴 · Round {round_num} · Scope Lock）
@@ -2856,8 +3124,9 @@ try:
 要求：
 1. 逐条核验上一轮 `[Spec]` 阻断项与对应 AC 是否彻底达成，并检查本轮修复是否破坏既有 AC 或引入范围蔓延。
 2. **禁止对未改动的老代码新开主观 P1**。
+3. **返回格式约束**：{_p01_object_format_note}
 {_reviewer_noise_guard}
-3. 返回 JSON（`axis="spec"`）。"""
+4. 返回 JSON（`axis="spec"`）。"""
 
 
     for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1)):
@@ -2875,7 +3144,7 @@ try:
         gate_summary = _format_local_gate_summary(gate_res)
 
         # Frozen Static Shared Prefix (Layer 1 + Layer 2) — byte-identical across both axes
-        shared_static_prefix = f"""## [Layer 1 · Static] 仓库编码规范与工程基线
+        shared_static_prefix = f"""## [Layer 1 · Static] 仓库编码规范与工程基线（已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
 {standards_excerpt}
 
 ## [Layer 1 · Static] 技术规划文档（`{plan_path}`）
@@ -3098,7 +3367,8 @@ try:
 
         surgeon_block = ""
         if (round_num - start_round + 1) >= 2 and (repeated_p0 or p0_count > 0):
-            phase(f"5a. Surgeon Escalation for Persistent P0 ({models['surgeon']} · Round {next_round})")
+            surgeon_exec_model = models["surgeon"]
+            phase(f"5a. Surgeon Escalation for Persistent P0 ({surgeon_exec_model} · Round {next_round})")
             surgeon_prompt = f"""你是短上下文外科手术专家（不替换主 Work Agent 缓存，只产出精确根因与最小补丁方案）。
 
 ## 规划关键约束
@@ -3116,18 +3386,18 @@ try:
             s_handle = agent(
                 surgeon_prompt,
                 schema=SURGEON_SCHEMA,
-                role=f"Surgeon ({models['surgeon']})",
+                role=f"Surgeon ({surgeon_exec_model})",
                 type_name="self",
                 workspace="inherit",
-                model=models["surgeon"],
+                model=surgeon_exec_model,
             )
             s_res = await s_handle
             _record_session_id(state["sessions"], "surgeon_session_ids", s_handle, multi=True)
             phase_metrics[f"surgeon_p0_r{next_round}"] = _format_usage_metrics(
-                _read_agent_tokens(s_handle), time.monotonic() - t_sg2
+                _read_agent_tokens(s_handle), time.monotonic() - t_sg2, model=surgeon_exec_model
             )
             surgeon_block = (
-                f"\n\n### 外科手术诊断方案（来自 {models['surgeon']}）\n"
+                f"\n\n### 外科手术诊断方案（来自 {surgeon_exec_model}）\n"
                 f"- **根因**: {s_res['root_cause']}\n"
                 f"- **目标文件**: {s_res['target_files']}\n"
                 + "\n".join(f"- 修复步骤: {step}" for step in s_res["fix_steps"])
@@ -3148,7 +3418,7 @@ try:
 要求：
 1. 逐条彻底修复全部必修复项（P2 暂不改动，留待收尾后汇报用户）。
 2. {verify_instruction_fix}
-3. 返回 JSON（`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`）。"""
+3. 返回 JSON（`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
         # Compact Checkpoint Reboot Prompt (only used if Work Agent cache TTL expired or context > watermark)
         cold_fix_prompt = f"""{work_static_prefix}
@@ -3199,7 +3469,9 @@ try:
     # Execute Phase 6 closeout (or pause/skip) BEFORE sampling tokens_used() so Committer tokens are included!
     if should_auto_closeout:
         impl_sum_for_commit = str(impl_res.get("summary") or (state.get("last_impl") or {}).get("summary") or "")
-        closeout_result = await _execute_phase6_closeout(impl_sum_for_commit)
+        closeout_result = await _execute_phase6_closeout(
+            impl_sum_for_commit, suggested_commit_raw=impl_res.get("suggested_commit")
+        )
     elif should_pause_for_p2:
         closeout_result = {
             "status": "AWAITING_P2_DECISION",
@@ -3240,16 +3512,28 @@ try:
         sessions_map["reviewer_session_ids"] = rev_cids
 
     if not closeout_only:
-        phase_metrics["implementer"] = _format_usage_metrics(work_session.total_usage(), work_session.total_duration_seconds)
+        phase_metrics["implementer"] = _format_usage_metrics(
+            work_session.total_usage(), work_session.total_duration_seconds, model=work_session.model
+        )
     if single_reviewer is not None:
-        phase_metrics["reviewer"] = _format_usage_metrics(single_reviewer.total_usage(), single_reviewer.total_duration_seconds)
+        phase_metrics["reviewer"] = _format_usage_metrics(
+            single_reviewer.total_usage(), single_reviewer.total_duration_seconds, model=single_reviewer.model
+        )
     if standards_reviewer is not None:
-        phase_metrics["standards_reviewer"] = _format_usage_metrics(standards_reviewer.total_usage(), standards_reviewer.total_duration_seconds)
+        phase_metrics["standards_reviewer"] = _format_usage_metrics(
+            standards_reviewer.total_usage(), standards_reviewer.total_duration_seconds, model=standards_reviewer.model
+        )
     if spec_reviewer is not None:
-        phase_metrics["spec_reviewer"] = _format_usage_metrics(spec_reviewer.total_usage(), spec_reviewer.total_duration_seconds)
+        phase_metrics["spec_reviewer"] = _format_usage_metrics(
+            spec_reviewer.total_usage(), spec_reviewer.total_duration_seconds, model=spec_reviewer.model
+        )
 
 
-    def _resolve_phase_model_label(phase_key: str) -> str:
+    def _resolve_phase_model_label(phase_key: str, phase_metric: dict | None = None) -> str:
+        if isinstance(phase_metric, dict):
+            frozen_model = str(phase_metric.get("model") or "").strip()
+            if frozen_model:
+                return frozen_model
         if phase_key == "implementer":
             return work_session.model
         if phase_key == "reviewer" and single_reviewer is not None:
@@ -3278,7 +3562,7 @@ try:
     for pk, pm in phase_metrics.items():
         if not isinstance(pm, dict):
             continue
-        ml = _resolve_phase_model_label(pk) or "unknown"
+        ml = _resolve_phase_model_label(pk, pm) or "unknown"
         bucket = by_model.setdefault(ml, {
             "input_tokens": 0,
             "cache_read_tokens": 0,

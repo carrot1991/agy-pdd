@@ -4,7 +4,7 @@ globs: ".handoff/**/*.md"
 description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, and Evidence-Backed P0/P1/P2 Review protocol
 ---
 
-# Handoff & Review 文档规范（v2.1.2）
+# Handoff & Review 文档规范（v2.1.3）
 
 所有位于 `.handoff/<task-id>/` 目录下的交接、补丁、日志与评审文档必须严格遵循以下约定：
 
@@ -20,6 +20,7 @@ description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, a
    - **锁模保缓存**：持久 Work Agent 与持久独立 Reviewer 全程锁定 `(model, effort)`，绝不在会话中途切档导致前缀缓存失效。
    - **TTL + 水位双因子熔断**：闲置 `< 240s` 且估算/实测上下文 `< 100k` 时走热复用（Append-Only 增量追加）；`single-session-two-turn` 同轮 Turn 2（Spec 轴）豁免阈值放宽至 `180k`（`same_round_turn2_watermark_tokens`），跨轮（R1 → R2）仍按 `100k` 约束；原始补丁 `patch_bytes > 80k`（`dual_session_patch_bytes`）时自动分流 `dual-session-parallel`；超时或超水位时执行 Checkpoint 干净接力重启，避开长上下文计费悬崖与注意力衰减。
    - **托管态保护与多轮 P2 继承**：动态工作流运行时置 `engine_active=True` 与 `engine_pid`，并在 Phase 4/5 切换 `REVIEWING`/`FIXING`，Stop Hook 仅在进程死亡或非托管态时拦截未决阻断项；常规 R2+ Scope Lock 复审默认继承并去重前轮遗留 `p2_issues`（`p2_fix_mode=True` 除外），避免遗漏 `AWAITING_P2_DECISION`。
+   - **路由式规范安全展开与去重读**：Phase 0 会单层安全展开 `AGENTS.md` / `CLAUDE.md` 引用的仓库内相对 `.md` 规范文件（核心文件优先内联，默认预算 `9000` 字符，严禁路径穿越/URL），各阶段已内联核心规范摘要，禁止重复通读已内联文件。
    - **Phase 3.5 确定性本地门禁**：进入 LLM Review 前必须通过测试/Lint/`git diff --check`/密钥正则检查，失败以 0 Review Token 直接回退 Work Agent。
 
 3. **证据驱动的严重级别定义（默认 `P0+P1` 必修复门禁，可选 `P0`）**：
@@ -31,6 +32,7 @@ description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, a
 
 4. **Phase 6 极省收尾与清理规范**：
    - **自动触发条件**：常规评审 `APPROVED` 且 `P0=0 && P1=0 && P2=0` 时自动触发 Phase 6；存在 `P2 > 0` 时暂停并保留 `.handoff/<task-id>/`（状态 `AWAITING_P2_DECISION`），待用户选择修复全部 / 修复指定 / 跳过 P2 直接 `closeout_only` 收尾；P2 顺手修复复审通过（`P0=0 && P1=0`）后直通 Phase 6 收尾。
+   - **`suggested_commit` 0-Token 复用**：Work Agent 可在 `IMPL_SCHEMA.suggested_commit` 中顺手产出合法中文 Conventional Commit 建议并持久化至 `state["last_impl"]["suggested_commit"]`；Phase 6 在 `commit_mode="auto"` 下优先 0-Token 复用（`0-token-work-agent`，含 `closeout_only=True` 场景），缺失或非法时再按 `profile` 回退 `0-token-template` 或 1-shot Committer LLM。
    - **Git 安全与清理时机**：严格按 `git_baseline.initial_dirty_files` 仅暂存本次任务净改动（无关已暂存文件存在时使用 `git commit --only`）；命中 `.env`、`credentials.json`、`*.pem`/`*.key`、`id_rsa`/`id_ed25519` 或敏感配置后缀 `*secret*` 文件时立即阻断提交并保留 `.handoff/`；严禁 `--force`、`--no-verify`、`--amend` 或修改 `git config`。仅在 `git commit` 成功后（或无改动/非 Git 仓库且 `auto_cleanup=True`）删除 `.handoff/<task-id>/`、清理指向该任务的 `.active-workflow.json`，若 `.handoff/` 为空一并删除。pre-commit hook 失败保留现场；commit 成功但 push 失败不回滚 commit 并照常清理 `.handoff/`。
 
 5. **文档完整性要求**：

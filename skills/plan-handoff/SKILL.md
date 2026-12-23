@@ -1,7 +1,7 @@
 ---
 name: plan-handoff
 description: >-
-  Stage 1 of Plan-Dev-Review (v2): run tiered read-only /plan discovery with repo standards
+  Stage 1 of AGY PDD (v2): run tiered read-only /plan discovery with repo standards
   upfront and deterministic plan contract validation, persisting 01-plan-handoff.md.
 ---
 
@@ -16,5 +16,5 @@ description: >-
    - 若需求存在关键歧义，先向用户提出简短选择题确认；否则列出清晰假设后直接出方案。
 5. 调用 MCP 工具 `save_plan_handoff`（传入 `content`、`planned_files`、`fast_verify_commands`、`full_verify_commands`，可选 `tier` 修正与 L 级非重叠 `parallel_groups`），自动完成 0-Token 契约校验并落盘至 `.handoff/<task-id>/01-plan-handoff.md`。
 6. 输出清晰指引：告知用户 `task_id`、判定 `tier`、Plan Handoff 路径与契约校验结果，以及下一步推进方式：
-   - **全自动闭环（推荐）**：直接运行 `/plan-dev-review`（`skip_plan=True`），插件自动跳过规划，拉起锁模 Work Agent 实施 + Phase 3.5 确定性本地门禁 + 缓存优先双轴独立评审闭环直至阻断项清零。
+   - **全自动闭环（推荐）**：直接运行 `/agy-pdd`（`skip_plan=True`），插件自动跳过规划，拉起锁模 Work Agent 实施 + Phase 3.5 确定性本地门禁 + 缓存优先双轴独立评审闭环直至阻断项清零。
    - **人工分阶段推进**：按 `state.json` 中的 `implementer` 模型新建 Work Agent 会话运行 `/impl-handoff <task-id>`。

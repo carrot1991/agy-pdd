@@ -1,16 +1,16 @@
 ---
-name: plan-dev-review
+name: agy-pdd
 description: >-
-  Orchestrate the cache-first, tier-routed (S/M/L), context-budgeted Plan -> Work Agent Implement
-  -> 0-Token Local Quality Gate -> Independent Dual-Axis Code Review (0-Token Python Gatekeeper,
-  TTL/watermark cache reuse, R2+ incremental re-review) & P0/P1 Fix Loop workflow. Use when the
-  user runs /plan-dev-review or asks to automate planning, implementation, independent dual-axis
-  review, and P0/P1-gated fix loops.
+  AGY PDD（反重力拼多多 · 快/好/省）: Orchestrate the cache-first, tier-routed (S/M/L),
+  context-budgeted Plan -> Work Agent Implement -> 0-Token Local Quality Gate -> Independent
+  Dual-Axis Code Review (0-Token Python Gatekeeper, TTL/watermark cache reuse, R2+ incremental
+  re-review) & P0/P1 Fix Loop workflow. Use when the user runs /agy-pdd or asks to automate
+  planning, implementation, independent dual-axis review, and P0/P1-gated fix loops.
 ---
 
-# Plan -> Work Agent -> Local Gate -> Dual-Axis Review 自动化工作流（v2）
+# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.0.1）
 
-当用户触发 `/plan-dev-review <需求描述>` 时，按「**额度经济性（缓存优先 + 分级路由）> 方案与代码质量（规范前置 + 确定性本地门禁 + 证据驱动双轴）> 端到端耗时（0-Token Gatekeeper + 动态单/双会话 + 增量复审）**」架构执行全自动闭环。
+当用户触发 `/agy-pdd <需求描述>` 时，按「**省（分级模型路由 + 前缀缓存最大化 + 实测水位熔断）> 好（规范前置 + 0-Token 本地门禁 + 证据驱动双轴评审）> 快（0-Token Gatekeeper + 生产优先分层 Diff + 动态单/双会话 + 增量复审）**」架构执行全自动闭环。
 
 ## 分级模型路由与缓存/窗口约定
 
@@ -31,8 +31,8 @@ description: >-
 
 ## 执行步骤
 
-### 0. 判断起点（支持裸输入 `/plan-dev-review` 自动跳过规划）
-- **起点 0（用户仅输入 `/plan-dev-review`，未附带新需求文本）**——按以下优先级自动判定：
+### 0. 判断起点（支持裸输入 `/agy-pdd` 自动跳过规划）
+- **起点 0（用户仅输入 `/agy-pdd`，未附带新需求文本）**——按以下优先级自动判定：
   1. **先检查当前对话上下文**：若刚刚已生成执行计划（例如内置 `/plan` 输出或用户刚确认的实施方案），直接执行下方「情况 B2」自动落盘 `01-plan-handoff.md` 并以 `skip_plan=True` 启动（**自动跳过 Phase 1 规划**，不要再追问需求）。
   2. **再检查仓库活跃工作流**：调用 `get_workflow_state(include_docs=False)`（或读取 `.handoff/.active-workflow.json`）；若存在**未完结（`status != "APPROVED"`）且已有 `01-plan-handoff.md`** 的任务，直接以 `Args = {}`（或显式传入该 `task_id` 与 `skip_plan=True`）启动通道 A（**自动跳过 Phase 1 规划**）。
   3. **两者均无**：再向用户询问具体开发需求，进入起点 A。
@@ -52,7 +52,7 @@ description: >-
 ### 1. 选择执行通道
 
 #### 通道 A（推荐，全自动 + 0-Token Gatekeeper + 缓存/水位治理）：Dynamic Workflow 编排
-通过 `run_workflow` 执行本插件脚本 `scripts/plan_dev_review_workflow.py`：
+通过 `run_workflow` 执行本插件脚本 `scripts/agy_pdd_workflow.py`：
 - 从头规划：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3}`
 - 已有计划直达闭环：`Args = {"task_id": "<task-id>", "skip_plan": True, "max_rounds": 3}`
 - 常用可调参数：

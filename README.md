@@ -1,10 +1,10 @@
-# Plan Dev Review — Antigravity 插件（v2.0.1）
+# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.0.1）
 
-面向 **Antigravity Desktop App / CLI** 的零外部依赖自动化研发闭环插件。围绕以下三大优先级构建标准闭环工作流：
+**AGY PDD（反重力拼多多）** 是一款面向 **Antigravity Desktop App / CLI** 的零外部依赖自动化研发闭环插件，核心理念就是 **「快、好、省」**：
 
-1. **额度经济性**：分级模型路由（`S` / `M` / `L`）+ 前缀缓存最大化 + `tokens_used()` 实测水位熔断
-2. **方案与代码质量**：仓库规范前置 + 0-Token 确定性本地门禁 + 独立上下文证据驱动双轴评审（Standards + Spec）
-3. **端到端耗时**：0-Token Python Gatekeeper + 生产代码优先分层 Diff 内联 + 单/双会话动态分流 + 增量复审
+1. **省（额度经济性）**：分级模型路由（`S` / `M` / `L`）+ 前缀缓存最大化 + `tokens_used()` 实测水位熔断
+2. **好（方案与代码质量）**：仓库规范前置 + 0-Token 确定性本地门禁 + 独立上下文证据驱动双轴评审（Standards + Spec）
+3. **快（端到端耗时）**：0-Token Python Gatekeeper + 生产代码优先分层 Diff 内联 + 单/双会话动态分流 + 增量复审
 
 ---
 
@@ -68,12 +68,12 @@
 | 组件 | 路径 | 职责 |
 |---|---|---|
 | 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.0.1`） |
-| 主编排技能 | `skills/plan-dev-review/SKILL.md` | `/plan-dev-review` 全自动闭环入口与防重复调研路由指引 |
+| 主编排技能 | `skills/agy-pdd/SKILL.md` | `/agy-pdd` 全自动闭环入口与防重复调研路由指引 |
 | 分阶段技能 | `skills/{plan,impl,review}-handoff/SKILL.md` | `/plan-handoff`、`/impl-handoff`、`/review-handoff` 独立阶段入口 |
 | 自定义 Agent | `agents/code-implementer.md`、`agents/planner-reviewer.md` | 锁模 Work Agent 与只读 Scout/Planner/Critic/Surgeon/Dual-Axis Reviewer |
 | 本地 MCP 服务 | `mcp_config.json` + `scripts/handoff_mcp_server.py` | 零依赖 Python 3 状态机：分级路由、Git 基线、Plan 契约校验、并集合并、按需文档过滤、`agy` CLI 桥接 |
 | 生命周期钩子 | `hooks.json` + `scripts/handoff_stop_guard.py` | `Stop` 钩子：动态读取 `tier`/`models`/`blocking_policy`，阻断未清零的必修复项提前结束（P2 不阻断） |
-| 动态工作流引擎 | `scripts/plan_dev_review_workflow.py` | 供 `/run-workflow` 运行：全套分级路由 + Phase 0 环境探测 + Phase 3.5 本地门禁 + 分层 Diff 内联 + `tokens_used()` 水位熔断 + 指标落盘 |
+| 动态工作流引擎 | `scripts/agy_pdd_workflow.py` | 供 `/run-workflow` 运行：全套分级路由 + Phase 0 环境探测 + Phase 3.5 本地门禁 + 分层 Diff 内联 + `tokens_used()` 水位熔断 + 指标落盘 |
 | 协议规则 | `rules/handoff-protocol.md` | 命中 `.handoff/**/*.md` 时注入 v2 协议、缓存纪律、证据门槛与 Scope Lock |
 
 ---
@@ -82,11 +82,11 @@
 
 ```bash
 git clone https://github.com/carrot1991/agy-pdd.git
-cd plan-dev-review
+cd agy-pdd
 ./install.sh
 ```
 
-或手动软链至 `~/.gemini/config/plugins/plan-dev-review`。
+或手动软链至 `~/.gemini/config/plugins/agy-pdd`。
 
 ---
 
@@ -94,10 +94,10 @@ cd plan-dev-review
 
 - **从需求全自动闭环（自动分级）**：
   ```text
-  /plan-dev-review <你的开发需求>
+  /agy-pdd <你的开发需求>
   ```
-- **已有执行计划，裸输入 `/plan-dev-review` 自动跳过规划**：
-  当前对话刚通过内置 `/plan` 生成计划（或主会话已完成深度调研与方案澄清），或仓库 `.handoff/.active-workflow.json` 存在未完结且已有 `01-plan-handoff.md` 的任务时，直接输入 `/plan-dev-review`（或 `Args = {"task_id": "<id>", "skip_plan": True}`）即可跳过 Phase 1，直达实施 + 本地门禁 + 双轴评审闭环。
+- **已有执行计划，裸输入 `/agy-pdd` 自动跳过规划**：
+  当前对话刚通过内置 `/plan` 生成计划（或主会话已完成深度调研与方案澄清），或仓库 `.handoff/.active-workflow.json` 存在未完结且已有 `01-plan-handoff.md` 的任务时，直接输入 `/agy-pdd`（或 `Args = {"task_id": "<id>", "skip_plan": True}`）即可跳过 Phase 1，直达实施 + 本地门禁 + 双轴评审闭环。
 - **常用工作流参数（`Args`）**：
   - `tier`: `"auto"`（默认）/ `"S"` / `"M"` / `"L"`
   - `profile`: `"balanced"`（默认）/ `"economy"` / `"quality"`

@@ -1,7 +1,7 @@
 ---
 name: review-handoff
 description: >-
-  Stage 4 of Plan-Dev-Review (v2): run in an independent reviewer session (reused across R2+ within
+  Stage 4 of AGY PDD (v2): run in an independent reviewer session (reused across R2+ within
   cache TTL/watermark), execute evidence-backed Dual-Axis (Standards + Spec) review with function-context
   diffs and R2+ Scope Lock, and enforce deterministic P0/P1 blocking gates.
 ---

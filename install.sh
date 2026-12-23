@@ -2,9 +2,11 @@
 set -euo pipefail
 
 PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PLUGIN_NAME="plan-dev-review"
+PLUGIN_NAME="agy-pdd"
+LEGACY_PLUGIN_NAME="plan-dev-review"
 GLOBAL_PLUGINS_DIR="${HOME}/.gemini/config/plugins"
 TARGET_LINK="${GLOBAL_PLUGINS_DIR}/${PLUGIN_NAME}"
+LEGACY_LINK="${GLOBAL_PLUGINS_DIR}/${LEGACY_PLUGIN_NAME}"
 
 echo "[1/3] 校验插件结构与测试..."
 python3 "${PLUGIN_DIR}/scripts/validate_plugin.py"
@@ -20,6 +22,11 @@ elif [ -e "${TARGET_LINK}" ]; then
   mv "${TARGET_LINK}" "${BACKUP}"
 fi
 
+if [ -L "${LEGACY_LINK}" ]; then
+  echo "清理旧版软链: ${LEGACY_LINK}"
+  rm "${LEGACY_LINK}"
+fi
+
 ln -s "${PLUGIN_DIR}" "${TARGET_LINK}"
 
 if command -v agy >/dev/null 2>&1; then
@@ -30,4 +37,4 @@ else
 fi
 
 echo ""
-echo "安装完成！请打开或重启 Antigravity Desktop App (2.41.1)，进入左侧 Customizations > Installed 确认 'Plan Dev Review' 已启用。"
+echo "安装完成！请打开或重启 Antigravity Desktop App，进入左侧 Customizations > Installed 确认 'AGY PDD（反重力拼多多）' 已启用。"

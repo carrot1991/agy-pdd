@@ -1,13 +1,13 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "plan-dev-review",
-  "displayName": "Plan Dev Review",
+  "name": "agy-pdd",
+  "displayName": "AGY PDD（反重力拼多多）",
   "version": "2.0.1",
-  "description": "Cache-first, tier-routed (S/M/L), context-budgeted Plan -> Work Agent Implement -> 0-Token Local Gate -> Independent Dual-Axis Review & P0/P1 Fix Loop workflow.",
-  "repository": "http://github.com/carrot1991/plan-dev-review",
+  "description": "反重力拼多多（快、好、省）：缓存优先、分级路由（S/M/L）、0-Token 本地门禁与独立双轴 Code Review 全自动研发闭环插件。",
+  "repository": "https://github.com/carrot1991/agy-pdd",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/plan-dev-review 为当前仓库新增一个功能模块并完成双轴 P0/P1 门禁验收",
+    "/agy-pdd 为当前仓库新增一个功能模块并完成双轴 P0/P1 门禁验收",
     "/plan-handoff 分析需求并输出分级规划 Handoff 文档",
     "/review-handoff 在独立上下文中执行 Standards + Spec 双轴代码评审与 P0/P1 门禁"
   ],
@@ -16,6 +16,7 @@
   },
   "license": "MIT",
   "keywords": [
+    "agy-pdd",
     "workflow",
     "planning",
     "handoff",

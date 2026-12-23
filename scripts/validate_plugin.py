@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the plan-dev-review Antigravity plugin (v2).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.0.1).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -142,13 +142,13 @@ def validate_structure() -> list[str]:
         if "mcpServers" not in mcp_data:
             errors.append("mcp_config.json missing mcpServers key")
 
-    workflow_path = PLUGIN_ROOT / "scripts" / "plan_dev_review_workflow.py"
+    workflow_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
     if workflow_path.exists():
         wf_src = workflow_path.read_text(encoding="utf-8")
         try:
             compile(wf_src, str(workflow_path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
         except SyntaxError as exc:
-            errors.append(f"plan_dev_review_workflow.py has syntax error: {exc}")
+            errors.append(f"agy_pdd_workflow.py has syntax error: {exc}")
         for required_token in (
             "class ManagedSession",
             "_deterministic_gatekeeper_merge",
@@ -161,9 +161,9 @@ def validate_structure() -> list[str]:
             "skip_plan",
         ):
             if required_token not in wf_src:
-                errors.append(f"plan_dev_review_workflow.py missing required v2 component: {required_token}")
+                errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
         if "Review Gatekeeper R" in wf_src:
-            errors.append("plan_dev_review_workflow.py must NOT spawn an LLM Review Gatekeeper")
+            errors.append("agy_pdd_workflow.py must NOT spawn an LLM Review Gatekeeper")
 
     return errors
 
@@ -375,7 +375,7 @@ def run_mcp_and_hook_tests() -> None:
 
 
 def _exec_workflow(wf_args: dict, ws: Path, fake_agent_cls, fake_tokens_used=None) -> tuple[list[str], list[str]]:
-    workflow_path = PLUGIN_ROOT / "scripts" / "plan_dev_review_workflow.py"
+    workflow_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
     wf_src = workflow_path.read_text(encoding="utf-8")
     phases: list[str] = []
     logs: list[str] = []

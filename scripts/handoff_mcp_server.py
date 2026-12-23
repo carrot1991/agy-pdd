@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency MCP stdio server for the plan-dev-review Antigravity plugin (v2).
+"""Zero-dependency MCP stdio server for the agy-pdd (反重力拼多多) Antigravity plugin (v2).
 
 Manages the deterministic, cache-first, tier-routed workflow state machine under
 `<workspace>/.handoff/<task-id>/`:
@@ -27,7 +27,7 @@ from typing import Any
 
 
 SERVER_INFO = {
-    "name": "plan-dev-review-handoff-orchestrator",
+    "name": "agy-pdd-handoff-orchestrator",
     "version": "2.0.1",
 }
 PROTOCOL_VERSION = "2024-11-05"
@@ -988,7 +988,7 @@ def tool_run_cli_stage(args: dict[str, Any]) -> dict[str, Any]:
             "error": (
                 "Antigravity CLI (`agy`) is not installed on PATH. "
                 "Use Antigravity App's native `/run-workflow` with "
-                "`scripts/plan_dev_review_workflow.py` or the modular `/plan-handoff`, "
+                "`scripts/agy_pdd_workflow.py` or the modular `/plan-handoff`, "
                 "`/impl-handoff`, `/review-handoff` skills instead."
             ),
         }
@@ -1066,7 +1066,7 @@ def tool_run_cli_stage(args: dict[str, Any]) -> dict[str, Any]:
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "init_workflow",
-        "description": "Initialize a new Plan-Dev-Review workflow under <workspace>/.handoff/<task-id>/ with tier-routed models, git baseline, and repo standards discovery.",
+        "description": "Initialize a new AGY PDD workflow under <workspace>/.handoff/<task-id>/ with tier-routed models, git baseline, and repo standards discovery.",
         "inputSchema": {
             "type": "object",
             "required": ["requirement"],
@@ -1164,7 +1164,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "list_workflows",
-        "description": "List all Plan-Dev-Review workflows in <workspace>/.handoff/.",
+        "description": "List all AGY PDD workflows in <workspace>/.handoff/.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1293,7 +1293,7 @@ def handle_request(req: dict[str, Any]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Plan-Dev-Review MCP stdio server")
+    parser = argparse.ArgumentParser(description="AGY PDD MCP stdio server")
     parser.add_argument("--data-dir", default=os.environ.get("PLUGIN_DATA", ""), help="Persistent plugin data dir")
     parser.parse_args()
 

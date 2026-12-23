@@ -1,4 +1,4 @@
-"""Antigravity Dynamic Workflow (/run-workflow) script for Plan -> Work Agent -> Dual-Axis Review (v2).
+"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.0.1).
 
 Cache-First, Tier-Routed, Context-Budgeted Architecture:
   0. Deterministic Pre-Flight (0 Token):

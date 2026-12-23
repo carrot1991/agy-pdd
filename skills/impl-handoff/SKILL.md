@@ -1,14 +1,14 @@
 ---
 name: impl-handoff
 description: >-
-  Stages 2 & 3 of Plan-Dev-Review (v2): run in a cache-locked Work Agent session (Helium Medium/High),
+  Stages 2 & 3 of AGY PDD (v2): run in a cache-locked Work Agent session (Helium Medium/High),
   consume Plan Handoff or append-only P0/P1 review deltas, run fast/full verification with compact logs,
   and persist 02-impl-handoff-r<round>.md with staged+unstaged+untracked diff stats.
 ---
 
 # Stages 2 & 3: Work Agent 代码实施与输出 Implementation Handoff（v2）
 
-> **说明**：本技能为分阶段人工控模入口。如果用户已有执行计划并希望**一键完成「锁模 Work Agent 实施 → Phase 3.5 确定性本地门禁 → 缓存优先双轴独立 Code Review（0-Token Gatekeeper）→ P0/P1 回退修复直至收尾」全自动闭环**，请直接改走 `/plan-dev-review`（`skip_plan=True` 模式）。
+> **说明**：本技能为分阶段人工控模入口。如果用户已有执行计划并希望**一键完成「锁模 Work Agent 实施 → Phase 3.5 确定性本地门禁 → 缓存优先双轴独立 Code Review（0-Token Gatekeeper）→ P0/P1 回退修复直至收尾」全自动闭环**，请直接改走 `/agy-pdd`（`skip_plan=True` 模式）。
 
 1. **按需加载文档（防上下文膨胀）**：
    - 首轮实施：调用 `get_workflow_state(task_id=..., docs_filter=["plan"])` 读取 `01-plan-handoff.md`、`standards_files` 与 `plan_contract`；

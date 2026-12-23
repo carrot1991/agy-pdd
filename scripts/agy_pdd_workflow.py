@@ -1,15 +1,15 @@
-"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.0.3).
+"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.1.0).
 
 Cache-First, Tier-Routed, Context-Budgeted Architecture:
   0. Deterministic Pre-Flight (0 Token):
      - Auto-detects or loads `tier` (S/M/L) & `profile` (economy/balanced/quality)
      - Captures `git_baseline` (`base_head`, `initial_dirty_files`) and repo standards excerpt
-  1. Phase 1 — Tiered Planning (skipped automatically when `skip_plan=True` or plan exists):
+  1. Phase 1 — Tiered Planning (skipped automatically when `skip_plan=True`, `p2_fix`, `closeout_only`, or plan exists):
      - L tier: parallel `Helium (Low)` read-only Scouts -> `Neon (High)` Architect (+ optional Plan Critique)
      - M tier: `Neon (Medium)` Planner with pre-injected repo layout & standards
      - S tier: `Helium (High)` lightweight Planner
      - Deterministic 0-token plan contract validation (AC count, existing file checks, verify commands)
-  2. Phase 2-3 — Cache-Locked Work Agent Implementation (+ optional L-tier disjoint `parallel_groups`):
+  2. Phase 2-3 — Cache-Locked Work Agent Implementation (+ optional L-tier disjoint `parallel_groups` / P2 fix continuation):
      - Work Agent locks `(model, effort)` for the entire persistent session (zero mid-session cache reset)
      - Injects repo standards upfront to maximize first-pass approval rate
   3. Phase 3.5 — 0-Token Deterministic Local Quality Gate (before ANY LLM Review):
@@ -22,11 +22,16 @@ Cache-First, Tier-Routed, Context-Budgeted Architecture:
        dual Reviewers with byte-for-byte identical static prefix (Layer 1 + Layer 2) and axis role at tail
      - Zero LLM Gatekeeper: deterministic Python merges axes, deduplicates, enforces P0/P1 gate, renders
        `03-review-r<N>.md`, and updates `state.json`
-     - Round >= 2: TTL (<240s) + Watermark (<100k tokens) guard decides Warm Reuse vs Checkpoint Clean Reboot;
+     - Round >= 2 / P2 Fix: TTL (<240s) + Watermark (<100k tokens) guard decides Warm Reuse vs Checkpoint Clean Reboot;
        already-PASS axes without touched scope are skipped; Scope Lock forbids new subjective P1s on untouched code
   5. Phase 5 — Bounce-Back Fix with TTL+Watermark Guard & Compact Surgeon Escalation:
      - Warm reuse appends ONLY blocking P0/P1 delta (never re-dumps full plan/impl docs)
      - Persistent P0 stall escalates to a compact 1-shot `Neon` Surgeon without invalidating Work Agent cache
+  6. Phase 6 — Ultra-Lean Auto Closeout (when APPROVED & P0=P1=P2=0, P2-fix APPROVED, or `closeout_only=True`):
+     - 1-shot tool-less `Gemini Helium (Low)` generates Chinese Conventional Commit (with 0-token template fallback)
+     - Python 0-Token assembles English AI trailers (`AI-Coding`/`AI-Agent`/`AI-Model: <implementer model>`)
+     - Secret file guard, baseline-isolated staging (`git add -A -- <task_files>`), safe commit (`--only` if unrelated staged),
+       safe push (`-u` when no upstream), fault-tolerant `.handoff/<task-id>/` cleanup ONLY after commit succeeds
 """
 
 # Built-ins injected by Antigravity's Dynamic Workflows runtime:
@@ -118,6 +123,7 @@ TIER_MODEL_MATRIX = {
             "reviewer": "Gemini Neon (Medium)",
             "standards_reviewer": "Gemini Neon (Medium)",
             "spec_reviewer": "Gemini Neon (Medium)",
+            "committer": "Gemini Helium (Low)",
         },
         "M": {
             "scout": "Gemini Helium (Low)",
@@ -128,6 +134,7 @@ TIER_MODEL_MATRIX = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (Medium)",
+            "committer": "Gemini Helium (Low)",
         },
         "L": {
             "scout": "Gemini Helium (Low)",
@@ -138,6 +145,7 @@ TIER_MODEL_MATRIX = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (High)",
+            "committer": "Gemini Helium (Low)",
         },
     },
     "economy": {
@@ -150,6 +158,7 @@ TIER_MODEL_MATRIX = {
             "reviewer": "Gemini Helium (High)",
             "standards_reviewer": "Gemini Helium (High)",
             "spec_reviewer": "Gemini Helium (High)",
+            "committer": "Gemini Helium (Low)",
         },
         "M": {
             "scout": "Gemini Helium (Low)",
@@ -160,6 +169,7 @@ TIER_MODEL_MATRIX = {
             "reviewer": "Gemini Neon (Medium)",
             "standards_reviewer": "Gemini Neon (Medium)",
             "spec_reviewer": "Gemini Helium (High)",
+            "committer": "Gemini Helium (Low)",
         },
         "L": {
             "scout": "Gemini Helium (Low)",
@@ -170,6 +180,7 @@ TIER_MODEL_MATRIX = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (Medium)",
+            "committer": "Gemini Helium (Low)",
         },
     },
     "quality": {
@@ -182,6 +193,7 @@ TIER_MODEL_MATRIX = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (Medium)",
+            "committer": "Gemini Helium (Low)",
         },
         "M": {
             "scout": "Gemini Helium (Low)",
@@ -192,6 +204,7 @@ TIER_MODEL_MATRIX = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (High)",
+            "committer": "Gemini Helium (Low)",
         },
         "L": {
             "scout": "Gemini Helium (Medium)",
@@ -202,6 +215,7 @@ TIER_MODEL_MATRIX = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (High)",
+            "committer": "Gemini Helium (Low)",
         },
     },
 }
@@ -359,10 +373,7 @@ def _record_session_id(sessions: dict, key: str, handle, multi: bool = False) ->
         sessions[key] = cid_str
 
 
-def _resolve_tier_models(tier_val: str, profile_val: str, overrides: dict) -> dict:
-    prof = profile_val if profile_val in TIER_MODEL_MATRIX else "balanced"
-    t = tier_val if tier_val in ("S", "M", "L") else "M"
-    resolved = dict(TIER_MODEL_MATRIX[prof][t])
+def _extract_model_overrides(overrides: dict) -> dict[str, str]:
     alias_map = {
         "scout": overrides.get("scout_model"),
         "planner": overrides.get("planner_model"),
@@ -372,27 +383,214 @@ def _resolve_tier_models(tier_val: str, profile_val: str, overrides: dict) -> di
         "reviewer": overrides.get("reviewer_model"),
         "standards_reviewer": overrides.get("standards_reviewer_model") or overrides.get("reviewer_model"),
         "spec_reviewer": overrides.get("spec_reviewer_model") or overrides.get("reviewer_model"),
+        "committer": overrides.get("commit_model"),
     }
-    for k, v in alias_map.items():
-        if v:
-            resolved[k] = str(v)
+    return {k: str(v) for k, v in alias_map.items() if v}
+
+
+def _resolve_tier_models(tier_val: str, profile_val: str, overrides: dict) -> dict:
+    prof = profile_val if profile_val in TIER_MODEL_MATRIX else "balanced"
+    t = tier_val if tier_val in ("S", "M", "L") else "M"
+    resolved = dict(TIER_MODEL_MATRIX[prof][t])
+    resolved.update(_extract_model_overrides(overrides))
     return resolved
 
 
-def _run_git(ws: Path, git_args: list[str], timeout: int = 10) -> tuple[int, str]:
+def _run_git_raw(ws: Path, git_args: list[str], timeout: int = 30) -> tuple[int, str, str]:
     if not shutil.which("git"):
-        return 127, ""
+        return 127, "", "git binary not found"
     try:
         proc = subprocess.run(
-            ["git", *git_args],
+            ["git", "-c", "core.quotepath=false", *git_args],
             cwd=str(ws),
             capture_output=True,
             text=True,
             timeout=timeout,
         )
-        return proc.returncode, proc.stdout
-    except Exception:
-        return 1, ""
+        return proc.returncode, proc.stdout, proc.stderr
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def _run_git(ws: Path, git_args: list[str], timeout: int = 10) -> tuple[int, str]:
+    rc, out, _ = _run_git_raw(ws, git_args, timeout=timeout)
+    return rc, out
+
+
+SAFE_ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template"}
+SECRET_FILE_SUFFIXES = {".json", ".yaml", ".yml", ".key", ".pem", ".p12", ".pfx", ".toml", ".ini", ".env"}
+COMMIT_TYPES = ("feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert")
+
+
+def _is_secret_file_path(rel_path: str) -> bool:
+    """Block committing secret/credential files while allowing templates and normal source code."""
+    name = Path(rel_path.replace("\\", "/")).name.lower()
+    if not name or name in SAFE_ENV_EXAMPLES:
+        return False
+    if name == ".env" or (name.startswith(".env.") and name not in SAFE_ENV_EXAMPLES):
+        return True
+    if name == "credentials.json":
+        return True
+    if name in ("id_rsa", "id_ed25519") or (
+        (name.startswith("id_rsa.") or name.startswith("id_ed25519.")) and not name.endswith(".pub")
+    ):
+        return True
+    if name.endswith((".pem", ".key", ".p12", ".pfx")):
+        return True
+    if "secret" in name and Path(name).suffix in SECRET_FILE_SUFFIXES:
+        return True
+    return False
+
+
+def _path_in_task_files(rel_path: str, task_paths: list[str]) -> bool:
+    norm_p = rel_path.replace("\\", "/").strip("/")
+    for tp in task_paths:
+        norm_tp = tp.replace("\\", "/").strip("/")
+        if norm_p == norm_tp or (tp.endswith("/") and norm_p.startswith(norm_tp + "/")):
+            return True
+    return False
+
+
+def _build_commit_message_fallback(requirement: str, changed_files: list[str], task_id: str) -> dict:
+    """0-Token deterministic Chinese Conventional Commit fallback when committer LLM fails."""
+    req_low = (requirement or "").lower()
+    if any(k in req_low for k in ("fix", "bug", "修复", "问题", "报错", "异常")):
+        ctype = "fix"
+    elif changed_files and all(f.lower().endswith((".md", ".rst", ".txt")) for f in changed_files):
+        ctype = "docs"
+    elif changed_files and all(_is_test_path(f) for f in changed_files):
+        ctype = "test"
+    else:
+        ctype = "feat"
+    clean_req = re.sub(r"\s+", " ", (requirement or task_id).strip()).strip("。.!?")
+    subject = (clean_req[:60].strip() if clean_req else f"完成任务 {task_id}")
+    if len(changed_files) > 10:
+        body = f"涉及文件：{', '.join(changed_files[:10])} 等 {len(changed_files)} 个文件"
+    elif changed_files:
+        body = f"涉及文件：{', '.join(changed_files)}"
+    else:
+        body = ""
+    return {"commit_type": ctype, "scope": "", "subject": subject, "body": body}
+
+
+def _assemble_commit_message(commit_data: dict, ai_model: str) -> str:
+    """0-Token assembly of Conventional Commit message + mandatory English AI trailer lines."""
+    ctype = str(commit_data.get("commit_type") or "chore").strip().lower()
+    if ctype not in COMMIT_TYPES:
+        ctype = "chore"
+    scope = re.sub(r"[()\r\n]+", "", str(commit_data.get("scope") or "")).strip()
+    subject = re.sub(r"\s+", " ", str(commit_data.get("subject") or "完成任务改动")).strip().rstrip("。.!?")
+    if len(subject) > 72:
+        subject = subject[:72].rstrip()
+    header = f"{ctype}({scope}): {subject}" if scope else f"{ctype}: {subject}"
+
+    raw_body = str(commit_data.get("body") or "").strip()
+    body_lines = [
+        line for line in raw_body.splitlines()
+        if not re.match(r"^\s*AI-(Coding|Agent|Model)\s*:", line, flags=re.IGNORECASE)
+    ]
+    body = "\n".join(body_lines).strip()
+
+    trailers = "\n".join([
+        "AI-Coding: true",
+        "AI-Agent: Antigravity",
+        f"AI-Model: {ai_model or 'unknown'}",
+    ])
+    if body:
+        return f"{header}\n\n{body}\n\n{trailers}"
+    return f"{header}\n\n{trailers}"
+
+
+def _cleanup_task_handoff(ws: Path, tid: str) -> dict:
+    """Remove `.handoff/<task-id>/`, clear matching `.active-workflow.json`, and drop empty `.handoff/`."""
+    handoff_root = ws / ".handoff"
+    safe_tid = re.sub(r"[^a-zA-Z0-9._-]", "", tid or "")
+    tdir = handoff_root / safe_tid if safe_tid and safe_tid not in (".", "..") else None
+    removed_task_dir = False
+    removed_pointer = False
+    removed_root = False
+
+    if tdir and tdir.exists():
+        shutil.rmtree(tdir)
+        removed_task_dir = True
+
+    ptr_path = handoff_root / ".active-workflow.json"
+    if ptr_path.exists():
+        should_remove_ptr = False
+        try:
+            ptr_data = json.loads(ptr_path.read_text(encoding="utf-8"))
+            ptr_tid = str(ptr_data.get("task_id") or "").strip()
+            if ptr_tid == tid or (ptr_tid and not (handoff_root / ptr_tid).exists()):
+                should_remove_ptr = True
+        except Exception:
+            should_remove_ptr = False
+        if should_remove_ptr:
+            ptr_path.unlink()
+            removed_pointer = True
+
+    if handoff_root.exists() and not any(handoff_root.iterdir()):
+        handoff_root.rmdir()
+        removed_root = True
+
+    return {
+        "cleaned": removed_task_dir or removed_pointer or removed_root,
+        "task_dir_removed": removed_task_dir,
+        "active_pointer_removed": removed_pointer,
+        "handoff_root_removed": removed_root,
+    }
+
+
+def _resolve_selected_p2_issues(available_p2: list[str], fix_all: bool, fix_items: list) -> list[str]:
+    """Resolve user-selected P2 items by 1-based index, `P2-N` label, or exact/substring text."""
+    if not available_p2:
+        raise ValueError("Latest review has no P2 issues to fix.")
+    if fix_all:
+        return list(available_p2)
+    selected: list[str] = []
+    seen_idx: set[int] = set()
+    for raw in fix_items:
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, int):
+            if 1 <= raw <= len(available_p2) and (raw - 1) not in seen_idx:
+                seen_idx.add(raw - 1)
+                selected.append(available_p2[raw - 1])
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        m_num = re.fullmatch(r"(?:p2-)?(\d+)", text, flags=re.IGNORECASE)
+        if m_num:
+            idx_1 = int(m_num.group(1))
+            if 1 <= idx_1 <= len(available_p2) and (idx_1 - 1) not in seen_idx:
+                seen_idx.add(idx_1 - 1)
+                selected.append(available_p2[idx_1 - 1])
+            continue
+        m_pref = re.match(r"^(?:-\s*)?p2-(\d+)\s*[:：]\s*(.+)$", text, flags=re.IGNORECASE)
+        if m_pref:
+            pref_idx = int(m_pref.group(1))
+            match_text = m_pref.group(2).strip()
+            text_low = match_text.lower()
+            if 1 <= pref_idx <= len(available_p2) and (pref_idx - 1) not in seen_idx:
+                cand = available_p2[pref_idx - 1]
+                if cand.strip().lower() == text_low or text_low in cand.lower():
+                    seen_idx.add(pref_idx - 1)
+                    selected.append(cand)
+                    continue
+        else:
+            text_low = text.lower()
+        for idx0, issue in enumerate(available_p2):
+            if idx0 in seen_idx:
+                continue
+            if issue.strip().lower() == text_low or text_low in issue.lower():
+                seen_idx.add(idx0)
+                selected.append(issue)
+    if not selected:
+        raise ValueError(
+            f"No matching P2 issues found for p2_fix_items={fix_items!r} "
+            f"(valid 1-based range: 1..{len(available_p2)})."
+        )
+    return selected
 
 
 IGNORED_PATH_PARTS = {".handoff", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
@@ -403,24 +601,43 @@ def _is_ignored_git_path(rel_path: str) -> bool:
     return bool(parts) and any(p in IGNORED_PATH_PARTS for p in parts)
 
 
+def _is_initial_dirty(rel_path: str, initial_dirty_list: list[str]) -> bool:
+    norm = rel_path.replace("\\", "/").strip("/")
+    for init in initial_dirty_list:
+        norm_init = init.replace("\\", "/").strip("/")
+        if norm == norm_init:
+            return True
+        if init.endswith("/") and norm_init and norm.startswith(norm_init + "/"):
+            return True
+    return False
+
+
+def _extract_porcelain_entry_paths(line: str) -> list[str]:
+    if len(line) < 4 or not line.strip():
+        return []
+    status_xy = line[:2]
+    raw = line[3:].strip()
+    if " -> " in raw and ("R" in status_xy or "C" in status_xy):
+        src, dst = raw.split(" -> ", 1)
+        candidates = [dst.strip().strip('"')]
+        if "R" in status_xy:
+            candidates.insert(0, src.strip().strip('"'))
+    else:
+        candidates = [raw.strip('"')]
+    return [p for p in candidates if p and not _is_ignored_git_path(p)]
+
+
 def _parse_porcelain_paths(porcelain: str) -> list[str]:
     paths: list[str] = []
     for line in porcelain.splitlines():
-        if not line.strip():
-            continue
-        raw = line[3:].strip()
-        if " -> " in raw:
-            raw = raw.split(" -> ", 1)[1].strip()
-        raw = raw.strip('"')
-        if raw and not _is_ignored_git_path(raw):
-            paths.append(raw)
+        paths.extend(_extract_porcelain_entry_paths(line))
     return sorted(set(paths))
 
 
 def _capture_git_baseline(ws: Path) -> dict:
     rc_h, head = _run_git(ws, ["rev-parse", "HEAD"])
     rc_b, branch = _run_git(ws, ["rev-parse", "--abbrev-ref", "HEAD"])
-    rc_s, status = _run_git(ws, ["status", "--porcelain"])
+    rc_s, status = _run_git(ws, ["status", "--porcelain", "-uall"])
     return {
         "is_git_repo": rc_h == 0 or rc_b == 0,
         "base_head": head.strip() if rc_h == 0 else "",
@@ -616,22 +833,22 @@ def _split_unified_diff_by_file(diff_text: str, kind_label: str) -> list[dict]:
 
 def _capture_task_diff_bundle(ws: Path, initial_dirty: list[str]) -> dict:
     """Capture staged + unstaged + newly untracked net changes with -U6 function-aware context."""
-    initial_set = set(initial_dirty or [])
-    rc_s, porcelain = _run_git(ws, ["status", "--porcelain"])
+    initial_list = list(initial_dirty or [])
+    rc_s, porcelain = _run_git(ws, ["status", "--porcelain", "-uall"])
     rc_b, branch = _run_git(ws, ["rev-parse", "--abbrev-ref", "HEAD"])
     status_lines = [
         line for line in porcelain.splitlines()
-        if line.strip() and not _is_ignored_git_path(line[3:].strip().strip('"'))
+        if _extract_porcelain_entry_paths(line)
     ] if rc_s == 0 else []
     all_paths = _parse_porcelain_paths(porcelain) if rc_s == 0 else []
-    task_paths = [p for p in all_paths if p not in initial_set]
+    task_paths = [p for p in all_paths if not _is_initial_dirty(p, initial_list)]
 
     rc_us, unstaged_stat = _run_git(ws, ["diff", "--stat", "--", ".", ":(exclude).handoff"])
     rc_cs, staged_stat = _run_git(ws, ["diff", "--cached", "--stat", "--", ".", ":(exclude).handoff"])
     rc_ut, untracked_raw = _run_git(ws, ["ls-files", "--others", "--exclude-standard"])
     untracked = [
         f for f in untracked_raw.splitlines()
-        if f.strip() and not _is_ignored_git_path(f) and f not in initial_set
+        if f.strip() and not _is_ignored_git_path(f) and not _is_initial_dirty(f, initial_list)
     ] if rc_ut == 0 else []
 
     patch_parts: list[str] = []
@@ -1284,7 +1501,27 @@ requirement = str(args.get("requirement") or "").strip()
 task_id = str(args.get("task_id") or "").strip()
 plan_path = str(args.get("plan_handoff_path") or args.get("plan_path") or "").strip()
 skip_impl = bool(args.get("skip_impl", False))
-skip_plan = bool(args.get("skip_plan", False)) or skip_impl
+raw_p2_fix_items = args.get("p2_fix_items")
+if isinstance(raw_p2_fix_items, (str, int)) and not isinstance(raw_p2_fix_items, bool):
+    p2_fix_items = [raw_p2_fix_items]
+elif isinstance(raw_p2_fix_items, list):
+    p2_fix_items = list(raw_p2_fix_items)
+else:
+    p2_fix_items = []
+p2_fix_all = bool(args.get("p2_fix_all", False))
+p2_fix_mode = p2_fix_all or bool(p2_fix_items)
+closeout_only = bool(args.get("closeout_only", False))
+auto_commit = bool(args.get("auto_commit", True))
+auto_push = bool(args.get("auto_push", True))
+auto_cleanup = bool(args.get("auto_cleanup", True))
+commit_model_override = str(args.get("commit_model") or "").strip()
+
+if closeout_only and p2_fix_mode:
+    raise ValueError("Cannot combine closeout_only=True with p2_fix_all/p2_fix_items.")
+if p2_fix_mode and skip_impl:
+    raise ValueError("Cannot combine skip_impl=True with p2_fix_all/p2_fix_items.")
+
+skip_plan = bool(args.get("skip_plan", False)) or skip_impl or p2_fix_mode or closeout_only
 max_rounds = int(args.get("max_rounds", 3))
 max_gate_retries = int(args.get("max_gate_retries", 2))
 run_local_gate = bool(args.get("run_local_gate", True))
@@ -1334,13 +1571,13 @@ elif plan_path:
 if skip_plan:
     if not task_id:
         raise ValueError(
-            "skip_plan=True requires an initialized workflow task_id (call init_workflow + "
-            "save_plan_handoff first, or pass args['task_id'] for an existing .handoff/<task-id>/)."
+            "skip_plan=True (or p2_fix/closeout_only) requires an initialized workflow task_id "
+            "(call init_workflow + save_plan_handoff first, or pass args['task_id'] for an existing .handoff/<task-id>/)."
         )
     state_file = workspace_root / ".handoff" / task_id / "state.json"
     if not state_file.exists():
         raise FileNotFoundError(f"Workflow state not found for task_id={task_id!r}: {state_file}")
-    if not plan_path:
+    if not closeout_only and not plan_path:
         raise ValueError(
             f"skip_plan=True requires an existing plan file for task_id={task_id!r} "
             "(expected .handoff/<task-id>/01-plan-handoff.md or args['plan_handoff_path'])."
@@ -1398,7 +1635,13 @@ else:
     }
 
 models = _resolve_tier_models(tier, profile, args)
+if closeout_only and isinstance(state.get("model_display_names"), dict):
+    merged_models = dict(models)
+    merged_models.update({k: str(v) for k, v in state["model_display_names"].items() if v})
+    merged_models.update(_extract_model_overrides(args))
+    models = merged_models
 wf_models = _resolve_workflow_models(models)
+commit_model = commit_model_override or models.get("committer", "Gemini Helium (Low)")
 state["tier"] = tier
 state["profile"] = profile
 state["blocking_policy"] = blocking_policy
@@ -1417,12 +1660,35 @@ state["context_policy"] = {
     "inline_diff_max_bytes": inline_diff_max_bytes,
     "local_gate_timeout_seconds": local_gate_timeout_seconds,
 }
+
+# Validate mode-specific preconditions before running any agents
+selected_p2_items: list[str] = []
+if closeout_only and str(state.get("status") or "").upper() != "APPROVED":
+    raise ValueError(
+        f"closeout_only=True requires task status APPROVED, got {state.get('status')!r} for task_id={task_id!r}."
+    )
+if p2_fix_mode:
+    if str(state.get("status") or "").upper() != "APPROVED":
+        raise ValueError(
+            f"p2_fix_mode requires task status APPROVED, got {state.get('status')!r} for task_id={task_id!r}."
+        )
+    last_rev = state.get("last_review") or {}
+    p0_cnt = int(last_rev.get("p0_count") if last_rev.get("p0_count") is not None else len(last_rev.get("p0_issues") or []))
+    p1_cnt = int(last_rev.get("p1_count") if last_rev.get("p1_count") is not None else len(last_rev.get("p1_issues") or []))
+    if p0_cnt != 0 or p1_cnt != 0 or last_rev.get("p0_issues") or last_rev.get("p1_issues"):
+        raise ValueError(
+            f"p2_fix_mode requires P0=0 and P1=0 in latest review, got P0={p0_cnt}, P1={p1_cnt} for task_id={task_id!r}."
+        )
+    avail_p2 = list(last_rev.get("p2_issues") or [])
+    selected_p2_items = _resolve_selected_p2_issues(avail_p2, p2_fix_all, p2_fix_items)
+
 _persist_state(workspace_root, task_id, state)
 
 log(
     f"[Pre-Flight] task_id={task_id} tier={tier} profile={profile} policy={blocking_policy} "
-    f"models(plan={models['planner']}, work={models['implementer']}, rev={models['reviewer']}) "
-    f"agent_type=self skip_plan={skip_plan} skip_impl={skip_impl} standards={standards_files}"
+    f"models(plan={models['planner']}, work={models['implementer']}, rev={models['reviewer']}, commit={commit_model}) "
+    f"agent_type=self skip_plan={skip_plan} skip_impl={skip_impl} p2_fix={p2_fix_mode} closeout_only={closeout_only} "
+    f"standards={standards_files}"
     + (f" build_env=detected" if build_env_hint else "")
 )
 
@@ -1530,12 +1796,297 @@ SURGEON_SCHEMA = {
     },
 }
 
+COMMIT_MSG_SCHEMA = {
+    "type": "object",
+    "required": ["commit_type", "subject"],
+    "properties": {
+        "commit_type": {"type": "string", "enum": list(COMMIT_TYPES)},
+        "scope": {"type": "string"},
+        "subject": {"type": "string"},
+        "body": {"type": "string"},
+    },
+}
+
+
+async def _execute_phase6_closeout(impl_summary_text: str) -> dict:
+    """Phase 6: ultra-lean 1-shot commit message + 0-token safe stage/commit/push/cleanup."""
+    phase(f"6. Ultra-Lean Closeout ({commit_model} + 0-Token Safe Git)")
+    initial_dirty = git_baseline.get("initial_dirty_files") or []
+    is_git_repo = bool(git_baseline.get("is_git_repo", False))
+    if not is_git_repo:
+        rc_gw, _, _ = _run_git_raw(workspace_root, ["rev-parse", "--is-inside-work-tree"])
+        is_git_repo = rc_gw == 0
+
+    if not is_git_repo:
+        clean_info = _cleanup_task_handoff(workspace_root, task_id) if auto_cleanup else {"cleaned": False}
+        res = {
+            "status": "NON_GIT_CLEANED" if auto_cleanup else "NON_GIT_SKIPPED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_NON_GIT",
+            "cleaned": bool(clean_info.get("cleaned", False)),
+            "updated_at": _utc_now(),
+        }
+        if not auto_cleanup:
+            state["closeout"] = res
+            _persist_state(workspace_root, task_id, state)
+        return res
+
+    diff_bundle_c = _capture_task_diff_bundle(workspace_root, initial_dirty)
+    task_files = list(diff_bundle_c.get("changed_files") or [])
+    untracked_files = list(diff_bundle_c.get("untracked_files") or [])
+
+    if not task_files:
+        clean_info = _cleanup_task_handoff(workspace_root, task_id) if auto_cleanup else {"cleaned": False}
+        res = {
+            "status": "NO_CHANGES_CLEANED" if auto_cleanup else "NO_CHANGES_SKIPPED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_NO_CHANGES",
+            "cleaned": bool(clean_info.get("cleaned", False)),
+            "updated_at": _utc_now(),
+        }
+        if not auto_cleanup:
+            state["closeout"] = res
+            _persist_state(workspace_root, task_id, state)
+        return res
+
+    # Secret file guard over both porcelain task_files and expanded untracked_files
+    secret_hits = sorted({f for f in [*task_files, *untracked_files] if _is_secret_file_path(f)})
+    if secret_hits:
+        res = {
+            "status": "BLOCKED_SECRET_FILE",
+            "secret_files": secret_hits,
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_BLOCKED",
+            "cleaned": False,
+            "error": f"Refusing to commit potential secret file(s): {', '.join(secret_hits)}",
+            "updated_at": _utc_now(),
+        }
+        state["closeout"] = res
+        _persist_state(workspace_root, task_id, state)
+        log(f"[Closeout BLOCKED] Secret file(s) detected: {secret_hits}")
+        return res
+
+    if not auto_commit:
+        res = {
+            "status": "COMMIT_SKIPPED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_DISABLED",
+            "cleaned": False,
+            "updated_at": _utc_now(),
+        }
+        state["closeout"] = res
+        _persist_state(workspace_root, task_id, state)
+        log("[Closeout] auto_commit=False -> skipped commit, push, and cleanup.")
+        return res
+
+    # 1-shot tool-less committer LLM call with strict compact context
+    req_clip = (requirement or task_id)[:400]
+    impl_clip = (impl_summary_text or "")[:600]
+    stat_clip = (diff_bundle_c.get("diff_stat") or diff_bundle_c.get("status") or "")[:1500]
+    patch_clip = (diff_bundle_c.get("full_patch") or "")[:6000]
+    commit_prompt = f"""你是极省模型的 Git 提交信息生成器。
+严格规则：
+1. **禁止调用任何工具**，直接依据下方紧凑上下文输出符合 Schema 的 JSON。
+2. 遵循 Conventional Commits：`commit_type` 仅选允许枚举；`subject`（≤72 字符）与可选 `body` **强制使用中文**。
+3. **不要**包含 `AI-Coding` / `AI-Agent` / `AI-Model` 标签（将由引擎确定性拼装）。
+
+需求摘要：
+{req_clip}
+
+实施摘要：
+{impl_clip}
+
+变更文件：
+{task_files}
+
+Diff 统计：
+{stat_clip}
+
+核心 Patch（截断）：
+```diff
+{patch_clip}
+```"""
+
+    commit_data = None
+    t_cm = time.monotonic()
+    cm_handle = None
+    used_commit_model = commit_model
+    try:
+        cm_handle = agent(
+            commit_prompt,
+            schema=COMMIT_MSG_SCHEMA,
+            role=f"Committer ({commit_model})",
+            type_name="self",
+            workspace="inherit",
+            model=commit_model,
+        )
+        commit_data = await cm_handle
+    except Exception as exc:
+        err_low = str(exc).lower()
+        fallback_cm = _resolve_model_fallback(commit_model)
+        if fallback_cm and fallback_cm != commit_model and any(k in err_low for k in ("model", "invalid", "unsupported", "entitlement", "quota")):
+            try:
+                log(f"[Committer Fallback] {commit_model} -> {fallback_cm} ({exc})")
+                used_commit_model = fallback_cm
+                cm_handle = agent(
+                    commit_prompt,
+                    schema=COMMIT_MSG_SCHEMA,
+                    role=f"Committer ({fallback_cm})",
+                    type_name="self",
+                    workspace="inherit",
+                    model=fallback_cm,
+                )
+                commit_data = await cm_handle
+            except Exception as exc2:
+                log(f"[Committer Fallback Failed] using 0-token template: {exc2}")
+        else:
+            log(f"[Committer LLM Failed] using 0-token template: {exc}")
+
+    if cm_handle is not None:
+        _record_session_id(state.setdefault("sessions", {}), "committer_session_id", cm_handle, multi=False)
+        phase_metrics["committer"] = _format_usage_metrics(_read_agent_tokens(cm_handle), time.monotonic() - t_cm)
+
+    if not isinstance(commit_data, dict) or not str(commit_data.get("subject") or "").strip():
+        commit_data = _build_commit_message_fallback(requirement, task_files, task_id)
+        log("[Closeout] used 0-token Conventional Commit fallback template")
+
+    commit_msg = _assemble_commit_message(commit_data, models.get("implementer", "Gemini Helium (High)"))
+
+    # Detect unrelated pre-staged files BEFORE staging task_files
+    rc_cached, cached_out, _ = _run_git_raw(workspace_root, ["diff", "--cached", "--name-only"])
+    cached_files = [line.strip() for line in cached_out.splitlines() if line.strip()] if rc_cached == 0 else []
+    unrelated_staged = [f for f in cached_files if not _path_in_task_files(f, task_files)]
+
+    # Safe stage (handles additions, modifications, deletions, and already-staged git mv/git rm sources)
+    rc_idx, idx_out, _ = _run_git_raw(workspace_root, ["ls-files"])
+    index_files = {line.strip() for line in idx_out.splitlines() if line.strip()} if rc_idx == 0 else set()
+    stageable_files = [
+        p for p in task_files
+        if (workspace_root / p).exists() or (workspace_root / p).is_symlink() or p in index_files
+    ] if rc_idx == 0 else task_files
+    if stageable_files:
+        rc_add, add_out, add_err = _run_git_raw(workspace_root, ["add", "-A", "--", *stageable_files], timeout=30)
+    else:
+        rc_add, add_out, add_err = 0, "", ""
+    if rc_add != 0:
+        err_msg = (add_err or add_out).strip()[:2000]
+        res = {
+            "status": "COMMIT_FAILED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_COMMIT_FAILED",
+            "cleaned": False,
+            "error": f"git add failed: {err_msg}",
+            "commit_message": commit_msg,
+            "commit_model": used_commit_model,
+            "updated_at": _utc_now(),
+        }
+        state["closeout"] = res
+        _persist_state(workspace_root, task_id, state)
+        log(f"[Closeout COMMIT_FAILED] git add failed: {err_msg}")
+        return res
+
+    # Safe commit (no --no-verify, no --amend, no git config edits)
+    commit_cmd = ["commit", "--only", "-m", commit_msg, "--", *task_files] if unrelated_staged else ["commit", "-m", commit_msg]
+    rc_cm, cm_out, cm_err = _run_git_raw(workspace_root, commit_cmd, timeout=60)
+    if rc_cm != 0:
+        err_msg = (cm_err or cm_out).strip()[:2000]
+        res = {
+            "status": "COMMIT_FAILED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_COMMIT_FAILED",
+            "cleaned": False,
+            "error": f"git commit failed: {err_msg}",
+            "commit_message": commit_msg,
+            "commit_model": used_commit_model,
+            "updated_at": _utc_now(),
+        }
+        state["closeout"] = res
+        _persist_state(workspace_root, task_id, state)
+        log(f"[Closeout COMMIT_FAILED] {err_msg}")
+        return res
+
+    rc_sha, sha_out, _ = _run_git_raw(workspace_root, ["rev-parse", "--short", "HEAD"])
+    commit_sha = sha_out.strip() if rc_sha == 0 else ""
+    log(f"[Closeout COMMITTED] sha={commit_sha} only_mode={bool(unrelated_staged)} files={len(task_files)}")
+
+    # Safe push (no --force, no --force-with-lease)
+    push_status = "SKIPPED_DISABLED"
+    push_error = ""
+    if auto_push:
+        rc_rem, rem_out, _ = _run_git_raw(workspace_root, ["remote"])
+        remotes = [r.strip() for r in rem_out.splitlines() if r.strip()] if rc_rem == 0 else []
+        if not remotes:
+            push_status = "SKIPPED_NO_REMOTE"
+        else:
+            rc_up, up_out, _ = _run_git_raw(workspace_root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+            if rc_up == 0 and up_out.strip():
+                push_cmd = ["push"]
+            else:
+                rc_br, br_out, _ = _run_git_raw(workspace_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+                cur_branch = br_out.strip() if rc_br == 0 else ""
+                if not cur_branch or cur_branch == "HEAD":
+                    push_cmd = []
+                    push_status = "PUSH_FAILED"
+                    push_error = "Detached HEAD: cannot push without branch name"
+                else:
+                    target_remote = "origin" if "origin" in remotes else remotes[0]
+                    push_cmd = ["push", "-u", target_remote, cur_branch]
+            if push_cmd:
+                rc_p, p_out, p_err = _run_git_raw(workspace_root, push_cmd, timeout=60)
+                if rc_p == 0:
+                    push_status = "PUSHED"
+                else:
+                    push_status = "PUSH_FAILED"
+                    push_error = (p_err or p_out).strip()[:2000]
+        log(f"[Closeout PUSH] status={push_status}" + (f" error={push_error}" if push_error else ""))
+
+    # Cleanup ONLY after git commit succeeded
+    clean_info = _cleanup_task_handoff(workspace_root, task_id) if auto_cleanup else {"cleaned": False}
+    final_status = "PUSH_FAILED" if push_status == "PUSH_FAILED" else "COMPLETED"
+    res = {
+        "status": final_status,
+        "committed": True,
+        "commit_sha": commit_sha,
+        "commit_message": commit_msg,
+        "commit_model": used_commit_model,
+        "push_status": push_status,
+        "push_error": push_error,
+        "cleaned": bool(clean_info.get("cleaned", False)),
+        "cleanup_detail": clean_info,
+        "committed_files": task_files,
+        "updated_at": _utc_now(),
+    }
+    if not auto_cleanup:
+        state["closeout"] = res
+        _persist_state(workspace_root, task_id, state)
+    return res
+
 # ---------------------------------------------------------------------------
 # 3. Phase 1: Tiered Planning (+ L-tier Scout & Critique) or Reuse Existing Plan
 # ---------------------------------------------------------------------------
 enable_plan_critique = bool(args.get("enable_plan_critique", tier == "L" and profile in ("balanced", "quality")))
 
-if skip_plan:
+if closeout_only:
+    phase("1-5. Skip Planning, Impl & Review (closeout_only=True)")
+    plan_markdown = ""
+    if plan_path:
+        rp = Path(plan_path) if Path(plan_path).is_absolute() else (workspace_root / plan_path)
+        if rp.exists():
+            plan_markdown = rp.read_text(encoding="utf-8")
+    static_plan_text = _strip_volatile_plan_headers(plan_markdown)
+    plan_contract = state.get("plan_contract") or {}
+    planned_files = plan_contract.get("planned_files") or []
+    fast_verify_cmds = plan_contract.get("fast_verify_commands") or []
+    full_verify_cmds = plan_contract.get("full_verify_commands") or plan_contract.get("verify_commands") or fast_verify_cmds
+    parallel_groups = plan_contract.get("parallel_groups") or []
+    log(f"[Closeout Only] task_id={task_id} status={state.get('status')} -> jumping directly to Phase 6 Closeout")
+elif skip_plan:
     phase("1. Reuse Existing Plan Handoff (Planner Skipped)")
     resolved_plan_file = Path(plan_path) if Path(plan_path).is_absolute() else (workspace_root / plan_path)
     plan_markdown = resolved_plan_file.read_text(encoding="utf-8")
@@ -1712,7 +2263,7 @@ else:
         f"planned_files={len(plan_contract['planned_files'])} warnings={len(plan_contract['warnings'])}"
     )
 
-static_plan_text = _strip_volatile_plan_headers(plan_markdown)
+static_plan_text = _strip_volatile_plan_headers(plan_markdown) if not closeout_only else static_plan_text
 plan_contract = state.get("plan_contract") or {}
 planned_files = plan_contract.get("planned_files") or []
 fast_verify_cmds = plan_contract.get("fast_verify_commands") or []
@@ -1720,7 +2271,7 @@ full_verify_cmds = plan_contract.get("full_verify_commands") or plan_contract.ge
 parallel_groups = plan_contract.get("parallel_groups") or []
 
 # ---------------------------------------------------------------------------
-# 4. Phase 2-3: Cache-Locked Work Agent Implementation (+ Optional L-tier Parallel Groups)
+# 4. Phase 2-3: Cache-Locked Work Agent Implementation (+ Optional L-tier Parallel Groups / P2 Fix)
 # ---------------------------------------------------------------------------
 work_session = ManagedSession(
     role_base=f"Work Agent ({models['implementer']})",
@@ -1731,12 +2282,43 @@ work_session = ManagedSession(
     display_model=models["implementer"],
 )
 
-parallel_notes = ""
-if not skip_impl and tier == "L" and len(parallel_groups) >= 2:
-    phase(f"2a. Disjoint Sub-Module Parallel Implementation ({models['implementer']} x{len(parallel_groups)})")
+start_round = 1
+if p2_fix_mode:
+    start_round = int((state.get("last_review") or {}).get("round") or state.get("round") or 1) + 1
+loop_end_round = start_round + max_rounds - 1
+if p2_fix_mode:
+    state["max_rounds"] = loop_end_round
+    _persist_state(workspace_root, task_id, state)
 
-    def _build_group_prompt(grp: dict) -> str:
-        return f"""## 仓库既有规范基线（静态前缀）
+single_reviewer = None
+standards_reviewer = None
+spec_reviewer = None
+review_mode = ""
+prev_patch_text = ""
+prev_changed_files: set[str] = set()
+prev_standards_passed = False
+prev_spec_passed = False
+prev_p0_keys: set[str] = set()
+final_review = state.get("last_review") if closeout_only else None
+impl_res = {"summary": ""}
+diff_bundle: dict = {}
+gate_res: dict = {"passed": True, "warnings": [], "out_of_plan_files": []}
+impl_handoff_rel = ""
+closeout_result: dict = {
+    "status": "SKIPPED",
+    "committed": False,
+    "commit_sha": "",
+    "push_status": "SKIPPED",
+    "cleaned": False,
+}
+
+if not closeout_only:
+    parallel_notes = ""
+    if not skip_impl and not p2_fix_mode and tier == "L" and len(parallel_groups) >= 2:
+        phase(f"2a. Disjoint Sub-Module Parallel Implementation ({models['implementer']} x{len(parallel_groups)})")
+
+        def _build_group_prompt(grp: dict) -> str:
+            return f"""## 仓库既有规范基线（静态前缀）
 {standards_excerpt}
 
 ## 完整技术规划（Plan Handoff）
@@ -1753,70 +2335,95 @@ if not skip_impl and tier == "L" and len(parallel_groups) >= 2:
 2. 运行本分组快速验证命令（如有：{fast_verify_cmds}），结束前用 `manage_task(Action="kill")` 清理所有残留后台任务。
 3. 返回精简实施摘要（无需手动调用 MCP 落盘）。"""
 
-    grp_handles = [
-        agent(
-            _build_group_prompt(g),
-            schema=IMPL_SCHEMA,
-            role=f"Parallel Worker:{g['name']} ({models['implementer']})",
-            type_name="self",
-            workspace="inherit",
-            model=models["implementer"],
-        )
-        for g in parallel_groups
-    ]
-    t_par = time.monotonic()
-    grp_results = await parallel(grp_handles, lambda h: h)
-    par_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
-    for gh in grp_handles:
-        _record_session_id(state["sessions"], "parallel_worker_session_ids", gh, multi=True)
-        gu = _read_agent_tokens(gh)
-        if gu:
-            for k in par_usage:
-                par_usage[k] += gu[k]
-    phase_metrics["parallel_impl"] = _format_usage_metrics(par_usage, time.monotonic() - t_par)
-    parallel_notes = "\n".join(f"- `{g['name']}`: {r['summary']} (tests_passed={r['tests_passed']})" for g, r in zip(parallel_groups, grp_results))
-    log(f"[Parallel Impl] completed {len(grp_results)} disjoint sub-module groups")
+        grp_handles = [
+            agent(
+                _build_group_prompt(g),
+                schema=IMPL_SCHEMA,
+                role=f"Parallel Worker:{g['name']} ({models['implementer']})",
+                type_name="self",
+                workspace="inherit",
+                model=models["implementer"],
+            )
+            for g in parallel_groups
+        ]
+        t_par = time.monotonic()
+        grp_results = await parallel(grp_handles, lambda h: h)
+        par_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        for gh in grp_handles:
+            _record_session_id(state["sessions"], "parallel_worker_session_ids", gh, multi=True)
+            gu = _read_agent_tokens(gh)
+            if gu:
+                for k in par_usage:
+                    par_usage[k] += gu[k]
+        phase_metrics["parallel_impl"] = _format_usage_metrics(par_usage, time.monotonic() - t_par)
+        parallel_notes = "\n".join(f"- `{g['name']}`: {r['summary']} (tests_passed={r['tests_passed']})" for g, r in zip(parallel_groups, grp_results))
+        log(f"[Parallel Impl] completed {len(grp_results)} disjoint sub-module groups")
 
-work_build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
-work_static_prefix = f"""## 仓库既有编码与工程规范（静态基线，编码必须严格遵循）
+    work_build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
+    work_static_prefix = f"""## 仓库既有编码与工程规范（静态基线，编码必须严格遵循）
 {standards_excerpt}{work_build_env_block}
 
 ## 技术规划文档（`{plan_path}`）
 {static_plan_text}"""
 
-if run_local_gate and fast_verify_cmds:
-    verify_instruction_r1 = (
-        f"开发循环及提交前仅需跑通快速定向验证命令：`{fast_verify_cmds}`；"
-        f"**无需重复运行耗时的全量门禁命令**（Phase 3.5 本地确定性门禁将在你返回后自动统一执行一次全量校验，失败则 0 Review Token 打回）。"
-    )
-    verify_instruction_fix = (
-        f"仅需跑通快速定向校验 `{fast_verify_cmds}` 确认修复生效，**无需重复跑全量门禁**（Phase 3.5 会自动统一执行）。"
-    )
-else:
-    verify_instruction_r1 = (
-        f"迭代开发期优先运行快速定向命令：`{fast_verify_cmds or ['(按规划测试命令)']}`；"
-        f"准备提交前必须跑通全量校验命令：`{full_verify_cmds or ['(按规划测试命令)']}`。"
-    )
-    verify_instruction_fix = (
-        f"先跑快速定向校验 `{fast_verify_cmds or ['(受影响单测)']}`，确认通过后再跑全量校验 `{full_verify_cmds or ['(全量校验)']}`。"
-    )
+    if run_local_gate and fast_verify_cmds:
+        verify_instruction_r1 = (
+            f"开发循环及提交前仅需跑通快速定向验证命令：`{fast_verify_cmds}`；"
+            f"**无需重复运行耗时的全量门禁命令**（Phase 3.5 本地确定性门禁将在你返回后自动统一执行一次全量校验，失败则 0 Review Token 打回）。"
+        )
+        verify_instruction_fix = (
+            f"仅需跑通快速定向校验 `{fast_verify_cmds}` 确认修复生效，**无需重复跑全量门禁**（Phase 3.5 会自动统一执行）。"
+        )
+    else:
+        verify_instruction_r1 = (
+            f"迭代开发期优先运行快速定向命令：`{fast_verify_cmds or ['(按规划测试命令)']}`；"
+            f"准备提交前必须跑通全量校验命令：`{full_verify_cmds or ['(按规划测试命令)']}`。"
+        )
+        verify_instruction_fix = (
+            f"先跑快速定向校验 `{fast_verify_cmds or ['(受影响单测)']}`，确认通过后再跑全量校验 `{full_verify_cmds or ['(全量校验)']}`。"
+        )
 
-if skip_impl:
-    phase("2-3. Skip Initial Work Agent Implementation (Resume at Phase 3.5 Local Gate)")
-    existing_impl_r1 = task_dir / "02-impl-handoff-r1.md"
-    reused_md = existing_impl_r1.read_text(encoding="utf-8").strip() if existing_impl_r1.exists() else (
-        "断点续跑（`skip_impl=True`）：直接沿用当前工作区已完成的业务代码与单测改动，进入 Phase 3.5 本地确定性门禁与双轴评审。"
-    )
-    impl_res = {
-        "round": 1,
-        "tests_passed": True,
-        "impl_markdown": reused_md,
-        "summary": "Resumed at Phase 3.5 with existing workspace implementation (skip_impl=True).",
-    }
-    log(f"[Impl Skipped] task_id={task_id} -> jumping directly to Phase 3.5 Local Gate & Review")
-else:
-    phase(f"2-3. Work Agent Implement & Local Verify ({models['implementer']} · Round 1)")
-    impl_r1_prompt = f"""{work_static_prefix}
+    if p2_fix_mode:
+        prev_diff_bundle = _capture_task_diff_bundle(workspace_root, git_baseline.get("initial_dirty_files") or [])
+        prev_patch_file = task_dir / "diffs" / f"r{start_round - 1}.patch"
+        if prev_patch_file.exists():
+            prev_patch_text = prev_patch_file.read_text(encoding="utf-8", errors="replace").strip()
+        prev_changed_files = set((state.get("last_impl") or {}).get("changed_files") or prev_diff_bundle.get("changed_files") or [])
+        selected_p2_bullets = "\n".join(f"- P2-{i}: {item}" for i, item in enumerate(selected_p2_items, start=1))
+        phase(f"2-3. Work Agent P2 Fix Continuation ({models['implementer']} · Round {start_round})")
+        p2_fix_prompt = f"""{work_static_prefix}
+
+## 当前仓库净变更概览（保留原 git_baseline）
+{prev_diff_bundle.get("diff_stat") or prev_diff_bundle.get("status") or "(clean)"}
+
+---
+你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，**P2 顺手修复续跑 Round {start_round}**）：
+用户已选定顺手修复以下 P2 建议项：
+{selected_p2_bullets}
+
+要求：
+1. **严格仅修复上述选定的 P2 项**，不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
+2. {verify_instruction_fix}
+3. 结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`。
+4. 返回 JSON 结构结果（`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`）。"""
+        impl_res, _ = await work_session.run_turn(p2_fix_prompt, p2_fix_prompt, IMPL_SCHEMA, f"P2 Fix R{start_round}")
+        log(f"[P2 Fix Started] task_id={task_id} start_round={start_round} selected_count={len(selected_p2_items)}")
+    elif skip_impl:
+        phase("2-3. Skip Initial Work Agent Implementation (Resume at Phase 3.5 Local Gate)")
+        existing_impl_r1 = task_dir / "02-impl-handoff-r1.md"
+        reused_md = existing_impl_r1.read_text(encoding="utf-8").strip() if existing_impl_r1.exists() else (
+            "断点续跑（`skip_impl=True`）：直接沿用当前工作区已完成的业务代码与单测改动，进入 Phase 3.5 本地确定性门禁与双轴评审。"
+        )
+        impl_res = {
+            "round": 1,
+            "tests_passed": True,
+            "impl_markdown": reused_md,
+            "summary": "Resumed at Phase 3.5 with existing workspace implementation (skip_impl=True).",
+        }
+        log(f"[Impl Skipped] task_id={task_id} -> jumping directly to Phase 3.5 Local Gate & Review")
+    else:
+        phase(f"2-3. Work Agent Implement & Local Verify ({models['implementer']} · Round 1)")
+        impl_r1_prompt = f"""{work_static_prefix}
 {f'''
 ## 并行子模块已完成进展（请完成集成联调与全量验证）
 {parallel_notes}''' if parallel_notes else ''}
@@ -1828,7 +2435,7 @@ else:
 3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（`round=1`、`tests_passed`、`impl_markdown`、`summary`）。"""
 
-    impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, IMPL_SCHEMA, "Implement R1")
+        impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, IMPL_SCHEMA, "Implement R1")
 
 
 async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict) -> tuple[dict, dict, dict, str]:
@@ -1961,21 +2568,12 @@ async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict)
         latest_impl, _ = await work_session.run_turn(warm_gate_fix, cold_gate_fix, IMPL_SCHEMA, f"LocalGateFix R{round_num}.{consecutive_gate_fails}")
 
 
-impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(1, impl_res)
+if not closeout_only:
+    impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(start_round, impl_res)
 
 # ---------------------------------------------------------------------------
 # 5. Phase 4 & 5: Cache-First Dual-Axis Review + 0-Token Gatekeeper + Fix Loop
 # ---------------------------------------------------------------------------
-single_reviewer = None
-standards_reviewer = None
-spec_reviewer = None
-review_mode = ""
-prev_patch_text = ""
-prev_changed_files: set[str] = set()
-prev_standards_passed = False
-prev_spec_passed = False
-prev_p0_keys: set[str] = set()
-final_review = None
 
 
 def _build_diff_context_block(bundle: dict, patch_rel: str) -> str:
@@ -2036,7 +2634,28 @@ def _build_diff_context_block(bundle: dict, patch_rel: str) -> str:
 ```"""
 
 
-def _build_standards_tail(round_num: int, is_recheck: bool, prev_blocking: list[str], inc_diff: str) -> str:
+def _build_standards_tail(
+    round_num: int,
+    is_recheck: bool,
+    prev_blocking: list[str],
+    inc_diff: str,
+    p2_recheck_items: list[str] | None = None,
+) -> str:
+    if p2_recheck_items:
+        p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
+        return f"""---
+### 复审任务指令（Standards 轴 · Round {round_num} · P2 顺手修复严格范围锁定）
+本轮为 **P2 顺手修复续跑双轴复审**，严格遵守 **P2 严格范围锁定**：
+- **本轮用户选修的 P2 项（必核验）**:
+{p2_bullets}
+- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
+```diff
+{inc_diff}
+```
+要求：
+1. 核心核验：① 上述选修 P2 项是否已彻底修复（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否引入新的 P0/P1 规范或逻辑回归（直读被修改函数完整上下文）。
+2. **严格范围锁定**：严禁对未改动的老代码或用户未选修的其余 P2 项开新 P1，严禁发散新的主观 P2 建议。
+3. 返回 JSON（`axis="standards"`）。"""
     if not is_recheck:
         return f"""---
 ### 评审任务指令（Standards 轴 · 代码规范与工程质量）
@@ -2061,8 +2680,31 @@ def _build_standards_tail(round_num: int, is_recheck: bool, prev_blocking: list[
 3. 返回 JSON（`axis="standards"`）。"""
 
 
-def _build_spec_tail(round_num: int, is_recheck: bool, prev_blocking: list[str], inc_diff: str, oop_files: list[str]) -> str:
+def _build_spec_tail(
+    round_num: int,
+    is_recheck: bool,
+    prev_blocking: list[str],
+    inc_diff: str,
+    oop_files: list[str],
+    p2_recheck_items: list[str] | None = None,
+) -> str:
     oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
+    if p2_recheck_items:
+        p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
+        return f"""---
+### 复审任务指令（Spec 轴 · Round {round_num} · P2 顺手修复严格范围锁定）
+本轮为 **P2 顺手修复续跑双轴复审**（**严禁被 Standards 轴掩盖**），严格遵守 **P2 严格范围锁定**：
+{oop_line}
+- **本轮用户选修的 P2 项（必核验）**:
+{p2_bullets}
+- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
+```diff
+{inc_diff}
+```
+要求：
+1. 核心核验：① 上述选修 P2 项是否彻底按要求落实（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否破坏既有 `AC-*` 或引入范围蔓延。
+2. **严格范围锁定**：严禁对未改动的老代码或用户未选修的其余 P2 项开新 P1，严禁发散新的主观 P2 建议。
+3. 返回 JSON（`axis="spec"`）。"""
     if not is_recheck:
         return f"""---
 ### 评审任务指令（Spec 轴 · 需求与规划规格对齐）
@@ -2090,7 +2732,7 @@ def _build_spec_tail(round_num: int, is_recheck: bool, prev_blocking: list[str],
 3. 返回 JSON（`axis="spec"`）。"""
 
 
-for round_num in range(1, max_rounds + 1):
+for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1)):
     # Save round diff patch deterministically
     diffs_dir = task_dir / "diffs"
     diffs_dir.mkdir(parents=True, exist_ok=True)
@@ -2119,12 +2761,14 @@ for round_num in range(1, max_rounds + 1):
 {diff_block}"""
 
     curr_changed_files = set(diff_bundle.get("changed_files") or [])
-    inc_diff = _compute_incremental_patch(prev_patch_text, curr_patch_text) if round_num >= 2 else ""
-    prev_blocking_all = [*(final_review.get("p0_issues") or []), *(final_review.get("p1_issues") or [])] if final_review else []
+    is_first_loop_round = round_num == start_round
+    is_p2_first_recheck = p2_fix_mode and is_first_loop_round
+    inc_diff = _compute_incremental_patch(prev_patch_text, curr_patch_text) if (round_num >= 2 and prev_patch_text) else ""
+    prev_blocking_all = [*(final_review.get("p0_issues") or []), *(final_review.get("p1_issues") or [])] if (final_review and not is_p2_first_recheck) else []
     oop_files = gate_res.get("out_of_plan_files") or []
 
-    # Decide Review Architecture on Round 1 by measured payload tokens + tier
-    if round_num == 1:
+    # Decide Review Architecture on first loop round by measured payload tokens + tier
+    if is_first_loop_round:
         payload_tokens = _est_tokens(shared_static_prefix)
         use_dual_sessions = force_dual_session_review or tier == "L" or payload_tokens > single_session_review_max_tokens
         if use_dual_sessions:
@@ -2161,16 +2805,17 @@ for round_num in range(1, max_rounds + 1):
 
     phase(f"4. Independent Dual-Axis Review ({review_mode} · Round {round_num})")
 
-    # Round >= 2 Axis Skip Logic: skip an axis that already PASSed if no new files were added
+    # Subsequent round Axis Skip Logic: P2 first recheck ALWAYS runs both axes; later bounce-back skips passed axes
     newly_added_files = curr_changed_files - prev_changed_files
-    run_standards = (round_num == 1) or (not prev_standards_passed) or bool(newly_added_files)
-    run_spec = (round_num == 1) or (not prev_spec_passed) or bool(newly_added_files) or bool(oop_files)
+    run_standards = is_first_loop_round or (not prev_standards_passed) or bool(newly_added_files)
+    run_spec = is_first_loop_round or (not prev_spec_passed) or bool(newly_added_files) or bool(oop_files)
+    p2_recheck_arg = selected_p2_items if is_p2_first_recheck else None
 
     if review_mode == "single-session-two-turn":
         assert single_reviewer is not None
         if run_standards:
-            std_tail = _build_standards_tail(round_num, round_num >= 2, prev_blocking_all, inc_diff)
-            std_warm = std_tail if round_num >= 2 else (shared_static_prefix + "\n\n" + std_tail)
+            std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg)
+            std_warm = std_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + std_tail)
             std_cold = shared_static_prefix + "\n\n" + std_tail
             standards_res, _ = await single_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
         else:
@@ -2186,7 +2831,7 @@ for round_num in range(1, max_rounds + 1):
             log(f"[Axis Skip R{round_num}] Standards axis inherited PASS (0 Token)")
 
         if run_spec:
-            spec_tail = _build_spec_tail(round_num, round_num >= 2, prev_blocking_all, inc_diff, oop_files)
+            spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg)
             # In single-session mode, Turn 2 reuses Turn 1's warmed prefix cache (~90% hit)!
             spec_warm = spec_tail
             spec_cold = shared_static_prefix + "\n\n" + spec_tail
@@ -2217,8 +2862,8 @@ for round_num in range(1, max_rounds + 1):
                     "markdown_report": "上一轮已 PASS，本轮未新增文件，增量跳过（0 Token）。",
                     "summary": "Inherited PASS (axis skipped on incremental re-review).",
                 }
-            std_tail = _build_standards_tail(round_num, round_num >= 2, prev_blocking_all, inc_diff)
-            std_warm = std_tail if round_num >= 2 else (shared_static_prefix + "\n\n" + std_tail)
+            std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg)
+            std_warm = std_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + std_tail)
             std_cold = shared_static_prefix + "\n\n" + std_tail
             res, _ = await standards_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
             return res
@@ -2235,8 +2880,8 @@ for round_num in range(1, max_rounds + 1):
                     "markdown_report": "上一轮已 PASS，本轮无越界或新增文件，增量跳过（0 Token）。",
                     "summary": "Inherited PASS (axis skipped on incremental re-review).",
                 }
-            spec_tail = _build_spec_tail(round_num, round_num >= 2, prev_blocking_all, inc_diff, oop_files)
-            spec_warm = spec_tail if round_num >= 2 else (shared_static_prefix + "\n\n" + spec_tail)
+            spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg)
+            spec_warm = spec_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + spec_tail)
             spec_cold = shared_static_prefix + "\n\n" + spec_tail
             res, _ = await spec_reviewer.run_turn(spec_warm, spec_cold, AXIS_REVIEW_SCHEMA, f"Spec R{round_num}")
             return res
@@ -2251,7 +2896,7 @@ for round_num in range(1, max_rounds + 1):
         ws=workspace_root,
         tid=task_id,
         round_num=round_num,
-        max_rounds_val=max_rounds,
+        max_rounds_val=loop_end_round,
         state=state,
         standards_res=standards_res,
         spec_res=spec_res,
@@ -2280,10 +2925,10 @@ for round_num in range(1, max_rounds + 1):
         log(f"[Done] Task {task_id} APPROVED with 0 blocking issues at Round {round_num} (optional P2={p2_count}).")
         break
 
-    if round_num >= max_rounds:
+    if round_num >= loop_end_round:
         log(
             f"[Escalated] Task {task_id} still has {p0_count} P0 and {p1_count} P1 issue(s) "
-            f"after {max_rounds} rounds."
+            f"after {round_num} rounds."
         )
         break
 
@@ -2296,7 +2941,7 @@ for round_num in range(1, max_rounds + 1):
     prev_p0_keys = curr_p0_keys
 
     surgeon_block = ""
-    if round_num >= 2 and (repeated_p0 or p0_count > 0):
+    if (round_num - start_round + 1) >= 2 and (repeated_p0 or p0_count > 0):
         phase(f"5a. Surgeon Escalation for Persistent P0 ({models['surgeon']} · Round {next_round})")
         surgeon_prompt = f"""你是短上下文外科手术专家（不替换主 Work Agent 缓存，只产出精确根因与最小补丁方案）。
 
@@ -2361,7 +3006,34 @@ for round_num in range(1, max_rounds + 1):
     impl_res, _ = await work_session.run_turn(warm_fix_prompt, cold_fix_prompt, IMPL_SCHEMA, f"Fix R{next_round}")
     impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(next_round, impl_res)
 
+final_review = final_review or {
+    "verdict": str(state.get("status") or ""),
+    "p0_count": 0,
+    "p1_count": 0,
+    "p2_count": 0,
+    "p2_issues": [],
+    "review_path": "",
+}
 final_p2 = list((final_review or {}).get("p2_issues") or [])
+final_verdict = str((final_review or {}).get("verdict") or "").upper()
+final_p0_cnt = int((final_review or {}).get("p0_count") or 0)
+final_p1_cnt = int((final_review or {}).get("p1_count") or 0)
+final_p2_cnt = int((final_review or {}).get("p2_count") or len(final_p2))
+
+should_auto_closeout = (
+    closeout_only
+    or (p2_fix_mode and final_verdict == "APPROVED" and final_p0_cnt == 0 and final_p1_cnt == 0)
+    or (not p2_fix_mode and final_verdict == "APPROVED" and final_p0_cnt == 0 and final_p1_cnt == 0 and final_p2_cnt == 0)
+)
+should_pause_for_p2 = (
+    not closeout_only
+    and not p2_fix_mode
+    and final_verdict == "APPROVED"
+    and final_p0_cnt == 0
+    and final_p1_cnt == 0
+    and final_p2_cnt > 0
+)
+
 rev_reboots = (
     (single_reviewer.reboots if single_reviewer else 0)
     + (standards_reviewer.reboots if standards_reviewer else 0)
@@ -2382,7 +3054,8 @@ for r_sess in (single_reviewer, standards_reviewer, spec_reviewer):
 if rev_cids:
     sessions_map["reviewer_session_ids"] = rev_cids
 
-phase_metrics["implementer"] = _format_usage_metrics(work_session.total_usage(), work_session.total_duration_seconds)
+if not closeout_only:
+    phase_metrics["implementer"] = _format_usage_metrics(work_session.total_usage(), work_session.total_duration_seconds)
 if single_reviewer is not None:
     phase_metrics["reviewer"] = _format_usage_metrics(single_reviewer.total_usage(), single_reviewer.total_duration_seconds)
 if standards_reviewer is not None:
@@ -2422,14 +3095,52 @@ state["metrics"] = {
     "workflow_total": _format_usage_metrics(wf_usage_raw, total_wf_dur) if wf_usage_raw else None,
     "phases": phase_metrics,
 }
-_persist_state(workspace_root, task_id, state)
+
+if should_auto_closeout:
+    impl_sum_for_commit = str(impl_res.get("summary") or (state.get("last_impl") or {}).get("summary") or "")
+    closeout_result = await _execute_phase6_closeout(impl_sum_for_commit)
+elif should_pause_for_p2:
+    closeout_result = {
+        "status": "AWAITING_P2_DECISION",
+        "pending_p2_count": final_p2_cnt,
+        "committed": False,
+        "commit_sha": "",
+        "push_status": "SKIPPED_AWAITING_P2",
+        "cleaned": False,
+        "updated_at": _utc_now(),
+    }
+    state["closeout"] = closeout_result
+    _persist_state(workspace_root, task_id, state)
+    log(f"[Closeout Paused] task_id={task_id} APPROVED with {final_p2_cnt} optional P2 issue(s); keeping .handoff/ for user decision.")
+else:
+    closeout_result = {
+        "status": "SKIPPED_NOT_APPROVED",
+        "committed": False,
+        "commit_sha": "",
+        "push_status": "SKIPPED",
+        "cleaned": False,
+        "updated_at": _utc_now(),
+    }
+    state["closeout"] = closeout_result
+    _persist_state(workspace_root, task_id, state)
 
 log(
-    f"FINAL_SUMMARY: task_id={task_id}, tier={tier}, profile={profile}, review_mode={review_mode}, "
-    f"verdict={final_review['verdict']}, p0_count={final_review['p0_count']}, "
-    f"p1_count={final_review['p1_count']}, p2_count={final_review['p2_count']}, "
-    f"work_reboots={work_session.reboots}, review_reboots={rev_reboots}, "
-    f"review={final_review['review_path']}{wf_usage_str}"
+    f"CLOSEOUT_RESULT: status={closeout_result['status']}, committed={closeout_result.get('committed', False)}, "
+    f"commit_sha={closeout_result.get('commit_sha', '')}, push_status={closeout_result.get('push_status', 'SKIPPED')}, "
+    f"cleaned={closeout_result.get('cleaned', False)}"
+    + (f", error={closeout_result['error']}" if closeout_result.get("error") else "")
+    + (f", push_error={closeout_result['push_error']}" if closeout_result.get("push_error") else "")
+    + (f", secret_files={closeout_result['secret_files']}" if closeout_result.get("secret_files") else "")
 )
-if final_p2:
-    log("OPTIONAL_P2_ISSUES:\n" + "\n".join(f"- {item}" for item in final_p2))
+
+log(
+    f"FINAL_SUMMARY: task_id={task_id}, tier={tier}, profile={profile}, review_mode={review_mode or 'closeout-only'}, "
+    f"verdict={final_review['verdict']}, p0_count={final_p0_cnt}, "
+    f"p1_count={final_p1_cnt}, p2_count={final_p2_cnt}, "
+    f"work_reboots={work_session.reboots}, review_reboots={rev_reboots}, "
+    f"closeout_status={closeout_result['status']}, commit_sha={closeout_result.get('commit_sha', '')}, "
+    f"push_status={closeout_result.get('push_status', 'SKIPPED')}, cleaned={closeout_result.get('cleaned', False)}, "
+    f"review={final_review.get('review_path', '')}{wf_usage_str}"
+)
+if final_p2 and not ((p2_fix_mode or closeout_only) and closeout_result.get("cleaned")):
+    log("OPTIONAL_P2_ISSUES:\n" + "\n".join(f"- P2-{idx}: {item}" for idx, item in enumerate(final_p2, start=1)))

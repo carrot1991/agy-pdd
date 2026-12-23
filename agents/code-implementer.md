@@ -33,3 +33,7 @@ inheritCustomizations: true
 1. 在温热会话中收到回退修复指令时，遵守 **Append-Only 增量原则**：**不要重复拉取全量 `01-plan-handoff.md` 或上一轮 `02-impl-handoff`**（除非处于 Checkpoint 干净重启会话）。
 2. 逐条定位并彻底修复每一项阻断问题（若附带来自 `Surgeon` 的根因诊断与修复步骤，优先按其核验并落盘；切忌敷衍绕过或注释测试；P2 默认留待任务结束后由用户决定是否修复）。
 3. 先跑 `fast_verify_commands` 验证修复，再跑 `full_verify_commands` 确认无回归，随后提交本轮修复说明与验证证据进入复审，直至阻断项清零。
+
+## 职责四：承接用户选定的 P2 顺手修复续跑交接（`p2_fix_all` / `p2_fix_items`）
+1. 当用户确认顺手修复全部或指定 P2 项时，复用原 `task_id` 与 `git_baseline`，在顺延轮次（`r<N+1>`）中**严格仅修复用户选定的 P2 列表**，不得顺手改动无关代码或未选修的其他 P2，不得破坏既有 `AC-*`。
+2. 完成快速校验后返回标准 JSON（`round`、`tests_passed`、`impl_markdown` 逐条附选定 P2 修复证据、`summary`），由引擎统一进入 Phase 3.5 本地门禁、Phase 4 范围锁定双轴复审与 Phase 6 极省自动收尾。

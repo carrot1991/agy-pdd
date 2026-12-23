@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.0.3).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.0).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -82,6 +82,9 @@ def validate_structure() -> list[str]:
         if name.startswith(forbidden):
             errors.append(f"Plugin name must not start with {forbidden!r}")
 
+    if manifest.get("version") != "2.1.0":
+        errors.append(f"Expected plugin.json version '2.1.0', got {manifest.get('version')!r}")
+
     logo = manifest.get("logo")
     if logo and not (PLUGIN_ROOT / logo).exists():
         errors.append(f"Missing logo asset: {logo}")
@@ -159,11 +162,26 @@ def validate_structure() -> list[str]:
             "_collect_build_env_hint",
             "_is_test_path",
             "skip_plan",
+            "_is_secret_file_path",
+            "_cleanup_task_handoff",
+            "_execute_phase6_closeout",
+            "_resolve_selected_p2_issues",
+            "COMMIT_MSG_SCHEMA",
+            "closeout_only",
+            "p2_fix_all",
+            "p2_fix_items",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
         if "Review Gatekeeper R" in wf_src:
             errors.append("agy_pdd_workflow.py must NOT spawn an LLM Review Gatekeeper")
+
+    mcp_path_py = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    if mcp_path_py.exists():
+        mcp_src = mcp_path_py.read_text(encoding="utf-8")
+        for mcp_tok in ("tool_cleanup_workflow", "tool_finalize_workflow", '"cleanup_workflow"', '"finalize_workflow"'):
+            if mcp_tok not in mcp_src:
+                errors.append(f"handoff_mcp_server.py missing v2.1.0 closeout token: {mcp_tok}")
 
     return errors
 
@@ -214,9 +232,11 @@ def run_mcp_and_hook_tests() -> None:
             return json.loads(resp["result"]["content"][0]["text"])
 
         init_resp = rpc(1, "initialize", {})
-        assert init_resp["result"]["serverInfo"]["version"] == "2.0.3"
+        assert init_resp["result"]["serverInfo"]["version"] == "2.1.0"
 
         # 1. Init workflow with auto tier detection (M tier balanced) + git baseline + standards discovery
+        (ws / "unrelated_staged.txt").write_text("wip before workflow\n", encoding="utf-8")
+        subprocess.run(["git", "add", "unrelated_staged.txt"], cwd=str(ws), check=True)
         wf = call_tool(2, "init_workflow", {"workspace_path": tmpdir, "requirement": "Add greeting formatting helper", "max_rounds": 3})
         assert wf["ok"] is True
         assert wf["tier"] == "M"
@@ -225,6 +245,7 @@ def run_mcp_and_hook_tests() -> None:
         assert wf["state"]["models"]["planner"] == "gemini-4-neon-medium"
         assert wf["state"]["models"]["implementer"] == "gemini-helium-high"
         assert wf["state"]["models"]["reviewer"] == "gemini-4-neon-high"
+        assert wf["state"]["models"]["committer"] == "gemini-helium-low"
         tid = wf["task_id"]
 
         # Verify S-tier economy routing & long non-L PRD stays Tier M (no false L-tier escalation)
@@ -347,6 +368,13 @@ def run_mcp_and_hook_tests() -> None:
             encoding="utf-8",
         )
 
+        # 6b. MCP finalize_workflow must reject non-APPROVED workflow and keep .handoff/ intact
+        fin_blocked = call_tool(75, "finalize_workflow", {"workspace_path": tmpdir, "task_id": tid, "auto_push": False})
+        assert fin_blocked["ok"] is False and fin_blocked["status"] == "BLOCKED_NOT_APPROVED", fin_blocked
+        assert fin_blocked["committed"] is False and fin_blocked["cleaned"] is False
+        assert (ws / ".handoff" / tid / "state.json").exists()
+        assert json.loads((ws / ".handoff" / tid / "state.json").read_text(encoding="utf-8"))["status"] == "CHANGES_REQUESTED"
+
         # 7. Approve R2 with optional P2 -> Stop hook allows completion
         r2 = call_tool(
             8,
@@ -369,6 +397,52 @@ def run_mcp_and_hook_tests() -> None:
             check=True,
         )
         assert json.loads(hook_allow.stdout) == {}
+
+        # 8. Test MCP cleanup_workflow preserves sibling workflows and clears empty .handoff/
+        other_tid = wf_s["task_id"]
+        other_dir = ws / ".handoff" / other_tid
+        assert other_dir.exists()
+        cl_long = call_tool(9, "cleanup_workflow", {"workspace_path": tmpdir, "task_id": wf_long["task_id"]})
+        assert cl_long["ok"] is True and cl_long["task_dir_removed"] is True and cl_long["handoff_root_removed"] is False
+        assert (ws / ".handoff" / tid).exists() and other_dir.exists()
+
+        # 9. Test MCP finalize_workflow: secret guard, hook failure, dirty/staged isolation, push & cleanup
+        (ws / ".env").write_text("TOKEN=should-not-commit\n", encoding="utf-8")
+        fin_secret = call_tool(10, "finalize_workflow", {"workspace_path": tmpdir, "task_id": tid, "auto_push": False})
+        assert fin_secret["ok"] is False and fin_secret["status"] == "BLOCKED_SECRET_FILE"
+        assert ".env" in fin_secret["secret_files"] and (ws / ".handoff" / tid).exists()
+        (ws / ".env").unlink()
+
+        # Allow .env.example and normal source file containing "secret"
+        (ws / ".env.example").write_text("TOKEN=replace-me\n", encoding="utf-8")
+        (ws / "secret_helper.py").write_text("def mask(v: str) -> str:\n    return '***'\n", encoding="utf-8")
+
+        # Install failing pre-commit hook -> COMMIT_FAILED must keep .handoff/
+        hook_file = ws / ".git" / "hooks" / "pre-commit"
+        hook_file.write_text("#!/bin/sh\necho 'hook blocked' >&2\nexit 1\n", encoding="utf-8")
+        hook_file.chmod(0o755)
+        fin_hook = call_tool(11, "finalize_workflow", {"workspace_path": tmpdir, "task_id": tid, "auto_push": False})
+        assert fin_hook["ok"] is False and fin_hook["status"] == "COMMIT_FAILED"
+        assert "hook blocked" in fin_hook["error"] and (ws / ".handoff" / tid).exists()
+        hook_file.unlink()
+
+        # Pre-existing unrelated staged file (already in git_baseline.initial_dirty_files) verifies `--only` isolation
+        with tempfile.TemporaryDirectory() as rem_dir:
+            subprocess.run(["git", "init", "--bare", "-q", rem_dir], check=True)
+            subprocess.run(["git", "remote", "add", "origin", rem_dir], cwd=str(ws), check=True)
+            fin_ok = call_tool(12, "finalize_workflow", {"workspace_path": tmpdir, "task_id": tid, "auto_commit": True, "auto_push": True, "auto_cleanup": True})
+            assert fin_ok["ok"] is True and fin_ok["status"] == "COMPLETED", f"Unexpected finalize result: {fin_ok}"
+            assert fin_ok["committed"] is True and fin_ok["push_status"] == "PUSHED" and fin_ok["cleaned"] is True
+            assert not (ws / ".handoff" / tid).exists()
+            assert other_dir.exists()  # sibling task untouched
+            committed_files = subprocess.run(["git", "show", "--name-only", "--pretty=format:", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.splitlines()
+            assert "app.py" in committed_files and ".env.example" in committed_files and "secret_helper.py" in committed_files
+            assert "pre_dirty.txt" not in committed_files and "unrelated_staged.txt" not in committed_files
+
+        # Clean remaining sibling task -> empty .handoff/ directory should be removed
+        cl_other = call_tool(13, "cleanup_workflow", {"workspace_path": tmpdir, "task_id": other_tid})
+        assert cl_other["ok"] is True and cl_other["handoff_root_removed"] is True
+        assert not (ws / ".handoff").exists()
 
         proc.terminate()
         proc.wait(timeout=5)
@@ -542,6 +616,7 @@ def run_workflow_m_tier_cache_tests() -> None:
         assert review_calls[0] == 3, f"Expected 3 review turns (R1 Std, R1 Spec, R2 Std; R2 Spec skipped), got {review_calls[0]}"
         assert any("[Axis Skip R2] Spec axis inherited PASS" in l for l in logs)
         assert any("APPROVED with 0 blocking issues at Round 2 (optional P2=1)" in l for l in logs)
+        assert any("status=AWAITING_P2_DECISION" in l for l in logs)
         assert (tdir / "03-review-r2.md").exists()
 
 
@@ -600,7 +675,7 @@ def run_workflow_ttl_and_watermark_tests() -> None:
                 return _turn()
 
         # Setting cache_ttl_seconds=0 forces immediate TTL expiration -> must Checkpoint Reboot!
-        _, logs = _exec_workflow({"skip_plan": True, "cache_ttl_seconds": 0, "run_local_gate": False}, ws, FakeAgent)
+        _, logs = _exec_workflow({"skip_plan": True, "cache_ttl_seconds": 0, "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, FakeAgent)
         assert len(set(work_inst_ids)) == 2, f"Expected Checkpoint Reboot on expired TTL, got work_inst_ids={work_inst_ids}"
         assert len(set(rev_inst_ids)) == 3, f"Expected Checkpoint Reboot on expired TTL for reviewer, got rev_inst_ids={rev_inst_ids}"
         assert any("work_reboots=1" in l for l in logs)
@@ -675,7 +750,7 @@ def run_workflow_l_tier_full_tests() -> None:
                 return _turn()
 
         _, logs = _exec_workflow(
-            {"requirement": "核心安全鉴权架构重构", "tier": "L", "profile": "balanced", "max_rounds": 3},
+            {"requirement": "核心安全鉴权架构重构", "tier": "L", "profile": "balanced", "max_rounds": 3, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             FakeAgent,
         )
@@ -740,7 +815,7 @@ def run_workflow_bare_auto_skip_plan_tests() -> None:
                 return _turn()
 
         # 1. Bare Args={} on READY_FOR_IMPL must auto-skip Phase 1 Planner and succeed!
-        _, logs = _exec_workflow({"run_local_gate": False}, ws, FakeAgent)
+        _, logs = _exec_workflow({"run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, FakeAgent)
         assert not any("Planner" in r for r in roles), f"Planner should be auto-skipped on bare invocation: {roles}"
         assert any("[Plan Reused]" in l for l in logs)
         assert any("verdict=APPROVED" in l for l in logs)
@@ -748,7 +823,7 @@ def run_workflow_bare_auto_skip_plan_tests() -> None:
         # 2. Now that state.json is APPROVED, bare Args={} must NOT auto-reuse finished workflow!
         failed_as_expected = False
         try:
-            _exec_workflow({"run_local_gate": False}, ws, FakeAgent)
+            _exec_workflow({"run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, FakeAgent)
         except ValueError as exc:
             failed_as_expected = "Missing required workflow argument" in str(exc)
         assert failed_as_expected, "Bare Args={} must not auto-reuse an already APPROVED workflow!"
@@ -832,7 +907,7 @@ def run_workflow_measured_watermark_tests() -> None:
                 return dict(usage_by_handle.get(getattr(handle, "iid", -1), {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}))
 
             _, logs = _exec_workflow(
-                {"skip_plan": True, "cache_ttl_seconds": 240, "context_watermark_tokens": 100_000, "run_local_gate": False},
+                {"skip_plan": True, "cache_ttl_seconds": 240, "context_watermark_tokens": 100_000, "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
                 ws,
                 FakeAgent,
                 fake_tokens_used=fake_tokens_used,
@@ -923,7 +998,7 @@ def run_workflow_p1_p2_regression_tests() -> None:
         assert len(long_req) > 450
 
         _, logs = _exec_workflow(
-            {"requirement": long_req, "tier": "auto", "inline_diff_max_bytes": 1200, "run_local_gate": True},
+            {"requirement": long_req, "tier": "auto", "inline_diff_max_bytes": 1200, "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             FakeAgent,
         )
@@ -1013,7 +1088,7 @@ def run_workflow_v203_resilience_tests() -> None:
                 return _turn()
 
         _, logs = _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "local_gate_timeout_seconds": 1, "run_local_gate": True},
+            {"task_id": tid, "skip_plan": True, "local_gate_timeout_seconds": 1, "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             SelfHealAgent,
         )
@@ -1065,7 +1140,7 @@ def run_workflow_v203_resilience_tests() -> None:
                 return _turn()
 
         _, logs = _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "local_gate_timeout_seconds": 1, "run_local_gate": True},
+            {"task_id": tid, "skip_plan": True, "local_gate_timeout_seconds": 1, "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             NoChangeAgent,
         )
@@ -1114,11 +1189,491 @@ def run_workflow_v203_resilience_tests() -> None:
 
                 return _turn()
 
-        _, logs = _exec_workflow({"task_id": tid, "skip_impl": True, "run_local_gate": True}, ws, ResumeAgent)
+        _, logs = _exec_workflow({"task_id": tid, "skip_impl": True, "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, ResumeAgent)
         assert not any("Work Agent" in r or "Planner" in r for r in spawned), f"skip_impl=True should not spawn Planner/Work Agent: {spawned}"
         assert any("[Impl Skipped]" in l for l in logs)
         assert any("[Local Gate R1] PASS" in l for l in logs)
         assert any("verdict=APPROVED" in l for l in logs)
+
+
+def run_workflow_v210_closeout_and_p2_tests() -> None:
+    """Scenario 10: v2.1.0 Phase 6 auto closeout, P2 pause, P2 fix loop (partial + regression + all),
+    closeout_only, secret guard, hook fail, push fail, and 0-token commit message fallback."""
+
+    def _setup_ready_repo(ws: Path, rem_dir: Path, tid: str) -> Path:
+        subprocess.run(["git", "init", "--bare", "-q", str(rem_dir)], check=True)
+        _init_temp_git_repo(ws)
+        subprocess.run(["git", "remote", "add", "origin", str(rem_dir)], cwd=str(ws), check=True)
+        (ws / "obsolete.txt").write_text("to delete\n", encoding="utf-8")
+        subprocess.run(["git", "add", "obsolete.txt"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add obsolete"], cwd=str(ws), check=True)
+        # Re-dirty pre_dirty.txt (tracked baseline dirty)
+        (ws / "pre_dirty.txt").write_text("dirty before workflow\n", encoding="utf-8")
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "Greeting v2.1",
+                "requirement": "更新问候语并清理废弃文件",
+                "tier": "M",
+                "profile": "balanced",
+                "status": "READY_FOR_IMPL",
+                "git_baseline": {
+                    "is_git_repo": True,
+                    "base_head": subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip(),
+                    "branch": subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip(),
+                    "initial_dirty_files": ["pre_dirty.txt"],
+                },
+                "plan_contract": {
+                    "ac_ids": ["AC-1"],
+                    "planned_files": ["app.py", "obsolete.txt", "new:note.txt"],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": ["python3 -c 'print(1)'"],
+                    "parallel_groups": [],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- [ ] AC-1: update greet.\n", encoding="utf-8")
+        (ws / ".handoff" / ".active-workflow.json").write_text(
+            json.dumps({"task_id": tid, "state_path": str(tdir / "state.json")}),
+            encoding="utf-8",
+        )
+        return tdir
+
+    # Subcase A: P0=0, P1=0, P2=0 -> Auto Phase 6 (1x Helium Low committer + Chinese CC + AI Tags + --only + delete + push + cleanup)
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws = Path(tmpdir)
+        rem = Path(rem_tmp)
+        tid = "20261223-v210-auto-close"
+        tdir_a = _setup_ready_repo(ws, rem, tid)
+        (ws / "unrelated_staged.txt").write_text("unrelated wip\n", encoding="utf-8")
+        subprocess.run(["git", "add", "unrelated_staged.txt"], cwd=str(ws), check=True)
+        st_a = json.loads((tdir_a / "state.json").read_text(encoding="utf-8"))
+        st_a["git_baseline"]["initial_dirty_files"].append("unrelated_staged.txt")
+        (tdir_a / "state.json").write_text(json.dumps(st_a), encoding="utf-8")
+        commit_calls: list[tuple[str, str]] = []
+
+        class CleanAutoCloseAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+
+            def _exec(self, prompt_text: str) -> dict:
+                if "Work Agent" in self.role:
+                    (ws / "app.py").write_text("def greet() -> str:\n    return 'v2.1'\n", encoding="utf-8")
+                    (ws / "note.txt").write_text("added\n", encoding="utf-8")
+                    (ws / "obsolete.txt").unlink()
+                    return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "updated greet and cleaned obsolete"}
+                if "Dual-Axis Reviewer" in self.role:
+                    axis = "standards" if "评审任务指令（Standards 轴" in prompt_text else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                if "Committer" in self.role:
+                    commit_calls.append((str(self.model), prompt_text))
+                    assert "禁止调用任何工具" in prompt_text
+                    return {"commit_type": "feat", "scope": "greet", "subject": "更新问候语并移除废弃文件", "body": "补充 note.txt 并删除 obsolete.txt。"}
+                raise AssertionError(f"Unexpected role: {self.role}")
+
+            def __await__(self):
+                async def _run():
+                    return self._exec(self.prompt or "")
+
+                return _run().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    return self._exec(prompt)
+
+                return _turn()
+
+        _, logs = _exec_workflow({"task_id": tid, "skip_plan": True}, ws, CleanAutoCloseAgent)
+        assert len(commit_calls) == 1 and commit_calls[0][0] == "Gemini Helium (Low)", f"commit_calls={commit_calls}"
+        assert any("closeout_status=COMPLETED" in l and "push_status=PUSHED" in l and "cleaned=True" in l for l in logs), logs
+        assert not (ws / ".handoff").exists(), ".handoff/ should be completely removed when empty"
+        msg = subprocess.run(["git", "log", "-1", "--pretty=%B"], cwd=str(ws), capture_output=True, text=True, check=True).stdout
+        assert "feat(greet): 更新问候语并移除废弃文件" in msg
+        assert "AI-Coding: true" in msg and "AI-Agent: Antigravity" in msg and "AI-Model: Gemini Helium (High)" in msg
+        local_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        remote_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(rem), capture_output=True, text=True, check=True).stdout.strip()
+        assert local_head == remote_head
+        committed = subprocess.run(["git", "show", "--name-only", "--pretty=format:", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.splitlines()
+        assert set(committed) == {"app.py", "note.txt", "obsolete.txt"}, f"committed={committed}"
+        assert "pre_dirty.txt" not in committed and "unrelated_staged.txt" not in committed
+
+    # Subcase B + C: P2>0 pauses -> p2_fix_items=[1] runs R2 (both axes, strict lock, P1 bounce-back) -> R3 APPROVED -> Auto Phase 6
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws = Path(tmpdir)
+        rem = Path(rem_tmp)
+        tid = "20261223-v210-p2-loop"
+        tdir = _setup_ready_repo(ws, rem, tid)
+        spawned_b: list[str] = []
+
+        class PauseOnP2Agent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                spawned_b.append(role)
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "r1 done"}
+                    axis = "standards" if "评审任务指令（Standards 轴" in prompt else "spec"
+                    p2s = ["Add docstring to greet", "Rename helper param"] if axis == "standards" else []
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": p2s, "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs_b = _exec_workflow({"task_id": tid, "skip_plan": True}, ws, PauseOnP2Agent)
+        assert not any("Committer" in r for r in spawned_b), f"Must pause closeout when P2>0: {spawned_b}"
+        assert (tdir / "state.json").exists() and (ws / ".handoff" / ".active-workflow.json").exists()
+        st_b = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_b["closeout"]["status"] == "AWAITING_P2_DECISION" and st_b["closeout"]["pending_p2_count"] == 2
+        assert any("P2-1:" in l and "P2-2:" in l for l in logs_b), logs_b
+
+        # Now resume with p2_fix_items=[1], bare task_id auto-resolved from .active-workflow.json!
+        rev_turns_c: list[tuple[str, str]] = []
+        commit_calls_c = [0]
+
+        class P2FixWithBounceAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+
+            def _exec(self, prompt_text: str) -> dict:
+                if "Work Agent" in self.role:
+                    if "P2 顺手修复续跑 Round 2" in prompt_text:
+                        assert "Add docstring to greet" in prompt_text
+                        assert "Rename helper param" not in prompt_text
+                        (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"temp\"\"\"\n    return 'hi'\n", encoding="utf-8")
+                        return {"round": 2, "tests_passed": True, "impl_markdown": "r2 p2 fix", "summary": "fixed P2-1"}
+                    # Phase 5 bounce-back Round 3
+                    (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Return friendly greeting.\"\"\"\n    return 'hi'\n", encoding="utf-8")
+                    return {"round": 3, "tests_passed": True, "impl_markdown": "r3 fixed p1", "summary": "improved docstring"}
+                if "Dual-Axis Reviewer" in self.role:
+                    rev_turns_c.append((self.role, prompt_text))
+                    if len(rev_turns_c) == 1:
+                        assert "P2 顺手修复严格范围锁定" in prompt_text and "Standards 轴" in prompt_text
+                        return {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": ["Docstring too vague"], "p2_issues": [], "markdown_report": "p1", "summary": "1 p1"}
+                    if len(rev_turns_c) == 2:
+                        assert "P2 顺手修复严格范围锁定" in prompt_text and "Spec 轴" in prompt_text
+                        return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                    # Round 3 Standards recheck -> Spec skipped -> APPROVED!
+                    return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["Unselected residual note"], "markdown_report": "ok", "summary": "ok"}
+                if "Committer" in self.role:
+                    commit_calls_c[0] += 1
+                    assert self.model == "Gemini Helium (Low)"
+                    return {"commit_type": "refactor", "subject": "补全问候函数文档注释"}
+                raise AssertionError(f"Unexpected role: {self.role}")
+
+            def __await__(self):
+                async def _run():
+                    return self._exec(self.prompt or "")
+
+                return _run().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    return self._exec(prompt)
+
+                return _turn()
+
+        _, logs_c = _exec_workflow({"p2_fix_items": [1]}, ws, P2FixWithBounceAgent)
+        assert len(rev_turns_c) == 3, f"Expected R2 Std, R2 Spec, R3 Std (Spec skipped), got {len(rev_turns_c)}"
+        assert any("[Axis Skip R3] Spec axis inherited PASS" in l for l in logs_c)
+        assert commit_calls_c[0] == 1
+        assert any("closeout_status=COMPLETED" in l and "cleaned=True" in l for l in logs_c), logs_c
+        assert not (ws / ".handoff").exists()
+
+    # Subcase D: p2_fix_all=True & closeout_only=True
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws = Path(tmpdir)
+        rem = Path(rem_tmp)
+        tid = "20261223-v210-closeout-only"
+        tdir = _setup_ready_repo(ws, rem, tid)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'ready'\n", encoding="utf-8")
+        st = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        st["status"] = "APPROVED"
+        st["last_review"] = {"round": 1, "verdict": "APPROVED", "p0_count": 0, "p1_count": 0, "p2_count": 1, "p2_issues": ["[Standards] Nit"], "review_path": ""}
+        (tdir / "state.json").write_text(json.dumps(st), encoding="utf-8")
+
+        only_roles: list[str] = []
+
+        class CloseoutOnlyAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+                only_roles.append(f"{role}:{model}")
+
+            def __await__(self):
+                async def _run():
+                    raise RuntimeError("simulated committer transient error")
+
+                return _run().__await__()
+
+        _, logs_d = _exec_workflow({"closeout_only": True}, ws, CloseoutOnlyAgent)
+        assert len(only_roles) == 1 and "Committer" in only_roles[0] and "Gemini Helium (Low)" in only_roles[0], only_roles
+        assert any("0-token Conventional Commit fallback template" in l for l in logs_d), logs_d
+        assert any("closeout_status=COMPLETED" in l and "push_status=PUSHED" in l and "cleaned=True" in l for l in logs_d), logs_d
+        assert not (ws / ".handoff").exists()
+        fb_msg = subprocess.run(["git", "log", "-1", "--pretty=%B"], cwd=str(ws), capture_output=True, text=True, check=True).stdout
+        assert "AI-Coding: true" in fb_msg and "AI-Model: Gemini Helium (High)" in fb_msg
+
+    # Subcase E: p2_fix_all=True fixes ALL P2 items and auto-closes out
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws = Path(tmpdir)
+        rem = Path(rem_tmp)
+        tid = "20261223-v210-p2-all"
+        tdir = _setup_ready_repo(ws, rem, tid)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8")
+        st = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        st["status"] = "APPROVED"
+        st["last_review"] = {"round": 1, "verdict": "APPROVED", "p0_count": 0, "p1_count": 0, "p2_count": 2, "p2_issues": ["[Standards] P2 alpha", "[Spec] P2 beta"], "review_path": ""}
+        (tdir / "state.json").write_text(json.dumps(st), encoding="utf-8")
+
+        class P2AllAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+
+            def _exec(self, prompt_text: str) -> dict:
+                if "Work Agent" in self.role:
+                    assert "P2 alpha" in prompt_text and "P2 beta" in prompt_text
+                    (ws / "app.py").write_text("def greet() -> str:\n    return 'all fixed'\n", encoding="utf-8")
+                    return {"round": 2, "tests_passed": True, "impl_markdown": "fixed all", "summary": "fixed both P2"}
+                if "Dual-Axis Reviewer" in self.role:
+                    axis = "standards" if "Standards 轴" in prompt_text else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                if "Committer" in self.role:
+                    return {"commit_type": "style", "subject": "完成全部可选优化项"}
+                raise AssertionError(self.role)
+
+            def __await__(self):
+                async def _run():
+                    return self._exec(self.prompt or "")
+
+                return _run().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    return self._exec(prompt)
+
+                return _turn()
+
+        _, logs_e = _exec_workflow({"task_id": tid, "p2_fix_all": True}, ws, P2AllAgent)
+        assert any("closeout_status=COMPLETED" in l and "cleaned=True" in l for l in logs_e), logs_e
+        assert not (ws / ".handoff").exists()
+
+    # Subcase F: Fault tolerance — hook fail preserves .handoff/; push conflict keeps commit AND cleans .handoff/
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws = Path(tmpdir)
+        rem = Path(rem_tmp)
+        tid = "20261223-v210-faults"
+        tdir = _setup_ready_repo(ws, rem, tid)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'fault-test'\n", encoding="utf-8")
+        st = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        st["status"] = "APPROVED"
+        (tdir / "state.json").write_text(json.dumps(st), encoding="utf-8")
+
+        class DummyCommitAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+
+            def __await__(self):
+                async def _run():
+                    return {"commit_type": "fix", "subject": "容错测试提交"}
+
+                return _run().__await__()
+
+        hook_file = ws / ".git" / "hooks" / "pre-commit"
+        hook_file.write_text("#!/bin/sh\necho 'lint failed' >&2\nexit 1\n", encoding="utf-8")
+        hook_file.chmod(0o755)
+        _, logs_hf = _exec_workflow({"task_id": tid, "closeout_only": True}, ws, DummyCommitAgent)
+        assert any("closeout_status=COMMIT_FAILED" in l and "cleaned=False" in l for l in logs_hf), logs_hf
+        assert (tdir / "state.json").exists()
+        hook_file.unlink()
+
+        # Workflow-side secret file guard (.env) blocks commit and preserves .handoff/
+        secret_file = ws / ".env"
+        secret_file.write_text("API_SECRET=dummy-test-value\n", encoding="utf-8")
+        _, logs_sec = _exec_workflow({"task_id": tid, "closeout_only": True}, ws, DummyCommitAgent)
+        assert any("closeout_status=BLOCKED_SECRET_FILE" in l and "cleaned=False" in l for l in logs_sec), logs_sec
+        assert (tdir / "state.json").exists(), ".handoff/ must be preserved when blocked by secret file"
+        secret_file.unlink()
+
+        # Advance bare remote via a clone so push fails non-fast-forward
+        with tempfile.TemporaryDirectory() as clone_tmp:
+            subprocess.run(["git", "push", "-q", "-u", "origin", "HEAD"], cwd=str(ws), check=True)
+            subprocess.run(["git", "clone", "-q", str(rem), clone_tmp], check=True)
+            subprocess.run(["git", "config", "user.email", "other@example.com"], cwd=clone_tmp, check=True)
+            subprocess.run(["git", "config", "user.name", "Other"], cwd=clone_tmp, check=True)
+            (Path(clone_tmp) / "remote_only.txt").write_text("conflict\n", encoding="utf-8")
+            subprocess.run(["git", "add", "remote_only.txt"], cwd=clone_tmp, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "remote ahead"], cwd=clone_tmp, check=True)
+            subprocess.run(["git", "push", "-q", "origin", "HEAD"], cwd=clone_tmp, check=True)
+
+        _, logs_pf = _exec_workflow({"task_id": tid, "closeout_only": True}, ws, DummyCommitAgent)
+        assert any("closeout_status=PUSH_FAILED" in l and "push_status=PUSH_FAILED" in l and "cleaned=True" in l for l in logs_pf), logs_pf
+        assert not (ws / ".handoff").exists(), "Commit succeeded -> .handoff/ must still be cleaned on push failure"
+        assert "容错测试提交" in subprocess.run(["git", "log", "-1", "--pretty=%s"], cwd=str(ws), capture_output=True, text=True, check=True).stdout
+
+    # Subcase G: R2 P1 regressions — non-APPROVED/non-zero P0/P1 p2_fix guards, R2+ max_rounds Stop Hook,
+    # Chinese filenames (core.quotepath=false), git mv rename atomicity (--only), and untracked dir baseline (-uall)
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws = Path(tmpdir)
+        rem = Path(rem_tmp)
+        tid = "20261223-v210-r2-guards"
+        tdir = _setup_ready_repo(ws, rem, tid)
+
+        # Create pre-existing untracked dir containing .env BEFORE baseline capture
+        (ws / "local_dir").mkdir()
+        (ws / "local_dir" / ".env").write_text("LOCAL_SECRET=ignore-me\n", encoding="utf-8")
+        # Tracked file to rename via git mv during task + unrelated pre-staged file
+        (ws / "old_mod.py").write_text("VAL = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "old_mod.py"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add old_mod"], cwd=str(ws), check=True)
+        (ws / "unrelated_staged.txt").write_text("keep staged\n", encoding="utf-8")
+        subprocess.run(["git", "add", "unrelated_staged.txt"], cwd=str(ws), check=True)
+
+        # Capture real baseline via MCP helper (-uall must expand local_dir/.env)
+        import importlib.util
+        spec_mcp = importlib.util.spec_from_file_location("handoff_mcp_check", PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py")
+        mcp_mod = importlib.util.module_from_spec(spec_mcp)
+        spec_mcp.loader.exec_module(mcp_mod)
+        real_baseline = mcp_mod.capture_git_baseline(ws)
+        assert "local_dir/.env" in real_baseline["initial_dirty_files"], real_baseline
+        assert "local_dir/" not in real_baseline["initial_dirty_files"], real_baseline
+
+        st_g = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        st_g["git_baseline"] = real_baseline
+
+        # Negative guards: p2_fix_mode rejects CHANGES_REQUESTED, ESCALATED, and APPROVED-with-P1
+        for bad_status, bad_p0, bad_p1 in (
+            ("CHANGES_REQUESTED", 0, 1),
+            ("ESCALATED", 1, 0),
+            ("APPROVED", 0, 1),
+        ):
+            st_bad = dict(st_g)
+            st_bad["status"] = bad_status
+            st_bad["last_review"] = {
+                "round": 2,
+                "verdict": bad_status,
+                "p0_count": bad_p0,
+                "p1_count": bad_p1,
+                "p2_count": 1,
+                "p0_issues": ["[Standards] P0"] if bad_p0 else [],
+                "p1_issues": ["[Spec] P1"] if bad_p1 else [],
+                "p2_issues": ["[Standards] P2 nit"],
+            }
+            (tdir / "state.json").write_text(json.dumps(st_bad), encoding="utf-8")
+            try:
+                _exec_workflow({"task_id": tid, "p2_fix_all": True}, ws, DummyCommitAgent)
+                raise AssertionError(f"Expected ValueError for status={bad_status}, p0={bad_p0}, p1={bad_p1}")
+            except ValueError:
+                pass
+
+        # R2 APPROVED -> p2_fix_items=[1] starts at R3 (loop_end_round=5), R3 P1 bounce keeps Stop Hook blocking (4 <= 5),
+        # R4 passes and auto-commits Chinese file + atomic git mv rename without unrelated_staged.txt or local_dir/.env
+        st_ok = dict(st_g)
+        st_ok["status"] = "APPROVED"
+        st_ok["round"] = 2
+        st_ok["max_rounds"] = 3
+        st_ok["last_review"] = {
+            "round": 2,
+            "verdict": "APPROVED",
+            "p0_count": 0,
+            "p1_count": 0,
+            "p2_count": 1,
+            "p0_issues": [],
+            "p1_issues": [],
+            "p2_issues": ["[Standards] Rename module and add Chinese doc"],
+            "review_path": "",
+        }
+        (tdir / "state.json").write_text(json.dumps(st_ok), encoding="utf-8")
+
+        hook_script = PLUGIN_ROOT / "scripts" / "handoff_stop_guard.py"
+        rev_g_calls = [0]
+
+        class R2GuardsAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+
+            def _exec(self, prompt_text: str) -> dict:
+                if "Work Agent" in self.role:
+                    if "P2 顺手修复续跑 Round 3" in prompt_text:
+                        st_mid = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+                        assert st_mid["max_rounds"] == 5, f"Expected synced max_rounds=5, got {st_mid['max_rounds']}"
+                        subprocess.run(["git", "mv", "old_mod.py", "new_mod.py"], cwd=str(ws), check=True)
+                        (ws / "说明.md").write_text("# 中文说明\n", encoding="utf-8")
+                        return {"round": 3, "tests_passed": True, "impl_markdown": "renamed + doc", "summary": "r3 p2 fix"}
+                    # Round 4 bounce-back: verify Stop Hook STILL blocks (round=4 <= max_rounds=5)
+                    st_bounce = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+                    assert st_bounce["status"] == "CHANGES_REQUESTED" and st_bounce["round"] == 4 and st_bounce["max_rounds"] == 5, st_bounce
+                    hb = subprocess.run(
+                        [sys.executable, str(hook_script)],
+                        input=json.dumps({"hookEventName": "Stop", "cwd": str(ws)}),
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    assert json.loads(hb.stdout).get("decision") == "continue", f"Stop hook failed to block R4 bounce: {hb.stdout}"
+                    (ws / "说明.md").write_text("# 中文说明（已完善）\n", encoding="utf-8")
+                    return {"round": 4, "tests_passed": True, "impl_markdown": "fixed p1", "summary": "r4 fix"}
+                if "Dual-Axis Reviewer" in self.role:
+                    rev_g_calls[0] += 1
+                    if rev_g_calls[0] == 1:
+                        return {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": ["说明文档内容过简"], "p2_issues": [], "markdown_report": "p1", "summary": "1 p1"}
+                    if rev_g_calls[0] == 2:
+                        return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                    return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                if "Committer" in self.role:
+                    return {"commit_type": "docs", "subject": "重命名模块并补充中文说明文档"}
+                raise AssertionError(f"Unexpected role: {self.role}")
+
+            def __await__(self):
+                async def _run():
+                    return self._exec(self.prompt or "")
+
+                return _run().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    return self._exec(prompt)
+
+                return _turn()
+
+        _, logs_g = _exec_workflow({"task_id": tid, "p2_fix_items": [1], "max_rounds": 3}, ws, R2GuardsAgent)
+        assert any("closeout_status=COMPLETED" in l and "push_status=PUSHED" in l and "cleaned=True" in l for l in logs_g), logs_g
+        assert not (ws / ".handoff").exists()
+        show_ns = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "show", "--name-status", "--pretty=format:", "HEAD"],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert "说明.md" in show_ns, show_ns
+        assert ("R100\told_mod.py\tnew_mod.py" in show_ns) or ("old_mod.py" in show_ns and "new_mod.py" in show_ns), show_ns
+        assert "unrelated_staged.txt" not in show_ns and "local_dir/.env" not in show_ns, show_ns
+        still_staged = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff", "--cached", "--name-only"],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        assert still_staged == ["unrelated_staged.txt"], f"Expected unrelated_staged.txt to stay staged, got {still_staged}"
+
+        # Also verify legacy baseline with folded directory entry 'local_dir/' filters out 'local_dir/.env'
+        filtered_legacy = mcp_mod.capture_git_summary(ws, ["local_dir/", "unrelated_staged.txt"])
+        assert "local_dir/.env" not in filtered_legacy["untracked_files"], filtered_legacy
+        assert "local_dir/.env" not in filtered_legacy["changed_files"], filtered_legacy
 
 
 def main() -> None:
@@ -1131,10 +1686,10 @@ def main() -> None:
     print("1. Plugin structure, manifest & v2 invariants: PASS")
 
     run_mcp_and_hook_tests()
-    print("2. MCP state-machine, real-git baseline, union-merge, docs_filter & Stop hook E2E: PASS")
+    print("2. MCP state-machine, real-git baseline, union-merge, docs_filter, cleanup/finalize & Stop hook E2E: PASS")
 
     run_workflow_m_tier_cache_tests()
-    print("3. Workflow E2E (M-tier local gate intercept + single-session warm cache + axis skip): PASS")
+    print("3. Workflow E2E (M-tier local gate intercept + single-session warm cache + axis skip + P2 pause): PASS")
 
     run_workflow_ttl_and_watermark_tests()
     print("4. Workflow E2E (TTL expiry -> Checkpoint Clean Reboot): PASS")
@@ -1153,6 +1708,9 @@ def main() -> None:
 
     run_workflow_v203_resilience_tests()
     print("9. Workflow E2E (v2.0.3: true self model routing, gate timeout self-heal, anti-deadlock & skip_impl resume): PASS")
+
+    run_workflow_v210_closeout_and_p2_tests()
+    print("10. Workflow E2E (v2.1.0: Phase 6 auto closeout, P2 pause/fix loop, closeout_only, secret/hook/push faults): PASS")
 
 
 if __name__ == "__main__":

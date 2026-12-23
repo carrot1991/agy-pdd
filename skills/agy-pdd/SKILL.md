@@ -8,7 +8,7 @@ description: >-
   planning, implementation, independent dual-axis review, and P0/P1-gated fix loops.
 ---
 
-# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.0.3）
+# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.1.0）
 
 当用户触发 `/agy-pdd <需求描述>` 时，按「**省（分级模型路由 + 前缀缓存最大化 + 实测水位熔断）> 好（规范前置 + 0-Token 本地门禁 + 证据驱动双轴评审）> 快（0-Token Gatekeeper + 生产优先分层 Diff + 动态单/双会话 + 增量复审）**」架构执行全自动闭环。
 
@@ -24,6 +24,7 @@ description: >-
 | **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k：单会话两轮（`Neon Medium`） | 载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；>35k 自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
 | **Phase 4: Gatekeeper 汇总** | **0-Token Python 确定性合并与落盘** | **0-Token Python** | **0-Token Python** |
 | **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<240s 且 水位<100k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
+| **Phase 6: 极省收尾 (`committer`)** | `Gemini Helium (Low)` 1-shot 无工具中文提交信息（降级 `flash_lite` / 0-Token 模板）+ 0-Token 安全提交/推送/清理 | 同左 | 同左 |
 
 > **关键缓存纪律**：持久 Work Agent 与持久独立 Reviewer **严禁中途切模型/思考强度**；当 `idle_seconds >= 240s` 或由 `tokens_used()` 实测的上下文水位 `>= 100k` 时自动执行 **Checkpoint Clean Reboot**，避免缓存过期全价重算大历史或触及长上下文悬崖。
 >
@@ -56,6 +57,10 @@ description: >-
 - 从头规划：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3}`
 - 已有计划直达闭环：`Args = {"task_id": "<task-id>", "skip_plan": True, "max_rounds": 3}`
 - 已有代码断点续跑（跳过规划与首轮实施，直达 Phase 3.5 本地门禁 + 双轴评审）：`Args = {"task_id": "<task-id>", "skip_impl": True, "max_rounds": 3}`
+- **P2 顺手修复续跑闭环**（针对已 `APPROVED` 且存在 P2 的活跃任务，复用原 `git_baseline` 与顺延轮次 → 本地门禁 → 范围锁定双轴复审 → 自动 Phase 6 收尾）：
+  - 修复全部 P2：`Args = {"task_id": "<task-id>", "p2_fix_all": True}`
+  - 修复指定 P2：`Args = {"task_id": "<task-id>", "p2_fix_items": [1, "P2-3"]}`（支持 1-based 序号、`P2-N`、精确/子串文本）
+- **跳过 P2 一键极省收尾**（跳过 Phase 1–5，要求状态已 `APPROVED`，仅 1 次 `Helium Low` 提交/推送/清理）：`Args = {"task_id": "<task-id>", "closeout_only": True}`
 - 常用可调参数：
   - `tier`: `"auto"` / `"S"` / `"M"` / `"L"`
   - `profile`: `"balanced"` / `"economy"` / `"quality"`
@@ -64,6 +69,10 @@ description: >-
   - `local_gate_timeout_seconds`: `90`（单条本地门禁命令超时秒数，支持实时进度日志、超时防死锁以及 Work Agent 通过 `updated_full_verify_commands` 自愈修复挂起命令）
   - `inline_diff_max_bytes`: `45000`（默认 45KB，超限时优先内联生产代码 Diff，大体积单测按路径索引）
   - `force_dual_session_review`: `False`（默认按载荷 ≤35k / >35k 自动分流）
+  - `auto_commit`: `True`（常规 `P0=P1=P2=0`、P2 续跑 `APPROVED` 或 `closeout_only=True` 时自动安全提交）
+  - `auto_push`: `True`（`git commit` 成功后自动 `git push`，无 upstream 自动 `-u`）
+  - `auto_cleanup`: `True`（`git commit` 成功后自动清理 `.handoff/<task-id>/` 及匹配的 `.active-workflow.json`，空 `.handoff/` 一并删除）
+  - `commit_model`: `""`（可选覆盖 Phase 6 `committer` 模型，默认 `Gemini Helium (Low)`）
 
 #### 通道 B（原生 `invoke_subagent` 或 `agy` CLI 桥接）
 - **原生 `invoke_subagent`**：按上表 Tier 选型，Work Agent 全程锁定单一 `(model, effort)` 并用 `send_message` 承接 Append-Only 增量修复；Reviewer 在 R1 独立隔离创建，R2+ 复用同一独立 Reviewer 会话（超过 4 分钟或上下文过重则新开干净 Checkpoint 会话）。
@@ -74,9 +83,15 @@ description: >-
 2. 标签页 B（按 Tier 锁定 Helium 模型）：运行 `/impl-handoff <task-id>` 完成实施、分层自测并生成 `02-impl-handoff-r1.md`。
 3. **独立标签页 C（独立评审模型）**：运行 `/review-handoff <task-id>` 执行 Standards + Spec 双轴评审；若有阻断项则回标签页 B 增量修复，再回到**同一个独立标签页 C** 复审（热复用缓存），直至阻断项清零。
 
-## 完成输出要求
-工作流结束后，向用户呈现简洁汇总：
-- 任务 ID、Tier/Profile、评审模式（单会话两轮 / 双会话并行）、最终状态（`APPROVED` / `ESCALATED`）、总轮次与重启次数
-- 双轴最终结论（Standards 轴 / Spec 轴 P0 与 P1 数量）
-- 关键产物的相对路径（Plan Handoff、最新 Impl Handoff、最新双轴 Review 报告、净 Diff 补丁）
-- **P2 可选优化项汇报**：若最新评审报告中存在 P2 建议，逐条列出并明确询问用户是否需要针对其中全部或部分 P2 继续修复。
+## Phase 6 自动收尾规则与完成输出要求
+- **常规评审 `P0=0 && P1=0 && P2=0`**：自动触发 Phase 6（1-shot 无工具 `Gemini Helium (Low)` 生成中文 Conventional Commit + Python 0-Token 拼装 `AI-Coding`/`AI-Agent`/`AI-Model` → 密钥文件守卫 & `git_baseline` 净文件隔离提交 → 自动 `git push [-u]` → 仅 commit 成功后清理 `.handoff/<task-id>/`）。
+- **常规评审 `P0=0 && P1=0 && P2>0`**：**暂停收尾**，保留 `.handoff/<task-id>/` 与 `.active-workflow.json`（状态 `AWAITING_P2_DECISION`），向用户展示编号 P2 清单（`P2-1`、`P2-2`...）并提供三选一：
+  1. 顺手修复全部 P2：`Args = {"task_id": "<task-id>", "p2_fix_all": True}`
+  2. 修复指定 P2：`Args = {"task_id": "<task-id>", "p2_fix_items": [...]}`
+  3. 跳过 P2 直接收尾：`Args = {"task_id": "<task-id>", "closeout_only": True}`
+- **通道 B/C 确定性收尾**：可调用 MCP 工具 `finalize_workflow`（安全暂存/敏感文件拦截/提交/推送/清理）与 `cleanup_workflow`（纯清理）。
+- **最终汇总汇报**：
+  - 任务 ID、Tier/Profile、评审模式（单会话两轮 / 双会话并行）、最终状态（`APPROVED` / `ESCALATED`）、总轮次与重启次数
+  - 双轴最终结论（Standards 轴 / Spec 轴 P0 与 P1 数量）
+  - Phase 6 收尾结果（`closeout_status`、`commit_sha`、`push_status`、`cleaned`；若 `PUSH_FAILED` 明确标注「已提交未推送」及错误详情；若 `COMMIT_FAILED`/`BLOCKED_SECRET_FILE` 提示现场已保留）
+  - 若尚存待决 P2 建议，逐条编号列出等待用户决策。

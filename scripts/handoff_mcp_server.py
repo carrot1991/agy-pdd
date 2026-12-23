@@ -28,7 +28,7 @@ from typing import Any
 
 SERVER_INFO = {
     "name": "agy-pdd-handoff-orchestrator",
-    "version": "2.0.3",
+    "version": "2.1.0",
 }
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -74,6 +74,7 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
             "reviewer": "Gemini Neon (Medium)",
             "standards_reviewer": "Gemini Neon (Medium)",
             "spec_reviewer": "Gemini Neon (Medium)",
+            "committer": "Gemini Helium (Low)",
         },
         "M": {
             "scout": "Gemini Helium (Low)",
@@ -84,6 +85,7 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (Medium)",
+            "committer": "Gemini Helium (Low)",
         },
         "L": {
             "scout": "Gemini Helium (Low)",
@@ -94,6 +96,7 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (High)",
+            "committer": "Gemini Helium (Low)",
         },
     },
     "economy": {
@@ -106,6 +109,7 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
             "reviewer": "Gemini Helium (High)",
             "standards_reviewer": "Gemini Helium (High)",
             "spec_reviewer": "Gemini Helium (High)",
+            "committer": "Gemini Helium (Low)",
         },
         "M": {
             "scout": "Gemini Helium (Low)",
@@ -116,6 +120,7 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
             "reviewer": "Gemini Neon (Medium)",
             "standards_reviewer": "Gemini Neon (Medium)",
             "spec_reviewer": "Gemini Helium (High)",
+            "committer": "Gemini Helium (Low)",
         },
         "L": {
             "scout": "Gemini Helium (Low)",
@@ -126,6 +131,7 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (Medium)",
+            "committer": "Gemini Helium (Low)",
         },
     },
     "quality": {
@@ -138,6 +144,7 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (Medium)",
+            "committer": "Gemini Helium (Low)",
         },
         "M": {
             "scout": "Gemini Helium (Low)",
@@ -148,6 +155,7 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (High)",
+            "committer": "Gemini Helium (Low)",
         },
         "L": {
             "scout": "Gemini Helium (Medium)",
@@ -158,6 +166,7 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
             "reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (High)",
+            "committer": "Gemini Helium (Low)",
         },
     },
 }
@@ -258,20 +267,157 @@ def discover_standards_files(workspace: Path) -> list[str]:
     return found
 
 
-def _run_git(workspace: Path, git_args: list[str], timeout: int = 8) -> tuple[int, str]:
+def _run_git_raw(workspace: Path, git_args: list[str], timeout: int = 30) -> tuple[int, str, str]:
     if not shutil.which("git"):
-        return 127, ""
+        return 127, "", "git binary not found"
     try:
         proc = subprocess.run(
-            ["git", *git_args],
+            ["git", "-c", "core.quotepath=false", *git_args],
             cwd=str(workspace),
             capture_output=True,
             text=True,
             timeout=timeout,
         )
-        return proc.returncode, proc.stdout.rstrip("\r\n")
-    except Exception:
-        return 1, ""
+        return proc.returncode, proc.stdout, proc.stderr
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def _run_git(workspace: Path, git_args: list[str], timeout: int = 8) -> tuple[int, str]:
+    rc, out, _ = _run_git_raw(workspace, git_args, timeout=timeout)
+    return rc, out.rstrip("\r\n")
+
+
+SAFE_ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template"}
+SECRET_FILE_SUFFIXES = {".json", ".yaml", ".yml", ".key", ".pem", ".p12", ".pfx", ".toml", ".ini", ".env"}
+COMMIT_TYPES = ("feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert")
+TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:test|tests|__tests__|spec|specs)/|"
+    r"(?:Test|Tests|Spec|IT)\.(?:java|kt|scala|cs)$|"
+    r"(?:_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?)$|"
+    r"(?:^|/)test_[^/]+\.py$|"
+    r"(?:^|/)[^/]+_test\.py$",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_test_path(rel_path: str) -> bool:
+    return bool(TEST_PATH_RE.search(rel_path.replace("\\", "/")))
+
+
+def _build_commit_message_fallback(requirement: str, changed_files: list[str], task_id: str) -> dict[str, str]:
+    """0-Token deterministic Chinese Conventional Commit fallback aligned with agy_pdd_workflow.py."""
+    req_low = (requirement or "").lower()
+    if any(k in req_low for k in ("fix", "bug", "修复", "问题", "报错", "异常")):
+        ctype = "fix"
+    elif changed_files and all(f.lower().endswith((".md", ".rst", ".txt")) for f in changed_files):
+        ctype = "docs"
+    elif changed_files and all(_is_test_path(f) for f in changed_files):
+        ctype = "test"
+    else:
+        ctype = "feat"
+    clean_req = re.sub(r"\s+", " ", (requirement or task_id).strip()).strip("。.!?")
+    subject = clean_req[:60].strip() if clean_req else f"完成任务 {task_id}"
+    if len(changed_files) > 10:
+        body = f"涉及文件：{', '.join(changed_files[:10])} 等 {len(changed_files)} 个文件"
+    elif changed_files:
+        body = f"涉及文件：{', '.join(changed_files)}"
+    else:
+        body = ""
+    return {"commit_type": ctype, "scope": "", "subject": subject, "body": body}
+
+
+def _assemble_commit_message(commit_data: dict[str, Any], ai_model: str) -> str:
+    """0-Token assembly of Conventional Commit message + mandatory English AI trailer lines."""
+    ctype = str(commit_data.get("commit_type") or "chore").strip().lower()
+    if ctype not in COMMIT_TYPES:
+        ctype = "chore"
+    scope = re.sub(r"[()\r\n]+", "", str(commit_data.get("scope") or "")).strip()
+    subject = re.sub(r"\s+", " ", str(commit_data.get("subject") or "完成任务改动")).strip().rstrip("。.!?")
+    if len(subject) > 72:
+        subject = subject[:72].rstrip()
+    header = f"{ctype}({scope}): {subject}" if scope else f"{ctype}: {subject}"
+
+    raw_body = str(commit_data.get("body") or "").strip()
+    body_lines = [
+        line for line in raw_body.splitlines()
+        if not re.match(r"^\s*AI-(Coding|Agent|Model)\s*:", line, flags=re.IGNORECASE)
+    ]
+    body = "\n".join(body_lines).strip()
+
+    trailers = "\n".join([
+        "AI-Coding: true",
+        "AI-Agent: Antigravity",
+        f"AI-Model: {ai_model or 'unknown'}",
+    ])
+    if body:
+        return f"{header}\n\n{body}\n\n{trailers}"
+    return f"{header}\n\n{trailers}"
+
+
+def _is_secret_file_path(rel_path: str) -> bool:
+    name = Path(rel_path.replace("\\", "/")).name.lower()
+    if not name or name in SAFE_ENV_EXAMPLES:
+        return False
+    if name == ".env" or (name.startswith(".env.") and name not in SAFE_ENV_EXAMPLES):
+        return True
+    if name == "credentials.json":
+        return True
+    if name in ("id_rsa", "id_ed25519") or (
+        (name.startswith("id_rsa.") or name.startswith("id_ed25519.")) and not name.endswith(".pub")
+    ):
+        return True
+    if name.endswith((".pem", ".key", ".p12", ".pfx")):
+        return True
+    if "secret" in name and Path(name).suffix in SECRET_FILE_SUFFIXES:
+        return True
+    return False
+
+
+def _path_in_task_files(rel_path: str, task_paths: list[str]) -> bool:
+    norm_p = rel_path.replace("\\", "/").strip("/")
+    for tp in task_paths:
+        norm_tp = tp.replace("\\", "/").strip("/")
+        if norm_p == norm_tp or (tp.endswith("/") and norm_p.startswith(norm_tp + "/")):
+            return True
+    return False
+
+
+def _cleanup_task_handoff(workspace: Path, tid: str) -> dict[str, Any]:
+    root = handoff_root(workspace)
+    tdir = task_dir(workspace, tid)
+    removed_task_dir = False
+    removed_pointer = False
+    removed_root = False
+
+    if tdir.exists():
+        shutil.rmtree(tdir)
+        removed_task_dir = True
+
+    ptr = active_pointer_path(workspace)
+    if ptr.exists():
+        should_remove_ptr = False
+        try:
+            ptr_data = read_json(ptr)
+            ptr_tid = str(ptr_data.get("task_id") or "").strip()
+            if ptr_tid == tid or (ptr_tid and not (root / ptr_tid).exists()):
+                should_remove_ptr = True
+        except Exception:
+            should_remove_ptr = False
+        if should_remove_ptr:
+            ptr.unlink()
+            removed_pointer = True
+
+    if root.exists() and not any(root.iterdir()):
+        root.rmdir()
+        removed_root = True
+
+    return {
+        "cleaned": removed_task_dir or removed_pointer or removed_root,
+        "task_dir_removed": removed_task_dir,
+        "active_pointer_removed": removed_pointer,
+        "handoff_root_removed": removed_root,
+    }
 
 
 IGNORED_PATH_PARTS = {".handoff", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
@@ -282,24 +428,43 @@ def _is_ignored_git_path(rel_path: str) -> bool:
     return bool(parts) and any(p in IGNORED_PATH_PARTS for p in parts)
 
 
+def _is_initial_dirty(rel_path: str, initial_dirty_list: list[str]) -> bool:
+    norm = rel_path.replace("\\", "/").strip("/")
+    for init in initial_dirty_list:
+        norm_init = init.replace("\\", "/").strip("/")
+        if norm == norm_init:
+            return True
+        if init.endswith("/") and norm_init and norm.startswith(norm_init + "/"):
+            return True
+    return False
+
+
+def _extract_porcelain_entry_paths(line: str) -> list[str]:
+    if len(line) < 4 or not line.strip():
+        return []
+    status_xy = line[:2]
+    raw = line[3:].strip()
+    if " -> " in raw and ("R" in status_xy or "C" in status_xy):
+        src, dst = raw.split(" -> ", 1)
+        candidates = [dst.strip().strip('"')]
+        if "R" in status_xy:
+            candidates.insert(0, src.strip().strip('"'))
+    else:
+        candidates = [raw.strip('"')]
+    return [p for p in candidates if p and not _is_ignored_git_path(p)]
+
+
 def _parse_porcelain_paths(porcelain: str) -> list[str]:
     paths: list[str] = []
     for line in porcelain.splitlines():
-        if not line.strip():
-            continue
-        raw = line[3:].strip()
-        if " -> " in raw:
-            raw = raw.split(" -> ", 1)[1].strip()
-        raw = raw.strip('"')
-        if raw and not _is_ignored_git_path(raw):
-            paths.append(raw)
+        paths.extend(_extract_porcelain_entry_paths(line))
     return sorted(set(paths))
 
 
 def capture_git_baseline(workspace: Path) -> dict[str, Any]:
     rc_head, head = _run_git(workspace, ["rev-parse", "HEAD"])
     rc_branch, branch = _run_git(workspace, ["rev-parse", "--abbrev-ref", "HEAD"])
-    rc_status, status = _run_git(workspace, ["status", "--porcelain"])
+    rc_status, status = _run_git(workspace, ["status", "--porcelain", "-uall"])
     return {
         "is_git_repo": rc_head == 0 or rc_branch == 0,
         "base_head": head.strip() if rc_head == 0 else "",
@@ -324,16 +489,16 @@ def capture_git_summary(workspace: Path, initial_dirty_files: list[str] | None =
     if rc_b == 0:
         result["branch"] = branch.strip()
 
-    rc_s, porcelain = _run_git(workspace, ["status", "--porcelain"])
+    initial_list = list(initial_dirty_files or [])
+    rc_s, porcelain = _run_git(workspace, ["status", "--porcelain", "-uall"])
     if rc_s == 0 and porcelain:
         filtered_lines = [
             line for line in porcelain.splitlines()
-            if not _is_ignored_git_path(line[3:].strip().strip('"'))
+            if _extract_porcelain_entry_paths(line)
         ]
         result["status"] = "\n".join(filtered_lines)
         all_paths = _parse_porcelain_paths(porcelain)
-        initial_set = set(initial_dirty_files or [])
-        result["changed_files"] = [p for p in all_paths if p not in initial_set]
+        result["changed_files"] = [p for p in all_paths if not _is_initial_dirty(p, initial_list)]
 
     rc_u, diff_stat = _run_git(workspace, ["diff", "--stat", "--", ".", ":(exclude).handoff"])
     if rc_u == 0:
@@ -345,10 +510,9 @@ def capture_git_summary(workspace: Path, initial_dirty_files: list[str] | None =
 
     rc_ut, untracked = _run_git(workspace, ["ls-files", "--others", "--exclude-standard"])
     if rc_ut == 0 and untracked:
-        initial_set = set(initial_dirty_files or [])
         result["untracked_files"] = [
             f for f in untracked.splitlines()
-            if f.strip() and not _is_ignored_git_path(f) and f not in initial_set
+            if f.strip() and not _is_ignored_git_path(f) and not _is_initial_dirty(f, initial_list)
         ]
 
     return result
@@ -1063,6 +1227,238 @@ def tool_run_cli_stage(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def tool_cleanup_workflow(args: dict[str, Any]) -> dict[str, Any]:
+    workspace = resolve_workspace(args.get("workspace_path"))
+    tid = resolve_task_id(workspace, args.get("task_id"))
+    info = _cleanup_task_handoff(workspace, tid)
+    return {
+        "ok": True,
+        "task_id": tid,
+        "workspace_path": str(workspace),
+        **info,
+    }
+
+
+def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
+    workspace = resolve_workspace(args.get("workspace_path"))
+    tid = resolve_task_id(workspace, args.get("task_id"))
+    tdir = task_dir(workspace, tid)
+    state_path = tdir / "state.json"
+    if not state_path.exists():
+        raise FileNotFoundError(f"Workflow state not found: {state_path}")
+
+    state = read_json(state_path)
+    if str(state.get("status") or "").upper() != "APPROVED":
+        return {
+            "ok": False,
+            "task_id": tid,
+            "status": "BLOCKED_NOT_APPROVED",
+            "current_status": state.get("status"),
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_NOT_APPROVED",
+            "cleaned": False,
+            "error": f"finalize_workflow requires task status APPROVED, got {state.get('status')!r} for task_id={tid!r}.",
+        }
+    auto_commit = bool(args.get("auto_commit", True))
+    auto_push = bool(args.get("auto_push", True))
+    auto_cleanup = bool(args.get("auto_cleanup", True))
+    commit_message = str(args.get("commit_message") or "").strip()
+
+    git_baseline = state.get("git_baseline") or capture_git_baseline(workspace)
+    initial_dirty = git_baseline.get("initial_dirty_files") or []
+    is_git_repo = bool(git_baseline.get("is_git_repo", False))
+    if not is_git_repo:
+        rc_gw, _, _ = _run_git_raw(workspace, ["rev-parse", "--is-inside-work-tree"])
+        is_git_repo = rc_gw == 0
+
+    if not is_git_repo:
+        clean_info = _cleanup_task_handoff(workspace, tid) if auto_cleanup else {"cleaned": False}
+        res = {
+            "ok": True,
+            "task_id": tid,
+            "status": "NON_GIT_CLEANED" if auto_cleanup else "NON_GIT_SKIPPED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_NON_GIT",
+            "cleaned": bool(clean_info.get("cleaned", False)),
+            "cleanup_detail": clean_info,
+        }
+        if not auto_cleanup:
+            state["closeout"] = {**res, "updated_at": utc_now_iso()}
+            state["updated_at"] = utc_now_iso()
+            write_json(state_path, state)
+        return res
+
+    git_summary = capture_git_summary(workspace, initial_dirty)
+    task_files = list(git_summary.get("changed_files") or [])
+    untracked_files = list(git_summary.get("untracked_files") or [])
+
+    if not task_files:
+        clean_info = _cleanup_task_handoff(workspace, tid) if auto_cleanup else {"cleaned": False}
+        res = {
+            "ok": True,
+            "task_id": tid,
+            "status": "NO_CHANGES_CLEANED" if auto_cleanup else "NO_CHANGES_SKIPPED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_NO_CHANGES",
+            "cleaned": bool(clean_info.get("cleaned", False)),
+            "cleanup_detail": clean_info,
+        }
+        if not auto_cleanup:
+            state["closeout"] = {**res, "updated_at": utc_now_iso()}
+            state["updated_at"] = utc_now_iso()
+            write_json(state_path, state)
+        return res
+
+    secret_hits = sorted({f for f in [*task_files, *untracked_files] if _is_secret_file_path(f)})
+    if secret_hits:
+        res = {
+            "ok": False,
+            "task_id": tid,
+            "status": "BLOCKED_SECRET_FILE",
+            "secret_files": secret_hits,
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_BLOCKED",
+            "cleaned": False,
+            "error": f"Refusing to commit potential secret file(s): {', '.join(secret_hits)}",
+        }
+        state["closeout"] = {**res, "updated_at": utc_now_iso()}
+        state["updated_at"] = utc_now_iso()
+        write_json(state_path, state)
+        return res
+
+    if not auto_commit:
+        res = {
+            "ok": True,
+            "task_id": tid,
+            "status": "COMMIT_SKIPPED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_DISABLED",
+            "cleaned": False,
+        }
+        state["closeout"] = {**res, "updated_at": utc_now_iso()}
+        state["updated_at"] = utc_now_iso()
+        write_json(state_path, state)
+        return res
+
+    if not commit_message:
+        req_text = str(state.get("requirement") or state.get("title") or tid)
+        ai_model = (state.get("model_display_names") or {}).get("implementer") or "Gemini Helium (High)"
+        fb_data = _build_commit_message_fallback(req_text, task_files, tid)
+        commit_message = _assemble_commit_message(fb_data, ai_model)
+
+    rc_cached, cached_out, _ = _run_git_raw(workspace, ["diff", "--cached", "--name-only"])
+    cached_files = [line.strip() for line in cached_out.splitlines() if line.strip()] if rc_cached == 0 else []
+    unrelated_staged = [f for f in cached_files if not _path_in_task_files(f, task_files)]
+
+    rc_idx, idx_out, _ = _run_git_raw(workspace, ["ls-files"])
+    index_files = {line.strip() for line in idx_out.splitlines() if line.strip()} if rc_idx == 0 else set()
+    stageable_files = [
+        p for p in task_files
+        if (workspace / p).exists() or (workspace / p).is_symlink() or p in index_files
+    ] if rc_idx == 0 else task_files
+    if stageable_files:
+        rc_add, add_out, add_err = _run_git_raw(workspace, ["add", "-A", "--", *stageable_files], timeout=30)
+    else:
+        rc_add, add_out, add_err = 0, "", ""
+    if rc_add != 0:
+        err_msg = (add_err or add_out).strip()[:2000]
+        res = {
+            "ok": False,
+            "task_id": tid,
+            "status": "COMMIT_FAILED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_COMMIT_FAILED",
+            "cleaned": False,
+            "error": f"git add failed: {err_msg}",
+        }
+        state["closeout"] = {**res, "updated_at": utc_now_iso()}
+        state["updated_at"] = utc_now_iso()
+        write_json(state_path, state)
+        return res
+
+    commit_cmd = (
+        ["commit", "--only", "-m", commit_message, "--", *task_files]
+        if unrelated_staged
+        else ["commit", "-m", commit_message]
+    )
+    rc_cm, cm_out, cm_err = _run_git_raw(workspace, commit_cmd, timeout=60)
+    if rc_cm != 0:
+        err_msg = (cm_err or cm_out).strip()[:2000]
+        res = {
+            "ok": False,
+            "task_id": tid,
+            "status": "COMMIT_FAILED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_COMMIT_FAILED",
+            "cleaned": False,
+            "error": f"git commit failed: {err_msg}",
+        }
+        state["closeout"] = {**res, "updated_at": utc_now_iso()}
+        state["updated_at"] = utc_now_iso()
+        write_json(state_path, state)
+        return res
+
+    rc_sha, sha_out, _ = _run_git_raw(workspace, ["rev-parse", "--short", "HEAD"])
+    commit_sha = sha_out.strip() if rc_sha == 0 else ""
+
+    push_status = "SKIPPED_DISABLED"
+    push_error = ""
+    if auto_push:
+        rc_rem, rem_out, _ = _run_git_raw(workspace, ["remote"])
+        remotes = [r.strip() for r in rem_out.splitlines() if r.strip()] if rc_rem == 0 else []
+        if not remotes:
+            push_status = "SKIPPED_NO_REMOTE"
+        else:
+            rc_up, up_out, _ = _run_git_raw(workspace, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+            if rc_up == 0 and up_out.strip():
+                push_cmd = ["push"]
+            else:
+                rc_br, br_out, _ = _run_git_raw(workspace, ["rev-parse", "--abbrev-ref", "HEAD"])
+                cur_branch = br_out.strip() if rc_br == 0 else ""
+                if not cur_branch or cur_branch == "HEAD":
+                    push_cmd = []
+                    push_status = "PUSH_FAILED"
+                    push_error = "Detached HEAD: cannot push without branch name"
+                else:
+                    target_remote = "origin" if "origin" in remotes else remotes[0]
+                    push_cmd = ["push", "-u", target_remote, cur_branch]
+            if push_cmd:
+                rc_p, p_out, p_err = _run_git_raw(workspace, push_cmd, timeout=60)
+                if rc_p == 0:
+                    push_status = "PUSHED"
+                else:
+                    push_status = "PUSH_FAILED"
+                    push_error = (p_err or p_out).strip()[:2000]
+
+    clean_info = _cleanup_task_handoff(workspace, tid) if auto_cleanup else {"cleaned": False}
+    final_status = "PUSH_FAILED" if push_status == "PUSH_FAILED" else "COMPLETED"
+    res = {
+        "ok": final_status == "COMPLETED",
+        "task_id": tid,
+        "status": final_status,
+        "committed": True,
+        "commit_sha": commit_sha,
+        "commit_message": commit_message,
+        "push_status": push_status,
+        "push_error": push_error,
+        "cleaned": bool(clean_info.get("cleaned", False)),
+        "cleanup_detail": clean_info,
+        "committed_files": task_files,
+    }
+    if not auto_cleanup:
+        state["closeout"] = {**res, "updated_at": utc_now_iso()}
+        state["updated_at"] = utc_now_iso()
+        write_json(state_path, state)
+    return res
+
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "init_workflow",
@@ -1192,6 +1588,32 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "cleanup_workflow",
+        "description": "Deterministically remove .handoff/<task-id>/, clear matching .active-workflow.json, and remove empty .handoff/ directory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_path": {"type": "string"},
+                "task_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "finalize_workflow",
+        "description": "Deterministic 0-token safe closeout: secret guard, baseline-isolated staging/commit (--only when unrelated staged files exist), safe push (-u if no upstream), and cleanup ONLY after commit succeeds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_path": {"type": "string"},
+                "task_id": {"type": "string"},
+                "commit_message": {"type": "string", "description": "Optional Conventional Commit message; falls back to 0-token Chinese template if omitted."},
+                "auto_commit": {"type": "boolean", "default": True},
+                "auto_push": {"type": "boolean", "default": True},
+                "auto_cleanup": {"type": "boolean", "default": True},
+            },
+        },
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -1202,6 +1624,8 @@ TOOL_HANDLERS = {
     "get_workflow_state": tool_get_workflow_state,
     "list_workflows": tool_list_workflows,
     "run_cli_stage": tool_run_cli_stage,
+    "cleanup_workflow": tool_cleanup_workflow,
+    "finalize_workflow": tool_finalize_workflow,
 }
 
 

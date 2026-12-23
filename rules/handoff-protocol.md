@@ -26,8 +26,13 @@ description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, a
    - **P1（重要问题，默认必须回退修复）**：必须具备**可验证证据**（触发输入/失效场景/违反的具体规范或 AC 条款），如边界条件漏洞、性能/健壮性隐患、关键错误处理缺失、高风险坏味道或非预期范围蔓延。
    - **P2（建议优化，不阻断收尾）**：命名、注释、局部可读性、缺乏明确故障触发场景的主观优化建议。阻断项清零后即可 `APPROVED` 收尾，并在最终汇总中向用户汇报全部 P2 供选修。
    - **复审范围锁定（Scope Lock on Round ≥ 2）**：第 2 轮起禁止对未改动的老代码新开主观 P1，仅核验上一轮阻断项修复情况与本轮修复引入的新回归。
+   - **P2 顺手修复续跑范围锁定**：用户选定 `p2_fix_all` / `p2_fix_items` 后，轮次顺延并保留原 `git_baseline` 与历史产物；双轴复审仅核验选修 P2 是否彻底修复（未修复记为 P1）及是否引入新 P0/P1 回归或破坏既有 AC，禁止对未改动老代码或未选修 P2 开新 P1 或发散新主观 P2。
 
-4. **文档完整性要求**：
+4. **Phase 6 极省收尾与清理规范**：
+   - **自动触发条件**：常规评审 `APPROVED` 且 `P0=0 && P1=0 && P2=0` 时自动触发 Phase 6；存在 `P2 > 0` 时暂停并保留 `.handoff/<task-id>/`（状态 `AWAITING_P2_DECISION`），待用户选择修复全部 / 修复指定 / 跳过 P2 直接 `closeout_only` 收尾；P2 顺手修复复审通过（`P0=0 && P1=0`）后直通 Phase 6 收尾。
+   - **Git 安全与清理时机**：严格按 `git_baseline.initial_dirty_files` 仅暂存本次任务净改动（无关已暂存文件存在时使用 `git commit --only`）；命中 `.env`、`credentials.json`、`*.pem`/`*.key`、`id_rsa`/`id_ed25519` 或敏感配置后缀 `*secret*` 文件时立即阻断提交并保留 `.handoff/`；严禁 `--force`、`--no-verify`、`--amend` 或修改 `git config`。仅在 `git commit` 成功后（或无改动/非 Git 仓库且 `auto_cleanup=True`）删除 `.handoff/<task-id>/`、清理指向该任务的 `.active-workflow.json`，若 `.handoff/` 为空一并删除。pre-commit hook 失败保留现场；commit 成功但 push 失败不回滚 commit 并照常清理 `.handoff/`。
+
+5. **文档完整性要求**：
    - **规划 Handoff**：目标与背景、改动文件清单（新建标 `new:`）、接口/数据契约、分步实施清单、编号验收标准（`AC-1`, `AC-2`...）、真实可执行的 `fast_verify_commands` 与 `full_verify_commands`、非目标与风险（L 级可选非重叠 `parallel_groups`）。
    - **实施 Handoff**：本轮改动摘要、完整 Git 变更统计（含 staged/unstaged/untracked 与越界改动预警）、AC 完成度、本地门禁结果、偏差说明、P0/P1 逐条修复证据（R2+）。
    - **评审报告**：分级与模式标注、双轴结论摘要、独立分栏 `## Standards 轴评审` 与 `## Spec 轴评审`（互不掩盖）、带 `[Standards]`/`[Spec]` 来源与证据字段的 P0/P1/P2 清单、AC 核对表。

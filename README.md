@@ -1,4 +1,4 @@
-# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.0.3）
+# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.1.0）
 
 **AGY PDD（反重力拼多多）** 是一款面向 **Antigravity Desktop App / CLI** 的零外部依赖自动化研发闭环插件，核心理念就是 **「快、好、省」**：
 
@@ -41,7 +41,13 @@
   ├── 0-Token Python Gatekeeper：确定性并集合并、证据保留、渲染 03-review-r<N>.md、落盘 sessions/metrics
   ├── 存在阻断项（默认 P0+P1）──► Phase 5 增量修复（TTL<240s 且 tokens_used() 水位<100k 热复用，否则 Checkpoint Clean Reboot）
   │                              ──► R2+ 复用同一独立评审会话（已 PASS 轴跳过 + Scope Lock + 增量 Diff）
-  └── 阻断项清零 (APPROVED)     ──► 正式收尾，汇总可选 P2 建议由用户决定是否修复
+  ├── APPROVED 且 P2 > 0        ──► 暂停收尾保留现场（AWAITING_P2_DECISION），供用户三选一：
+  │                                  • 修复全部/指定 P2 (p2_fix_all / p2_fix_items) -> 顺延轮次 -> Phase 3.5 -> 范围锁定双轴复审 -> Phase 6
+  │                                  • 跳过 P2 直接收尾 (closeout_only=True) -> Phase 6
+  └── APPROVED 且 P0=P1=P2=0    ──► [Phase 6: 极省模型自动收尾]
+                                     1-shot 无工具 Helium (Low) 生成中文提交信息 + 0-Token 拼装 AI Tags
+                                     -> 敏感文件守卫 & 基线隔离安全提交 (--only 防误交无关暂存)
+                                     -> 自动 git push (-u) -> 仅 commit 成功后清理 .handoff/<task-id>/
 ```
 
 ---
@@ -55,6 +61,7 @@
 | **Work Agent 实施** | `Gemini Helium (Medium)`（全程锁模） | `Gemini Helium (High)`（全程锁模） | `Gemini Helium (High)`（全程锁模） | `flash` |
 | **Surgeon 卡壳诊断** | `Gemini Neon (Medium)` | `Gemini Neon (High)` | `Gemini Neon (High)` | `pro` |
 | **Dual-Axis Reviewer** | `Gemini Neon (Medium)`（单会话两轮） | `Gemini Neon (High)`（≤35k 单会话两轮 / >35k 双并行） | `Gemini Neon (High)` ×2 并行 | `pro` |
+| **Committer 极省收尾** | `Gemini Helium (Low)`（1-shot 无工具） | `Gemini Helium (Low)`（1-shot 无工具） | `Gemini Helium (Low)`（1-shot 无工具） | `flash_lite` |
 | **Gatekeeper 汇总** | **0 Token Python** | **0 Token Python** | **0 Token Python** | 0 Token |
 
 > 同时支持 `profile="economy"`（更激进省额度）与 `profile="quality"`（极致质量），以及 `blocking_policy="P0+P1"`（默认）或 `"P0"`。
@@ -67,11 +74,11 @@
 
 | 组件 | 路径 | 职责 |
 |---|---|---|
-| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.0.3`） |
+| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.1.0`） |
 | 主编排技能 | `skills/agy-pdd/SKILL.md` | `/agy-pdd` 全自动闭环入口与防重复调研路由指引 |
 | 分阶段技能 | `skills/{plan,impl,review}-handoff/SKILL.md` | `/plan-handoff`、`/impl-handoff`、`/review-handoff` 独立阶段入口 |
 | 自定义 Agent | `agents/code-implementer.md`、`agents/planner-reviewer.md` | 锁模 Work Agent 与只读 Scout/Planner/Critic/Surgeon/Dual-Axis Reviewer |
-| 本地 MCP 服务 | `mcp_config.json` + `scripts/handoff_mcp_server.py` | 零依赖 Python 3 状态机：分级路由、Git 基线、Plan 契约校验、并集合并、按需文档过滤、`agy` CLI 桥接 |
+| 本地 MCP 服务 | `mcp_config.json` + `scripts/handoff_mcp_server.py` | 零依赖 Python 3 状态机：分级路由、Git 基线、Plan 契约校验、并集合并、按需文档过滤、`cleanup_workflow`/`finalize_workflow` 安全收尾、`agy` CLI 桥接 |
 | 生命周期钩子 | `hooks.json` + `scripts/handoff_stop_guard.py` | `Stop` 钩子：动态读取 `tier`/`models`/`blocking_policy`，阻断未清零的必修复项提前结束（P2 不阻断） |
 | 动态工作流引擎 | `scripts/agy_pdd_workflow.py` | 供 `/run-workflow` 运行：全套分级路由 + Phase 0 环境探测 + Phase 3.5 本地门禁 + 分层 Diff 内联 + `tokens_used()` 水位熔断 + 指标落盘 |
 | 协议规则 | `rules/handoff-protocol.md` | 命中 `.handoff/**/*.md` 时注入 v2 协议、缓存纪律、证据门槛与 Scope Lock |
@@ -108,6 +115,10 @@ cd agy-pdd
   - `local_gate_timeout_seconds`: `90`（单条门禁命令超时秒数，含实时进度日志、超时防死锁与校验命令自愈）
   - `inline_diff_max_bytes`: `45000`（默认 45KB，超限时优先内联生产代码 Diff）
   - `max_rounds`: `3`（默认最大评审返工轮次）
+  - `auto_commit` / `auto_push` / `auto_cleanup`: `True`（Phase 6 自动提交/推送/清理开关）
+  - `closeout_only`: `False`（跳过 P2 一键直达 Phase 6 极省收尾，要求状态已 `APPROVED`）
+  - `p2_fix_all`: `False` / `p2_fix_items`: `[]`（P2 顺手修复续跑闭环，支持 1-based 序号、`P2-N` 与文本匹配）
+  - `commit_model`: `""`（可选覆盖 Phase 6 `committer` 模型，默认 `Gemini Helium (Low)`）
 
 ---
 
@@ -120,6 +131,11 @@ python3 scripts/validate_plugin.py
 ---
 
 ## 版本记录
+
+### v2.1.0
+- **Phase 6 极省模型自动收尾**：常规评审 `APPROVED` 且 `P0=0 && P1=0 && P2=0` 时，自动调用 **1 次无工具 `Gemini Helium (Low)`**（降级 `flash_lite` / 0-Token 模板）生成中文 Conventional Commit，Python 0-Token 确定性拼装英文 `AI-Coding`/`AI-Agent`/`AI-Model` 标签；内置敏感文件守卫、`git_baseline` 净文件隔离与 `--only` 提交、自动 `git push [-u]` 及仅在 `commit` 成功后清理 `.handoff/<task-id>/`（hook 失败保留现场；push 失败不回滚并照常清理）。
+- **P2 暂停决策与顺手修复续跑闭环**：常规评审 `APPROVED` 但 `P2 > 0` 时暂停收尾并保留 `.handoff`（`AWAITING_P2_DECISION`）；支持 `p2_fix_all=True` / `p2_fix_items=[...]` 复用原 `git_baseline` 与顺延轮次 → 锁模 Work Agent 实施 → Phase 3.5 本地门禁 → Phase 4 严格范围锁定双轴复审（选修 P2 必核验、未修复标 P1、禁止发散新主观 P2）→ 复审通过自动触发 Phase 6 收尾；另支持 `closeout_only=True` 跳过 P2 一键极省收尾。
+- **新增 MCP 确定性收尾工具**：`handoff_mcp_server.py` 新增 `cleanup_workflow` 与 `finalize_workflow`，供通道 B/C 与人工收尾复用同一套安全暂存、敏感文件拦截、推送与清理逻辑。
 
 ### v2.0.3
 - **根治 `run_workflow` 模型降档被 `model: inherit` 覆盖问题**：经实测定位，自定义 Agent frontmatter 中的 `model: inherit` 会强行覆盖 `run_workflow` 的 `agent(..., model=...)` 参数；现统一在工作流引擎内使用 `type_name="self"` 直接传入精确模型名（实测精准命中 `gemini-helium-low`、`gemini-helium-high`、`gemini-4-neon-medium`、`gemini-4-neon-high`），并将 `agents/code-implementer.md` 默认模型调整为 `flash`。

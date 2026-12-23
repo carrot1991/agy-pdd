@@ -1228,20 +1228,28 @@ def _deterministic_gatekeeper_merge(
     def _dedup(xs: list[str]) -> list[str]:
         out: list[str] = []
         seen: set[str] = set()
-        seen_titles: set[str] = set()
+        title_to_idx: dict[str, tuple[int, bool]] = {}
         for x in xs:
             body = re.sub(r"\s+", " ", re.sub(r"^\[(Standards|Spec)\]\s*", "", x)).strip()
             k = body.lower()
             if k in seen:
                 continue
             is_structured = bool(re.match(r"^`[^`]+`\s*—\s*", body)) or (" | 证据:" in body) or (" | 修复标准:" in body)
-            if not is_structured and k in seen_titles:
-                continue
-            seen.add(k)
             title_part = re.sub(r"^`[^`]+`\s*—\s*", "", body).split(" | 证据:", 1)[0].split(" | 修复标准:", 1)[0].strip().lower()
-            if title_part:
-                seen_titles.add(title_part)
+            if title_part and title_part in title_to_idx:
+                prev_idx, prev_structured = title_to_idx[title_part]
+                if is_structured and not prev_structured:
+                    out[prev_idx] = x
+                    title_to_idx[title_part] = (prev_idx, True)
+                    seen.add(k)
+                    continue
+                if not is_structured:
+                    continue
+            seen.add(k)
+            idx = len(out)
             out.append(x)
+            if title_part and title_part not in title_to_idx:
+                title_to_idx[title_part] = (idx, is_structured)
         return out
 
     prev_p2 = list((state.get("last_review") or {}).get("p2_issues") or []) if inherit_prev_p2 else []
@@ -1719,10 +1727,6 @@ if p2_fix_mode:
     avail_p2 = list(last_rev.get("p2_issues") or [])
     selected_p2_items = _resolve_selected_p2_issues(avail_p2, p2_fix_all, p2_fix_items)
 
-state["engine_active"] = True
-state["engine_pid"] = os.getpid()
-_persist_state(workspace_root, task_id, state)
-
 log(
     f"[Pre-Flight] task_id={task_id} tier={tier} profile={profile} policy={blocking_policy} "
     f"models(plan={models['planner']}, work={models['implementer']}, rev={models['reviewer']}, commit={commit_model}) "
@@ -2118,6 +2122,10 @@ Diff 统计：
     return res
 
 try:
+    state["engine_active"] = True
+    state["engine_pid"] = os.getpid()
+    _persist_state(workspace_root, task_id, state)
+
     # ---------------------------------------------------------------------------
     # 3. Phase 1: Tiered Planning (+ L-tier Scout & Critique) or Reuse Existing Plan
     # ---------------------------------------------------------------------------
@@ -3016,6 +3024,9 @@ try:
         repeated_p0 = bool(prev_p0_keys and curr_p0_keys.intersection(prev_p0_keys))
         prev_p0_keys = curr_p0_keys
 
+        state["status"] = "FIXING"
+        _persist_state(workspace_root, task_id, state)
+
         surgeon_block = ""
         if (round_num - start_round + 1) >= 2 and (repeated_p0 or p0_count > 0):
             phase(f"5a. Surgeon Escalation for Persistent P0 ({models['surgeon']} · Round {next_round})")
@@ -3079,8 +3090,6 @@ try:
 ---
 {warm_fix_prompt}"""
 
-        state["status"] = "FIXING"
-        _persist_state(workspace_root, task_id, state)
         impl_res, _ = await work_session.run_turn(warm_fix_prompt, cold_fix_prompt, IMPL_SCHEMA, f"Fix R{next_round}")
         impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(next_round, impl_res)
 

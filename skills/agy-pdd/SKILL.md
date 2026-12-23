@@ -21,7 +21,7 @@ description: >-
 | **Phase 1: 规划** | `Gemini Helium (High)` | `Gemini Neon (Medium)` | 并行 `Helium (Low)` Scout → `Neon (High)` 规划 + `Neon (Medium)` 轻量挑刺 |
 | **Phase 2-3: Work Agent** | `Gemini Helium (Medium)` **全程锁模** | `Gemini Helium (High)` **全程锁模** | `Gemini Helium (High)` **全程锁模**（可选非重叠 `parallel_groups` 并行） |
 | **Phase 3.5: 本地门禁** | **0-Token Python**（测试/Lint/diff-check/密钥/越界文件） | **0-Token Python** | **0-Token Python** |
-| **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k：单会话两轮（`Neon Medium`） | 载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；>35k 自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
+| **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k：单会话两轮（`Neon Medium`） | 载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；>35k 或原始 `patch_bytes > 80KB` 时自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
 | **Phase 4: Gatekeeper 汇总** | **0-Token Python 确定性合并与落盘** | **0-Token Python** | **0-Token Python** |
 | **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<240s 且 水位<100k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
 | **Phase 6: 极省收尾 (`committer`)** | `Gemini Helium (Low)` 1-shot 无工具中文提交信息（`commit_mode="auto"` 下 `economy` 档默认 0-Token 模板，亦支持 `commit_mode="template"`）+ 0-Token 安全提交/推送/清理 | 同左 | 同左 |
@@ -68,7 +68,7 @@ description: >-
   - `run_local_gate`: `True`（默认开启 Phase 3.5 本地确定性门禁；开启时 Work Agent 仅跑 `fast_verify_commands`，由 Phase 3.5 统一执行一次 `full_verify_commands` 避免重复编译测试）
   - `local_gate_timeout_seconds`: `90`（单条本地门禁命令超时秒数，支持实时进度日志、超时防死锁以及 Work Agent 通过 `updated_full_verify_commands` 自愈修复挂起命令）
   - `inline_diff_max_bytes`: `45000`（默认 45KB，超限时优先内联生产代码 Diff，大体积单测按路径索引）
-  - `force_dual_session_review`: `False`（默认按载荷 ≤35k / >35k 自动分流）
+  - `force_dual_session_review`: `False`（默认按载荷 ≤35k / >35k，或原始 `patch_bytes > 80KB` 时自动拆双并行）
   - `auto_commit`: `True`（常规 `P0=P1=P2=0`、P2 续跑 `APPROVED` 或 `closeout_only=True` 时自动安全提交）
   - `auto_push`: `True`（`git commit` 成功后自动 `git push`，无 upstream 自动 `-u`）
   - `auto_cleanup`: `True`（`git commit` 成功后自动清理 `.handoff/<task-id>/` 及匹配的 `.active-workflow.json`，空 `.handoff/` 一并删除）

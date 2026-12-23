@@ -2162,6 +2162,38 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
             bad_raised = True
         assert bad_raised, "Expected invalid commit_mode to raise ValueError"
 
+    # 11e. v2.1.1 P2 polish regressions: _dedup order-independence, engine_active inside try:, FIXING before Phase 5a Surgeon
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    assert wf_src.count('state["engine_active"] = True') == 1, "engine_active=True must appear only once"
+    try_idx = wf_src.index("\ntry:\n")
+    active_idx = wf_src.index('state["engine_active"] = True')
+    assert active_idx > try_idx and active_idx - try_idx < 120, "engine_active=True must sit at the head of main try: block"
+    fixing_idx = wf_src.index('state["status"] = "FIXING"', try_idx)
+    surgeon_phase_idx = wf_src.index('phase(f"5a. Surgeon Escalation for Persistent P0', try_idx)
+    assert fixing_idx < surgeon_phase_idx, "Phase 5 must transition state['status'] to 'FIXING' before Phase 5a Surgeon"
+
+    # Verify _dedup keeps structured entry regardless of order via direct regex-sliced execution
+    # (agy_pdd_workflow.py uses top-level `await` for run_workflow, so whole-file ast.parse is invalid)
+    dedup_m = re.search(
+        r"(    def _dedup\(xs: list\[str\]\) -> list\[str\]:\n(?:        .*\n|\n)+?        return out)",
+        wf_src,
+    )
+    assert dedup_m, "_dedup not found in agy_pdd_workflow.py"
+    dedup_ns: dict = {"re": re}
+    exec(__import__("textwrap").dedent(dedup_m.group(1)), dedup_ns)
+    _dedup_fn = dedup_ns["_dedup"]
+    bare_item = "[Standards] Legacy polish"
+    struct_item = "[Spec] `app.py:12` — Legacy polish | 证据: missing doc | 修复标准: add docstring"
+    assert _dedup_fn([bare_item, struct_item]) == [struct_item], f"bare-then-structured failed: {_dedup_fn([bare_item, struct_item])}"
+    assert _dedup_fn([struct_item, bare_item]) == [struct_item], f"structured-then-bare failed: {_dedup_fn([struct_item, bare_item])}"
+    struct_item_b = "[Standards] `other.py:3` — Legacy polish | 证据: other | 修复标准: fix other"
+    assert _dedup_fn([struct_item, struct_item_b]) == [struct_item, struct_item_b]
+
+    # Verify SKILL.md documents patch_bytes > 80KB dual-session auto-routing in both table and param description
+    skill_lines = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8").splitlines()
+    assert any("Phase 4 R1" in l and "patch_bytes > 80KB" in l for l in skill_lines), "SKILL.md routing table missing patch_bytes > 80KB"
+    assert any("force_dual_session_review" in l and "patch_bytes > 80KB" in l for l in skill_lines), "SKILL.md force_dual_session_review missing patch_bytes > 80KB"
+
 
 def main() -> None:
     errors = validate_structure()

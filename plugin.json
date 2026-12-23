@@ -4,7 +4,6 @@
   "displayName": "AGY PDD（反重力拼多多）",
   "version": "2.0.1",
   "description": "反重力拼多多（快、好、省）：缓存优先、分级路由（S/M/L）、0-Token 本地门禁与独立双轴 Code Review 全自动研发闭环插件。",
-  "repository": "https://github.com/carrot1991/agy-pdd",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/agy-pdd 为当前仓库新增一个功能模块并完成双轴 P0/P1 门禁验收",

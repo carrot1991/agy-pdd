@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.0.1).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.0.2).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -214,7 +214,7 @@ def run_mcp_and_hook_tests() -> None:
             return json.loads(resp["result"]["content"][0]["text"])
 
         init_resp = rpc(1, "initialize", {})
-        assert init_resp["result"]["serverInfo"]["version"] == "2.0.1"
+        assert init_resp["result"]["serverInfo"]["version"] == "2.0.2"
 
         # 1. Init workflow with auto tier detection (M tier balanced) + git baseline + standards discovery
         wf = call_tool(2, "init_workflow", {"workspace_path": tmpdir, "requirement": "Add greeting formatting helper", "max_rounds": 3})

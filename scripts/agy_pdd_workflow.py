@@ -1,4 +1,4 @@
-"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.0.1).
+"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.0.2).
 
 Cache-First, Tier-Routed, Context-Budgeted Architecture:
   0. Deterministic Pre-Flight (0 Token):
@@ -1527,7 +1527,8 @@ else:
 
 要求：
 1. 找出现有的测试目录、1 个同模块代表性单测文件及真实可运行的快速单测命令与全量校验命令。
-2. 禁止编造占位命令，控制在 1000 字以内。""",
+2. 禁止编造占位命令，控制在 1000 字以内。
+3. 严禁把超时转后台（未自然退出）的命令记为「已实测 exit 0」；若使用 `node -e` 探测或构造校验命令，末尾必须显式加 `process.exit(0)`，且调用 `finish` 前必须用 `manage_task(Action="kill")` 清理所有残留后台任务。""",
             ),
         ]
         scout_handles = [
@@ -1578,7 +1579,7 @@ else:
 输出要求：
 1. `plan_markdown` 必须包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
 2. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）。
-3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符）。
+3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令）。
 4. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。"""
 
     t_plan = time.monotonic()

@@ -1,4 +1,4 @@
-# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.0.1）
+# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.0.2）
 
 **AGY PDD（反重力拼多多）** 是一款面向 **Antigravity Desktop App / CLI** 的零外部依赖自动化研发闭环插件，核心理念就是 **「快、好、省」**：
 
@@ -67,7 +67,7 @@
 
 | 组件 | 路径 | 职责 |
 |---|---|---|
-| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.0.1`） |
+| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.0.2`） |
 | 主编排技能 | `skills/agy-pdd/SKILL.md` | `/agy-pdd` 全自动闭环入口与防重复调研路由指引 |
 | 分阶段技能 | `skills/{plan,impl,review}-handoff/SKILL.md` | `/plan-handoff`、`/impl-handoff`、`/review-handoff` 独立阶段入口 |
 | 自定义 Agent | `agents/code-implementer.md`、`agents/planner-reviewer.md` | 锁模 Work Agent 与只读 Scout/Planner/Critic/Surgeon/Dual-Axis Reviewer |
@@ -117,6 +117,9 @@ python3 scripts/validate_plugin.py
 ---
 
 ## 版本记录
+
+### v2.0.2
+- **防子代理残留后台任务阻塞工作流回收**：为只读 `planner-reviewer` 补齐 `manage_task` 工具权限；在 `planner-reviewer`、`code-implementer` 与工作流 Scout/Planner 提示词中增加命令自终止约束（临时 `node -e` 须显式 `process.exit(0)`）、禁止将超时转后台命令记为已通过校验，并要求结束回合前清理所有残留后台任务。
 
 ### v2.0.1
 - **修复 `run_workflow` 分级模型路由静默失效**：自动将模型矩阵归一化为运行时原生 4 档（`flash_lite` / `flash` / `pro` / `inherit`），确保 Work Agent 与 Scout 真实降档。

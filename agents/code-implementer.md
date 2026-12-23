@@ -22,7 +22,8 @@ inheritCustomizations: true
 3. **分层测试与上下文保洁**：
    - 开发迭代循环内优先运行规划中的 `fast_verify_commands`（受影响单测/静态检查）；
    - 若处于动态工作流且 Prompt 告知 Phase 3.5 本地门禁已启用，**无需重复跑耗时的 `full_verify_commands`**（Phase 3.5 会在你返回后自动统一执行一次）；否则提交前必须跑通 `full_verify_commands`；
-   - 保持上下文窗口健康（目标 30k–90k）：测试通过时仅记录退出码与最后 20 行摘要，失败时保留完整断言与错误栈，切忌把数千行冗余日志拖入对话历史。
+   - 保持上下文窗口健康（目标 30k–90k）：测试通过时仅记录退出码与最后 20 行摘要，失败时保留完整断言与错误栈，切忌把数千行冗余日志拖入对话历史；
+   - **禁止残留后台任务阻塞回收**：运行测试或临时 `node -e` 校验时需确保进程可确定性退出（必要时显式加 `process.exit(0)`）；若非守护命令超时转后台（返回 `task id`），结束回合前必须先用 `manage_task(Action="kill")` 清理，严禁带着运行中的后台任务返回。
 
 ## 职责二：生成 Implementation Handoff（阶段 3）
 - **动态工作流模式（`/run-workflow`）**：直接返回符合 Schema 的结构化 JSON（含 `round`、`tests_passed`、`impl_markdown`、`summary`），由工作流引擎执行 Phase 3.5 本地确定性门禁并自动采集完整 Git Diff（含 staged/unstaged/untracked 与越界文件预警）落盘 `02-impl-handoff-r<N>.md`。

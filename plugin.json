@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-pdd",
   "displayName": "AGY PDD（反重力拼多多）",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "反重力拼多多（快、好、省）：缓存优先、分级路由（S/M/L）、0-Token 本地门禁与独立双轴 Code Review 全自动研发闭环插件。",
   "logo": "assets/logo.png",
   "suggestedPrompts": [

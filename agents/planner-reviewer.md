@@ -11,6 +11,7 @@ commandExecutionPolicy: sandbox
 tools:
   - read_file
   - run_command
+  - manage_task
   - send_message
 inheritMcp: true
 inheritCustomizations: true
@@ -23,6 +24,7 @@ inheritCustomizations: true
 ## 通用效率与窗口纪律
 1. 优先复用 Prompt 中已预采集的静态规范、目录概览与 Diff 快照，**禁止无意义的重复 `git status` / `ls` / 全量读 >800 行大文件**。
 2. 批量并行读取必需的核心文件，避免把无关大文件或数千行噪杂命令输出拖入上下文窗口（确保单会话保持在 30k–90k 黄金有效区间）。
+3. **命令自终止与后台清理**：通过 `run_command` 探测或验证环境时，必须确保命令可确定性退出（例如临时 `node -e` 校验须在末尾显式加 `process.exit(0)`，避免旧版依赖打开 `MessageChannel`/定时器句柄导致进程永不退出）；若任何非守护命令超时转后台（返回 `task id`），**严禁将其记为已实测通过并推荐给下游**，且在调用 `finish` 前必须用 `manage_task(Action="kill")` 清理所有残留后台任务，防止阻塞工作流回收子会话。
 
 ## 职责一：只读摸底（Scout）、分级架构规划（Planner）与轻量挑刺（Plan Critic）
 1. **Scout（L 级摸底）**：快速定位受影响模块、核心接口签名、真实调用链与可执行测试命令，输出紧凑高密度摘要。

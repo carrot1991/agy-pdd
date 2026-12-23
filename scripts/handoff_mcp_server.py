@@ -26,9 +26,21 @@ from pathlib import Path
 from typing import Any
 
 
+def _load_plugin_version() -> str:
+    manifest_path = Path(__file__).resolve().parent.parent / "plugin.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        ver = str(data.get("version", "")).strip()
+        if ver:
+            return ver
+    except Exception:
+        pass
+    return "2.1.3"
+
+
 SERVER_INFO = {
     "name": "agy-pdd-handoff-orchestrator",
-    "version": "2.1.3",
+    "version": _load_plugin_version(),
 }
 PROTOCOL_VERSION = "2024-11-05"
 

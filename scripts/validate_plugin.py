@@ -82,8 +82,9 @@ def validate_structure() -> list[str]:
         if name.startswith(forbidden):
             errors.append(f"Plugin name must not start with {forbidden!r}")
 
-    if manifest.get("version") != "2.1.3":
-        errors.append(f"Expected plugin.json version '2.1.3', got {manifest.get('version')!r}")
+    version = str(manifest.get("version", "")).strip()
+    if not re.match(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$", version):
+        errors.append(f"Invalid SemVer in plugin.json version: {version!r}")
 
     logo = manifest.get("logo")
     if logo and not (PLUGIN_ROOT / logo).exists():
@@ -232,8 +233,28 @@ def validate_structure() -> list[str]:
         errors.append("agents/code-implementer.md missing v2.1.3 suggested_commit guidance")
 
     readme_md = PLUGIN_ROOT / "README.md"
-    if readme_md.exists() and "### v2.1.3" not in readme_md.read_text(encoding="utf-8"):
-        errors.append("README.md missing ### v2.1.3 changelog entry")
+    badge_ver = version.replace("-", "--")
+    if readme_md.exists():
+        readme_text = readme_md.read_text(encoding="utf-8")
+        if f"badge/Release-v{badge_ver}-" not in readme_text:
+            errors.append(f"README.md missing synced release badge for v{version}")
+        if f"### v{version}" not in readme_text:
+            errors.append(f"README.md missing ### v{version} summary entry")
+
+    changelog_md = PLUGIN_ROOT / "CHANGELOG.md"
+    if not changelog_md.exists():
+        errors.append("Missing CHANGELOG.md")
+    elif f"## [v{version}]" not in changelog_md.read_text(encoding="utf-8"):
+        errors.append(f"CHANGELOG.md missing ## [v{version}] section")
+
+    release_py = PLUGIN_ROOT / "scripts" / "release.py"
+    if not release_py.exists():
+        errors.append("Missing scripts/release.py")
+    else:
+        try:
+            compile(release_py.read_text(encoding="utf-8"), str(release_py), "exec")
+        except SyntaxError as exc:
+            errors.append(f"scripts/release.py has syntax error: {exc}")
 
     return errors
 
@@ -283,8 +304,9 @@ def run_mcp_and_hook_tests() -> None:
             resp = rpc(req_id, "tools/call", {"name": name, "arguments": arguments})
             return json.loads(resp["result"]["content"][0]["text"])
 
+        expected_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
         init_resp = rpc(1, "initialize", {})
-        assert init_resp["result"]["serverInfo"]["version"] == "2.1.3"
+        assert init_resp["result"]["serverInfo"]["version"] == expected_ver
 
         # 1. Init workflow with auto tier detection (M tier balanced) + git baseline + standards discovery
         (ws / "unrelated_staged.txt").write_text("wip before workflow\n", encoding="utf-8")
@@ -2286,13 +2308,16 @@ def run_workflow_v212_prompt_and_metrics_tests() -> None:
         "Gemini Neon (High): new=2000, cache=6000 [75.0%], out=500)"
     ), bm_str
 
-    # 12b. Version sync check across all doc/script entrypoints
+    # 12b. Version sync check across all doc/script entrypoints (SSOT: plugin.json)
+    ssot_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
+    ssot_badge_ver = ssot_ver.replace("-", "--")
     for rel, expected in (
-        ("scripts/agy_pdd_workflow.py", "(v2.1.3)"),
-        ("scripts/handoff_stop_guard.py", "(v2.1.3)"),
-        ("skills/agy-pdd/SKILL.md", "（v2.1.3）"),
-        ("rules/handoff-protocol.md", "（v2.1.3）"),
-        ("README.md", "（v2.1.3）"),
+        ("scripts/agy_pdd_workflow.py", f"(v{ssot_ver})"),
+        ("scripts/handoff_stop_guard.py", f"(v{ssot_ver})"),
+        ("skills/agy-pdd/SKILL.md", f"（v{ssot_ver}）"),
+        ("rules/handoff-protocol.md", f"（v{ssot_ver}）"),
+        ("README.md", f"badge/Release-v{ssot_badge_ver}-"),
+        ("CHANGELOG.md", f"## [v{ssot_ver}]"),
     ):
         assert expected in (PLUGIN_ROOT / rel).read_text(encoding="utf-8"), f"{rel} missing {expected}"
 

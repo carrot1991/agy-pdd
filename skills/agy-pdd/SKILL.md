@@ -21,12 +21,13 @@ description: >-
 | **Phase 1: 规划** | `Gemini Helium (High)` | `Gemini Neon (Medium)` | 并行 `Helium (Low)` Scout → `Neon (High)` 规划 + `Neon (Medium)` 轻量挑刺 |
 | **Phase 2-3: Work Agent** | `Gemini Helium (Medium)` **全程锁模** | `Gemini Helium (High)` **全程锁模** | `Gemini Helium (High)` **全程锁模**（可选非重叠 `parallel_groups` 并行） |
 | **Phase 3.5: 本地门禁** | **0-Token Python**（测试/Lint/diff-check/密钥/越界文件） | **0-Token Python** | **0-Token Python** |
-| **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k：单会话两轮（`Neon Medium`） | 载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；>35k 或原始 `patch_bytes > 80KB` 时自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
+| **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k：单会话两轮（`Neon Medium`） | 载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；>35k 或原始 `patch_bytes > 50KB` 时自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
 | **Phase 4: Gatekeeper 汇总** | **0-Token Python 确定性合并与落盘** | **0-Token Python** | **0-Token Python** |
-| **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<240s 且 水位<100k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
+| **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<270s 且 水位<100k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
+| **Phase 4 P2 复审 (`p2_reviewer`)** | `Gemini Helium (High)`（`economy`：`Helium Medium`；`quality`：`Neon Medium`） | `Gemini Neon (Medium)`（`economy`：`Helium High`；`quality`：`Neon High`） | `Gemini Neon (Medium)`（`quality`：`Neon High`） |
 | **Phase 6: 极省收尾 (`committer`)** | `commit_mode="auto"` 优先 0-Token 复用 Work Agent `suggested_commit`（`0-token-work-agent`）；缺失时 `economy` 档走 `0-token-template`，其余回退 1-shot `Gemini Helium (Low)`（亦支持 `commit_mode="llm"` / `"template"`）+ 0-Token 安全提交/推送/清理 | 同左 | 同左 |
 
-> **关键缓存纪律**：持久 Work Agent 与持久独立 Reviewer **严禁中途切模型/思考强度**；当 `idle_seconds >= 240s` 或由 `tokens_used()` 实测的上下文水位 `>= 100k` 时自动执行 **Checkpoint Clean Reboot**，避免缓存过期全价重算大历史或触及长上下文悬崖。Phase 4 静态前缀会注入 Phase 3.5 本地门禁已执行命令、耗时与日志路径，Reviewer 须优先复用门禁结果并定向读取变更函数上下文（严禁通读 >800 行大文件或重复跑已通过的全量校验命令）。
+> **关键缓存纪律**：持久 Work Agent 与持久独立 Reviewer **严禁中途切模型/思考强度**；当 `idle_seconds >= 270s` 或由 `tokens_used()` 实测的上下文水位 `>= 100k` 时自动执行 **Checkpoint Clean Reboot**，避免缓存过期全价重算大历史或触及长上下文悬崖。Phase 4 静态前缀会注入 Phase 3.5 本地门禁已执行命令、耗时与日志路径，Reviewer 须优先复用门禁结果并定向读取变更函数上下文（严禁通读 >800 行大文件或重复跑已通过的全量校验命令）。
 >
 > **通道模型路由生效机制**：通道 A（`run_workflow`）使用 `type_name="self"` 直接传入精确模型与思考强度（如 `Gemini Helium (Low/Medium/High)`、`Gemini Neon (Medium/High)`），避免自定义 Agent frontmatter 中的 `model: inherit` 覆盖降档配置；若模型不可用则自动降级至 `flash_lite` / `flash` / `pro`。通道 B（原生 `invoke_subagent` / `agy` CLI）同样按上表精确路由。
 
@@ -68,17 +69,18 @@ description: >-
   - `run_local_gate`: `True`（默认开启 Phase 3.5 本地确定性门禁；开启时 Work Agent 仅跑 `fast_verify_commands`，由 Phase 3.5 统一执行一次 `full_verify_commands` 避免重复编译测试）
   - `local_gate_timeout_seconds`: `90`（单条本地门禁命令超时秒数，支持实时进度日志、超时防死锁以及 Work Agent 通过 `updated_full_verify_commands` 自愈修复挂起命令）
   - `inline_diff_max_bytes`: `45000`（默认 45KB，超限时优先内联生产代码 Diff，大体积单测按路径索引）
-  - `force_dual_session_review`: `False`（默认按载荷 ≤35k / >35k，或原始 `patch_bytes > 80KB` 时自动拆双并行）
+  - `force_dual_session_review`: `False`（默认按载荷 ≤35k / >35k，或原始 `patch_bytes > 50KB` 时自动拆双并行）
   - `auto_commit`: `True`（常规 `P0=P1=P2=0`、P2 续跑 `APPROVED` 或 `closeout_only=True` 时自动安全提交）
   - `auto_push`: `True`（`git commit` 成功后自动 `git push`，无 upstream 自动 `-u`）
   - `auto_cleanup`: `True`（`git commit` 成功后自动清理 `.handoff/<task-id>/` 及匹配的 `.active-workflow.json`，空 `.handoff/` 一并删除）
   - `commit_mode`: `"auto"`（默认：优先 0-Token 复用 Work Agent `suggested_commit`，记为 `0-token-work-agent`；缺失时 `economy` 档走 0-Token 确定性提交模板，其余档位调 1-shot `Gemini Helium (Low)`）/ `"llm"`（强制调 Committer LLM）/ `"template"`（强制 0-Token 模板）
   - `commit_model`: `""`（可选覆盖 Phase 6 `committer` 模型，默认 `Gemini Helium (Low)`）
+  - `p2_reviewer_model`: `""`（可选覆盖 `p2_fix_mode` 复审 `p2_reviewer` 降档模型，默认按 `TIER_MODEL_MATRIX` 路由）
   - `same_round_turn2_watermark_tokens`: `180000`（`single-session-two-turn` 同轮 Turn 2 Spec 轴水位豁免阈值；跨轮 R2+ 仍受 `context_watermark_tokens=100000` 约束）
-  - `dual_session_patch_bytes`: `80000`（原始 `patch_bytes` 超阈值时 R1 自动分流至 `dual-session-parallel` 双会话并行）
+  - `dual_session_patch_bytes`: `50000`（原始 `patch_bytes` 超阈值时 R1 自动分流至 `dual-session-parallel` 双会话并行）
 
 #### 通道 B（原生 `invoke_subagent` 或 `agy` CLI 桥接）
-- **原生 `invoke_subagent`**：按上表 Tier 选型，Work Agent 全程锁定单一 `(model, effort)` 并用 `send_message` 承接 Append-Only 增量修复；Reviewer 在 R1 独立隔离创建，R2+ 复用同一独立 Reviewer 会话（超过 4 分钟或上下文过重则新开干净 Checkpoint 会话）。
+- **原生 `invoke_subagent`**：按上表 Tier 选型，Work Agent 全程锁定单一 `(model, effort)` 并用 `send_message` 承接 Append-Only 增量修复；Reviewer 在 R1 独立隔离创建，R2+ 复用同一独立 Reviewer 会话（超过 270s（4.5 分钟）或上下文过重则新开干净 Checkpoint 会话）。
 - **`agy` CLI 桥接（`run_cli_stage`）**：已自动从 `state.json` 读取 Tier 模型路由，支持 `stage="scout"|"plan"|"implement"|"fix"|"surgeon"|"review"|"review_standards"|"review_spec"`、`model` 覆盖及 R2+ `resume_reviewer=True`。
 
 #### 通道 C（人工分标签页模式）

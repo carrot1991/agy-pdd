@@ -15,8 +15,8 @@ description: >-
    - 温热会话 R2+ 修复：仅调用 `get_workflow_state(task_id=..., docs_filter=["review"])` 读取最新阻断清单，**不要重复拉取全量 Plan 与上一轮 Impl Handoff**。
 2. **全程锁定模型与思考强度**（Tier S：`Gemini Helium (Medium)`；Tier M/L：`Gemini Helium (High)`），不在同一会话中途切档导致前缀缓存失效。
 3. **规范前置 + 分层验证**：
-   - 严格遵守仓库规范与规划文件清单，避免越界改动；
+   - 严格遵守仓库规范与规划文件清单，优先按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验，严禁对 >800 行既有大文件无界逐段通读，避免越界改动；
    - 开发与修复迭代内优先跑 `fast_verify_commands`，准备提交前必须跑通 `full_verify_commands`；
    - 通过测试仅保留最后 20 行摘要，失败保留完整报错栈。
 4. 调用 MCP 工具 `save_impl_handoff`（自动采集 staged + unstaged + newly untracked 变更与越界改动预警）生成 `.handoff/<task-id>/02-impl-handoff-r<round>.md`。
-5. 提示用户当前实施交接文档已就绪，交由**独立评审会话**（首轮新建隔离会话；R2+ 优先在 TTL < 240s 且上下文 < 100k 内复用同一独立评审会话以命中前缀缓存）运行 `/review-handoff <task-id>`。
+5. 提示用户当前实施交接文档已就绪，交由**独立评审会话**（首轮新建隔离会话；R2+ 优先在 TTL < 270s 且上下文 < 100k 内复用同一独立评审会话以命中前缀缓存）运行 `/review-handoff <task-id>`。

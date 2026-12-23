@@ -22,7 +22,7 @@ Cache-First, Tier-Routed, Context-Budgeted Architecture:
        dual Reviewers with byte-for-byte identical static prefix (Layer 1 + Layer 2) and axis role at tail
      - Zero LLM Gatekeeper: deterministic Python merges axes, deduplicates, enforces P0/P1 gate, renders
        `03-review-r<N>.md`, and updates `state.json`
-     - Round >= 2 / P2 Fix: TTL (<240s) + Watermark (<100k tokens) guard decides Warm Reuse vs Checkpoint Clean Reboot;
+     - Round >= 2 / P2 Fix: TTL (<270s) + Watermark (<100k tokens) guard decides Warm Reuse vs Checkpoint Clean Reboot;
        already-PASS axes without touched scope are skipped; Scope Lock forbids new subjective P1s on untouched code
   5. Phase 5 — Bounce-Back Fix with TTL+Watermark Guard & Compact Surgeon Escalation:
      - Warm reuse appends ONLY blocking P0/P1 delta (never re-dumps full plan/impl docs)
@@ -59,6 +59,8 @@ STANDARDS_CANDIDATES = (
     ".github/CONTRIBUTING.md",
     "docs/CODING_STANDARDS.md",
 )
+
+_NO_INCREMENTAL_DIFF_MARKER = "(本轮 patch 与上一轮无差异)"
 
 DISPLAY_TO_CLI_MODEL = {
     "Gemini Neon (XHigh)": "gemini-4-neon-xhigh",
@@ -122,6 +124,7 @@ TIER_MODEL_MATRIX = {
             "implementer": "Gemini Helium (Medium)",
             "surgeon": "Gemini Neon (Medium)",
             "reviewer": "Gemini Neon (Medium)",
+            "p2_reviewer": "Gemini Helium (High)",
             "standards_reviewer": "Gemini Neon (Medium)",
             "spec_reviewer": "Gemini Neon (Medium)",
             "committer": "Gemini Helium (Low)",
@@ -133,6 +136,7 @@ TIER_MODEL_MATRIX = {
             "implementer": "Gemini Helium (High)",
             "surgeon": "Gemini Neon (High)",
             "reviewer": "Gemini Neon (High)",
+            "p2_reviewer": "Gemini Neon (Medium)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (Medium)",
             "committer": "Gemini Helium (Low)",
@@ -144,6 +148,7 @@ TIER_MODEL_MATRIX = {
             "implementer": "Gemini Helium (High)",
             "surgeon": "Gemini Neon (High)",
             "reviewer": "Gemini Neon (High)",
+            "p2_reviewer": "Gemini Neon (Medium)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (High)",
             "committer": "Gemini Helium (Low)",
@@ -157,6 +162,7 @@ TIER_MODEL_MATRIX = {
             "implementer": "Gemini Helium (Medium)",
             "surgeon": "Gemini Neon (Low)",
             "reviewer": "Gemini Helium (High)",
+            "p2_reviewer": "Gemini Helium (Medium)",
             "standards_reviewer": "Gemini Helium (High)",
             "spec_reviewer": "Gemini Helium (High)",
             "committer": "Gemini Helium (Low)",
@@ -168,6 +174,7 @@ TIER_MODEL_MATRIX = {
             "implementer": "Gemini Helium (Medium)",
             "surgeon": "Gemini Neon (Medium)",
             "reviewer": "Gemini Neon (Medium)",
+            "p2_reviewer": "Gemini Helium (High)",
             "standards_reviewer": "Gemini Neon (Medium)",
             "spec_reviewer": "Gemini Helium (High)",
             "committer": "Gemini Helium (Low)",
@@ -179,6 +186,7 @@ TIER_MODEL_MATRIX = {
             "implementer": "Gemini Helium (High)",
             "surgeon": "Gemini Neon (High)",
             "reviewer": "Gemini Neon (High)",
+            "p2_reviewer": "Gemini Neon (Medium)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (Medium)",
             "committer": "Gemini Helium (Low)",
@@ -192,6 +200,7 @@ TIER_MODEL_MATRIX = {
             "implementer": "Gemini Helium (High)",
             "surgeon": "Gemini Neon (High)",
             "reviewer": "Gemini Neon (High)",
+            "p2_reviewer": "Gemini Neon (Medium)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (Medium)",
             "committer": "Gemini Helium (Low)",
@@ -203,6 +212,7 @@ TIER_MODEL_MATRIX = {
             "implementer": "Gemini Helium (High)",
             "surgeon": "Gemini Neon (High)",
             "reviewer": "Gemini Neon (High)",
+            "p2_reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (High)",
             "committer": "Gemini Helium (Low)",
@@ -214,6 +224,7 @@ TIER_MODEL_MATRIX = {
             "implementer": "Gemini Helium (High)",
             "surgeon": "Gemini Neon (XHigh)",
             "reviewer": "Gemini Neon (High)",
+            "p2_reviewer": "Gemini Neon (High)",
             "standards_reviewer": "Gemini Neon (High)",
             "spec_reviewer": "Gemini Neon (High)",
             "committer": "Gemini Helium (Low)",
@@ -437,6 +448,7 @@ def _extract_model_overrides(overrides: dict) -> dict[str, str]:
         "implementer": overrides.get("work_model") or overrides.get("impl_model"),
         "surgeon": overrides.get("surgeon_model"),
         "reviewer": overrides.get("reviewer_model"),
+        "p2_reviewer": overrides.get("p2_reviewer_model"),
         "standards_reviewer": overrides.get("standards_reviewer_model") or overrides.get("reviewer_model"),
         "spec_reviewer": overrides.get("spec_reviewer_model") or overrides.get("reviewer_model"),
         "committer": overrides.get("commit_model"),
@@ -786,7 +798,38 @@ def _extract_routed_markdown_paths(ws: Path, source_file: Path, content: str) ->
     return [*core_first, *rest]
 
 
-def _collect_standards_excerpt(ws: Path, max_total_chars: int = 9000) -> tuple[list[str], str]:
+def _extract_markdown_toc_after(
+    raw_text: str,
+    start_char_offset: int,
+    max_headings: int = 30,
+) -> list[str]:
+    headings: list[str] = []
+    extra = 0
+    char_pos = 0
+    fence_marker: str | None = None
+    for lineno, line in enumerate(raw_text.splitlines(keepends=True), start=1):
+        stripped = line.lstrip()
+        if fence_marker is None:
+            if stripped.startswith("```"):
+                fence_marker = "```"
+            elif stripped.startswith("~~~"):
+                fence_marker = "~~~"
+            elif char_pos + len(line.rstrip("\r\n")) > start_char_offset:
+                m = re.match(r"^(#{1,3})\s+(.+?)\s*$", line.rstrip("\r\n"))
+                if m:
+                    if len(headings) < max_headings:
+                        headings.append(f"{m.group(1)} {m.group(2)} (L{lineno})")
+                    else:
+                        extra += 1
+        elif stripped.startswith(fence_marker):
+            fence_marker = None
+        char_pos += len(line)
+    if extra > 0:
+        headings.append(f"... (+{extra} more headings)")
+    return headings
+
+
+def _collect_standards_excerpt(ws: Path, max_total_chars: int = 18000) -> tuple[list[str], str]:
     ordered_entries: list[tuple[str, str]] = []
     seen_files: set[str] = set()
     routed_rest: list[str] = []
@@ -796,12 +839,12 @@ def _collect_standards_excerpt(ws: Path, max_total_chars: int = 9000) -> tuple[l
         if not p.is_file() or rel in seen_files:
             continue
         try:
-            body = p.read_text(encoding="utf-8", errors="replace").strip()
+            body = p.read_text(encoding="utf-8", errors="replace").rstrip()
         except Exception:
             body = ""
         seen_files.add(rel)
         ordered_entries.append((rel, body))
-        if p.name in ROUTED_STANDARDS_SOURCES and body:
+        if p.name in ROUTED_STANDARDS_SOURCES and body.strip():
             for r_rel in _extract_routed_markdown_paths(ws, p, body):
                 if r_rel in seen_files:
                     continue
@@ -810,7 +853,7 @@ def _collect_standards_excerpt(ws: Path, max_total_chars: int = 9000) -> tuple[l
                     if not rp.is_file():
                         continue
                     try:
-                        r_body = rp.read_text(encoding="utf-8", errors="replace").strip()
+                        r_body = rp.read_text(encoding="utf-8", errors="replace").rstrip()
                     except Exception:
                         r_body = ""
                     seen_files.add(r_rel)
@@ -825,7 +868,7 @@ def _collect_standards_excerpt(ws: Path, max_total_chars: int = 9000) -> tuple[l
         if not rp.is_file():
             continue
         try:
-            r_body = rp.read_text(encoding="utf-8", errors="replace").strip()
+            r_body = rp.read_text(encoding="utf-8", errors="replace").rstrip()
         except Exception:
             r_body = ""
         seen_files.add(r_rel)
@@ -836,15 +879,19 @@ def _collect_standards_excerpt(ws: Path, max_total_chars: int = 9000) -> tuple[l
     used = 0
     for rel, body in ordered_entries:
         found.append(rel)
-        if not body:
+        if not body.strip():
             continue
         remaining = max_total_chars - used
         if remaining <= 200:
-            chunks.append(f"### `{rel}` (路径已发现，超内联预算，请仅按需定向 `read_file`)")
+            toc = _extract_markdown_toc_after(body, 0)
+            toc_block = ("\n剩余章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
+            chunks.append(f"### `{rel}` (路径已发现，超内联预算，请仅按需定向 `read_file`){toc_block}")
             continue
         clipped = body[:remaining]
         if len(body) > remaining:
-            clipped += f"\n... [truncated; full file at `{rel}`, 请仅按需定向 `read_file`]"
+            toc = _extract_markdown_toc_after(body, remaining)
+            toc_block = ("\n剩余章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
+            clipped += f"\n... [truncated; full file at `{rel}`, 请仅按需定向 `read_file`]{toc_block}"
         chunks.append(f"### `{rel}`\n{clipped}")
         used += len(clipped)
     if not chunks:
@@ -1100,7 +1147,7 @@ def _compute_incremental_patch(prev_patch: str, curr_patch: str, max_chars: int 
         )
     )
     if not delta.strip():
-        return "(本轮 patch 与上一轮无差异)"
+        return _NO_INCREMENTAL_DIFF_MARKER
     if len(delta) > max_chars:
         return delta[:max_chars] + "\n... [incremental diff truncated]"
     return delta
@@ -1594,7 +1641,7 @@ def _deterministic_gatekeeper_merge(
 
 
 class ManagedSession:
-    """Cache-Aware Persistent Agent Session enforcing TTL (<240s) + Context Watermark (<100k) guard.
+    """Cache-Aware Persistent Agent Session enforcing TTL (<270s) + Context Watermark (<100k) guard.
 
     Never switches model tier on a live session (which would invalidate 100% of prefix cache).
     Measures real context growth via `tokens_used(handle)` (falling back to heuristic estimation
@@ -1788,11 +1835,11 @@ local_gate_timeout_seconds = int(args.get("local_gate_timeout_seconds", 90))
 requested_tier = str(args.get("tier") or "auto").strip()
 profile = str(args.get("profile") or "balanced").strip().lower()
 blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
-cache_ttl_seconds = int(args.get("cache_ttl_seconds", 240))
+cache_ttl_seconds = int(args.get("cache_ttl_seconds", 270))
 context_watermark_tokens = int(args.get("context_watermark_tokens", 100_000))
 same_round_turn2_watermark_tokens = int(args.get("same_round_turn2_watermark_tokens", 180_000))
 single_session_review_max_tokens = int(args.get("single_session_review_max_tokens", 35_000))
-dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 80_000))
+dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 50_000))
 inline_diff_max_bytes = int(args.get("inline_diff_max_bytes", 45_000))
 force_dual_session_review = bool(args.get("force_dual_session_review", False))
 commit_mode = str(args.get("commit_mode") or "auto").strip().lower()
@@ -1951,7 +1998,7 @@ if p2_fix_mode:
 
 log(
     f"[Pre-Flight] task_id={task_id} tier={tier} profile={profile} policy={blocking_policy} "
-    f"models(plan={models['planner']}, work={models['implementer']}, rev={models['reviewer']}, commit={commit_model}) "
+    f"models(plan={models['planner']}, work={models['implementer']}, rev={models['reviewer']}, p2_rev={models.get('p2_reviewer') or models['reviewer']}, commit={commit_model}) "
     f"agent_type=self skip_plan={skip_plan} skip_impl={skip_impl} p2_fix={p2_fix_mode} closeout_only={closeout_only} "
     f"standards={standards_files}"
     + (f" build_env=detected" if build_env_hint else "")
@@ -2520,7 +2567,7 @@ try:
 - **需求**: {requirement}
 
 输出要求：
-1. `plan_markdown` 必须包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
+1. `plan_markdown` 必须包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`；对每个既有目标文件与待改测试文件须提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
 2. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）。
 3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令）。
 4. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。"""
@@ -2681,7 +2728,7 @@ try:
 - **子目标**: {grp['goal']}
 
 要求：
-1. 只读必要上下游接口，精准实施本分组代码与单测。
+1. 只读必要上下游接口，优先按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），精准实施本分组代码与单测。
 2. 运行本分组快速验证命令（如有：{fast_verify_cmds}），结束前用 `manage_task(Action="kill")` 清理所有残留后台任务。
 3. 返回精简实施摘要（无需手动调用 MCP 落盘）。"""
 
@@ -2754,7 +2801,7 @@ try:
 {selected_p2_bullets}
 
 要求：
-1. **严格仅修复上述选定的 P2 项**，不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
+1. **严格仅修复上述选定的 P2 项**，优先按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
 2. {verify_instruction_fix}
 3. 结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`。
 4. 返回 JSON 结构结果（`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
@@ -2782,7 +2829,7 @@ try:
 
 ---
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：
-1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，**禁止随意扩大改动范围**。
+1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，优先按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），**禁止随意扩大改动范围**。
 2. {verify_instruction_r1}
 3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（`round=1`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
@@ -3010,7 +3057,8 @@ try:
     )
 
     _p2_string_format_note = (
-        "`p2_issues` 必须为纯字符串数组（如 `\"file.py:42 — 建议...\"`，严禁返回对象）。"
+        "`p2_issues` 必须为纯字符串数组（如 `\"file.py:42 — 建议...\"`，严禁返回对象），"
+        "且仅收录需要修改代码的可行动改进建议；经核验属合理必要适配、无需修改的说明仅写入 `markdown_report`。"
     )
     _p01_object_format_note = (
         "`p0_issues` / `p1_issues` 必须提供 `location`（`file:line`）、`title`、`evidence` 与 `fix_criteria` 4 字段对象"
@@ -3070,6 +3118,54 @@ try:
 4. 返回 JSON（`axis="standards"`）。"""
 
 
+    def _build_recheck_cold_prefix(
+        bundle: dict,
+        patch_rel: str,
+        gate_summary_text: str,
+    ) -> str:
+        if len(static_plan_text) <= 3000:
+            plan_summary = static_plan_text
+        else:
+            ac_lines = [
+                line.strip()
+                for line in static_plan_text.splitlines()
+                if re.search(r"\bAC-\d+\b", line)
+            ]
+            if ac_lines:
+                plan_summary = (
+                    f"（完整规划较长，已精简为 AC 摘要；完整文件位于 `{plan_path}`，仅按需有界 `read_file`）\n"
+                    + "\n".join(ac_lines[:40])
+                )
+                if len(plan_summary) > 3000:
+                    plan_summary = plan_summary[:3000] + f"\n... [truncated; full plan at `{plan_path}`]"
+            else:
+                plan_summary = (
+                    static_plan_text[:3000]
+                    + f"\n... [truncated; full plan at `{plan_path}`，仅按需有界 `read_file`]"
+                )
+
+        stat_parts = [
+            s for s in (bundle.get("diff_stat") or "", bundle.get("staged_diff_stat") or "") if s.strip()
+        ]
+        stat_block = "\n".join(stat_parts) if stat_parts else (bundle.get("status") or "(clean)")
+
+        return f"""## [Layer 1 · Static] 仓库编码规范与工程基线（已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
+{standards_excerpt}
+
+## [Layer 1 · Static] 精简规划 / AC 摘要（`{plan_path}`）
+{plan_summary}
+
+## [Layer 2 · Round Context · Recheck Lightweight] 复审轻量化上下文快照
+- **实施交接文档**: `{impl_handoff_rel}`
+- **实施摘要**: {impl_res.get("summary", "")}
+- **本地门禁**: {gate_summary_text}
+- **变更文件清单**: {bundle.get("changed_files") or []}
+- **完整基线补丁路径**: `{patch_rel}`（仅按需查单段，严禁整文件通读）
+```text
+{stat_block}
+```"""
+
+
     def _build_spec_tail(
         round_num: int,
         is_recheck: bool,
@@ -3078,21 +3174,27 @@ try:
         oop_files: list[str],
         p2_recheck_items: list[str] | None = None,
         gate_summary: str = "",
+        dedup_from_turn1: bool = False,
     ) -> str:
         oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
         gate_block = f"- **本轮本地门禁（Round {round_num}）**: {gate_summary}\n" if (is_recheck and gate_summary) else ""
+        turn1_dedup_note = "- **增量 Diff 与待核验清单（去重）**: 本轮增量 Diff 与待核验清单已在 Turn 1 上文完整提供，此处不重复注入，请直接复用上文内容执行 Spec 轴独立核验。"
         if p2_recheck_items:
-            p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
-            return f"""---
-### 复审任务指令（Spec 轴 · Round {round_num} · P2 顺手修复严格范围锁定）
-本轮为 **P2 顺手修复续跑双轴复审**（**严禁被 Standards 轴掩盖**），严格遵守 **P2 严格范围锁定**：
-{oop_line}
-- **本轮用户选修的 P2 项（必核验）**:
+            if dedup_from_turn1:
+                recheck_body = f"{gate_block}{turn1_dedup_note}"
+            else:
+                p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
+                recheck_body = f"""- **本轮用户选修的 P2 项（必核验）**:
 {p2_bullets}
 {gate_block}- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
 ```diff
 {inc_diff}
-```
+```"""
+            return f"""---
+### 复审任务指令（Spec 轴 · Round {round_num} · P2 顺手修复严格范围锁定）
+本轮为 **P2 顺手修复续跑双轴复审**（**严禁被 Standards 轴掩盖**），严格遵守 **P2 严格范围锁定**：
+{oop_line}
+{recheck_body}
 要求：
 1. 核心核验：① 上述选修 P2 项是否彻底按要求落实（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否破坏既有 `AC-*` 或引入范围蔓延。
 2. **严格范围锁定**：严禁对未改动的老代码或用户未选修的其余 P2 项开新 P1，严禁发散新的主观 P2 建议。
@@ -3111,16 +3213,20 @@ try:
 {_reviewer_noise_guard}
 2. **证据门槛与返回格式（强制）**：每条 `p0_issues` / `p1_issues` 必须引用对应 `AC-*`/规划条目并提供 `location`、`title`、`evidence`、`fix_criteria` 4 字段对象（或完整含证据字符串）；{_p2_string_format_note} 说明微调类归入 `p2_issues`。
 3. 返回 JSON（`axis="spec"`），`markdown_report` 中附逐条 AC 核对表。"""
-        return f"""---
-### 复审任务指令（Spec 轴 · Round {round_num} · Scope Lock）
-本轮为增量复审（**严禁被 Standards 轴掩盖**），严格遵守 **Scope Lock（复审范围锁定）**：
-{oop_line}
-- **上一轮未清零阻断项**:
+        if dedup_from_turn1:
+            recheck_body = f"{gate_block}{turn1_dedup_note}"
+        else:
+            recheck_body = f"""- **上一轮未清零阻断项**:
 {chr(10).join(f'  - {x}' for x in prev_blocking) or '  - 无'}
 {gate_block}- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
 ```diff
 {inc_diff}
-```
+```"""
+        return f"""---
+### 复审任务指令（Spec 轴 · Round {round_num} · Scope Lock）
+本轮为增量复审（**严禁被 Standards 轴掩盖**），严格遵守 **Scope Lock（复审范围锁定）**：
+{oop_line}
+{recheck_body}
 要求：
 1. 逐条核验上一轮 `[Spec]` 阻断项与对应 AC 是否彻底达成，并检查本轮修复是否破坏既有 AC 或引入范围蔓延。
 2. **禁止对未改动的老代码新开主观 P1**。
@@ -3164,10 +3270,23 @@ try:
         prev_blocking_all = [*(final_review.get("p0_issues") or []), *(final_review.get("p1_issues") or [])] if (final_review and not is_p2_first_recheck) else []
         oop_files = gate_res.get("out_of_plan_files") or []
 
+        is_recheck_round = (not is_first_loop_round) or p2_fix_mode
+        has_real_inc_diff = bool(inc_diff.strip()) and inc_diff.strip() != _NO_INCREMENTAL_DIFF_MARKER
+        use_recheck_cold_prefix = is_recheck_round and has_real_inc_diff
+        active_cold_prefix = (
+            _build_recheck_cold_prefix(diff_bundle, patch_rel, gate_summary)
+            if use_recheck_cold_prefix
+            else shared_static_prefix
+        )
+
         # Decide Review Architecture on first loop round by measured payload tokens + patch bytes + tier
         if is_first_loop_round:
-            payload_tokens = _est_tokens(shared_static_prefix)
+            payload_tokens = _est_tokens(active_cold_prefix)
             patch_bytes = int(diff_bundle.get("patch_bytes") or 0)
+            p2_rev_model = models.get("p2_reviewer") or models.get("reviewer") or "Gemini Neon (Medium)"
+            single_rev_model = p2_rev_model if p2_fix_mode else models["reviewer"]
+            std_rev_model = p2_rev_model if p2_fix_mode else models["standards_reviewer"]
+            spec_rev_model = p2_rev_model if p2_fix_mode else models["spec_reviewer"]
             use_dual_sessions = (
                 force_dual_session_review
                 or tier == "L"
@@ -3177,37 +3296,39 @@ try:
             if use_dual_sessions:
                 review_mode = "dual-session-parallel"
                 standards_reviewer = ManagedSession(
-                    role_base=f"Standards Reviewer ({models['standards_reviewer']})",
+                    role_base=f"Standards Reviewer ({std_rev_model})",
                     type_name="self",
-                    model=models["standards_reviewer"],
+                    model=std_rev_model,
                     ttl_seconds=cache_ttl_seconds,
                     watermark_tokens=context_watermark_tokens,
-                    display_model=models["standards_reviewer"],
+                    display_model=std_rev_model,
                 )
                 spec_reviewer = ManagedSession(
-                    role_base=f"Spec Reviewer ({models['spec_reviewer']})",
+                    role_base=f"Spec Reviewer ({spec_rev_model})",
                     type_name="self",
-                    model=models["spec_reviewer"],
+                    model=spec_rev_model,
                     ttl_seconds=cache_ttl_seconds,
                     watermark_tokens=context_watermark_tokens,
-                    display_model=models["spec_reviewer"],
+                    display_model=spec_rev_model,
                 )
-                reviewer_label = f"Standards={models['standards_reviewer']}, Spec={models['spec_reviewer']}"
+                reviewer_label = f"Standards={std_rev_model}, Spec={spec_rev_model}"
             else:
                 review_mode = "single-session-two-turn"
                 single_reviewer = ManagedSession(
-                    role_base=f"Dual-Axis Reviewer ({models['reviewer']})",
+                    role_base=f"Dual-Axis Reviewer ({single_rev_model})",
                     type_name="self",
-                    model=models["reviewer"],
+                    model=single_rev_model,
                     ttl_seconds=cache_ttl_seconds,
                     watermark_tokens=context_watermark_tokens,
-                    display_model=models["reviewer"],
+                    display_model=single_rev_model,
                 )
-                reviewer_label = models["reviewer"]
+                reviewer_label = single_rev_model
             log(
                 f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) "
                 f"patch_bytes={patch_bytes} (threshold={dual_session_patch_bytes}) "
                 f"tier={tier} -> mode={review_mode}"
+                + (f" p2_rev={p2_rev_model}" if p2_fix_mode else "")
+                + (" prefix=recheck-light" if use_recheck_cold_prefix else "")
             )
 
         phase(f"4. Independent Dual-Axis Review ({review_mode} · Round {round_num})")
@@ -3224,8 +3345,8 @@ try:
             assert single_reviewer is not None
             if run_standards:
                 std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg, gate_summary=gate_summary)
-                std_warm = std_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + std_tail)
-                std_cold = shared_static_prefix + "\n\n" + std_tail
+                std_warm = std_tail if not is_first_loop_round else (active_cold_prefix + "\n\n" + std_tail)
+                std_cold = active_cold_prefix + "\n\n" + std_tail
                 standards_res, _ = await single_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
             else:
                 standards_res = {
@@ -3240,11 +3361,33 @@ try:
                 log(f"[Axis Skip R{round_num}] Standards axis inherited PASS (0 Token)")
 
             if run_spec:
-                spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg, gate_summary=gate_summary)
+                can_dedup_turn2 = bool(
+                    run_standards
+                    and single_reviewer.handle is not None
+                    and ((not is_first_loop_round) or bool(p2_recheck_arg))
+                )
+                spec_warm = _build_spec_tail(
+                    round_num,
+                    not is_first_loop_round,
+                    prev_blocking_all,
+                    inc_diff,
+                    oop_files,
+                    p2_recheck_items=p2_recheck_arg,
+                    gate_summary=gate_summary,
+                    dedup_from_turn1=can_dedup_turn2,
+                )
+                spec_cold = active_cold_prefix + "\n\n" + _build_spec_tail(
+                    round_num,
+                    not is_first_loop_round,
+                    prev_blocking_all,
+                    inc_diff,
+                    oop_files,
+                    p2_recheck_items=p2_recheck_arg,
+                    gate_summary=gate_summary,
+                    dedup_from_turn1=False,
+                )
                 # In single-session mode, Turn 2 reuses Turn 1's warmed prefix cache (~90% hit)
                 # with a relaxed same-round watermark to avoid idle=0s cold restarts.
-                spec_warm = spec_tail
-                spec_cold = shared_static_prefix + "\n\n" + spec_tail
                 turn2_watermark = (
                     max(context_watermark_tokens, same_round_turn2_watermark_tokens)
                     if (run_standards and single_reviewer.handle is not None)
@@ -3284,8 +3427,8 @@ try:
                         "summary": "Inherited PASS (axis skipped on incremental re-review).",
                     }
                 std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg, gate_summary=gate_summary)
-                std_warm = std_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + std_tail)
-                std_cold = shared_static_prefix + "\n\n" + std_tail
+                std_warm = std_tail if not is_first_loop_round else (active_cold_prefix + "\n\n" + std_tail)
+                std_cold = active_cold_prefix + "\n\n" + std_tail
                 res, _ = await standards_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
                 return res
 
@@ -3302,8 +3445,8 @@ try:
                         "summary": "Inherited PASS (axis skipped on incremental re-review).",
                     }
                 spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg, gate_summary=gate_summary)
-                spec_warm = spec_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + spec_tail)
-                spec_cold = shared_static_prefix + "\n\n" + spec_tail
+                spec_warm = spec_tail if not is_first_loop_round else (active_cold_prefix + "\n\n" + spec_tail)
+                spec_cold = active_cold_prefix + "\n\n" + spec_tail
                 res, _ = await spec_reviewer.run_turn(spec_warm, spec_cold, AXIS_REVIEW_SCHEMA, f"Spec R{round_num}")
                 return res
 

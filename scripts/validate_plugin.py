@@ -193,6 +193,13 @@ def validate_structure() -> list[str]:
             "verified_fast_commands",
             "verified_full_commands",
             "env_pitfalls",
+            "p2_reviewer",
+            "_build_recheck_cold_prefix",
+            "_extract_markdown_toc_after",
+            "dedup_from_turn1",
+            "可行动改进建议",
+            "file:start-end",
+            "严禁对 >800 行既有大文件无界逐段通读",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -210,6 +217,8 @@ def validate_structure() -> list[str]:
             "inherit_previous_p2",
             "_matches_tier_l",
             "_extract_routed_markdown_paths",
+            "p2_reviewer",
+            "dual_session_patch_bytes",
         ):
             if mcp_tok not in mcp_src:
                 errors.append(f"handoff_mcp_server.py missing v2.1.3 token: {mcp_tok}")
@@ -224,13 +233,16 @@ def validate_structure() -> list[str]:
     reviewer_md = PLUGIN_ROOT / "agents" / "planner-reviewer.md"
     if reviewer_md.exists():
         rev_src = reviewer_md.read_text(encoding="utf-8")
-        for r_tok in (">800 行", "严禁重复执行已通过的全量测试/校验命令", "p2_issues", "verified_fast_commands"):
+        for r_tok in (">800 行", "严禁重复执行已通过的全量测试/校验命令", "p2_issues", "verified_fast_commands", "file:start-end", "可行动改进建议"):
             if r_tok not in rev_src:
                 errors.append(f"agents/planner-reviewer.md missing v2.1.3 discipline: {r_tok}")
 
     impl_md = PLUGIN_ROOT / "agents" / "code-implementer.md"
-    if impl_md.exists() and "suggested_commit" not in impl_md.read_text(encoding="utf-8"):
-        errors.append("agents/code-implementer.md missing v2.1.3 suggested_commit guidance")
+    if impl_md.exists():
+        impl_src = impl_md.read_text(encoding="utf-8")
+        for i_tok in ("suggested_commit", "file:start-end", "严禁对 >800 行既有大文件无界逐段通读"):
+            if i_tok not in impl_src:
+                errors.append(f"agents/code-implementer.md missing v2.1.3 guidance: {i_tok}")
 
     readme_md = PLUGIN_ROOT / "README.md"
     badge_ver = version.replace("-", "--")
@@ -2071,12 +2083,12 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
         assert rev_ids[2] != rev_ids[0], f"Cross-round R2 must reboot under 100k watermark: {rev_ids}"
         assert any("review_reboots=1" in l for l in logs_wm), logs_wm
 
-    # Large patch_bytes > dual_session_patch_bytes (80_000) routes to dual-session-parallel
+    # Large patch_bytes > dual_session_patch_bytes (50_000) routes to dual-session-parallel
     with tempfile.TemporaryDirectory() as tmpdir:
         ws = Path(tmpdir)
         tid = "20261223-v211-large-patch"
         tdir = _setup_repo(ws, tid)
-        # Modify tracked app.py so git diff -U6 captures >80KB (single untracked files are capped at 12KB in diff bundle)
+        # Modify tracked app.py so git diff -U6 captures >50KB (single untracked files are capped at 12KB in diff bundle)
         (ws / "app.py").write_text(
             "def greet() -> str:\n    return 'large'\n\nDATA = [\n"
             + ("    'padding_line_for_dual_session_routing_check',\n" * 1800)
@@ -2102,7 +2114,7 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
             ws,
             DualRouteAgent,
         )
-        assert any("mode=dual-session-parallel" in l and "patch_bytes=" in l and "threshold=80000" in l for l in logs_dp), logs_dp
+        assert any("mode=dual-session-parallel" in l and "patch_bytes=" in l and "threshold=50000" in l for l in logs_dp), logs_dp
 
     # 11d. AC-4: Post-Phase-6 Committer tokens included in FINAL_SUMMARY + by_model + economy/template 0-token commit
     with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
@@ -2247,10 +2259,10 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
     struct_item_b = "[Standards] `other.py:3` — Legacy polish | 证据: other | 修复标准: fix other"
     assert _dedup_fn([struct_item, struct_item_b]) == [struct_item, struct_item_b]
 
-    # Verify SKILL.md documents patch_bytes > 80KB dual-session auto-routing in both table and param description
+    # Verify SKILL.md documents patch_bytes > 50KB dual-session auto-routing in both table and param description
     skill_lines = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8").splitlines()
-    assert any("Phase 4 R1" in l and "patch_bytes > 80KB" in l for l in skill_lines), "SKILL.md routing table missing patch_bytes > 80KB"
-    assert any("force_dual_session_review" in l and "patch_bytes > 80KB" in l for l in skill_lines), "SKILL.md force_dual_session_review missing patch_bytes > 80KB"
+    assert any("Phase 4 R1" in l and "patch_bytes > 50KB" in l for l in skill_lines), "SKILL.md routing table missing patch_bytes > 50KB"
+    assert any("force_dual_session_review" in l and "patch_bytes > 50KB" in l for l in skill_lines), "SKILL.md force_dual_session_review missing patch_bytes > 50KB"
 
 
 def run_workflow_v212_prompt_and_metrics_tests() -> None:
@@ -2501,7 +2513,7 @@ def run_workflow_v213_fixes_and_savings_tests() -> None:
         "ROUTED_STANDARDS_SOURCES", "_CORE_STD_NAMES", "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
         "_matches_any_keyword", "_matches_tier_l", "_infer_tier",
         "_format_usage_metrics", "_format_by_model_summary",
-        "_validate_suggested_commit", "_extract_routed_markdown_paths", "_collect_standards_excerpt",
+        "_validate_suggested_commit", "_extract_routed_markdown_paths", "_extract_markdown_toc_after", "_collect_standards_excerpt",
         "_format_structured_issues",
         "SCOUT_SCHEMA", "IMPL_SCHEMA", "ISSUE_ITEM_SCHEMA", "AXIS_REVIEW_SCHEMA",
     }
@@ -2889,6 +2901,511 @@ def run_workflow_v213_fixes_and_savings_tests() -> None:
         assert "Gemini Helium (High)" not in st_msfb["metrics"]["by_model"]
 
 
+def run_workflow_perf_and_cost_opt_tests() -> None:
+    """Scenario 14: 5 perf & cost-convergence improvements (P0-1 ~ P1-3) + legacy state compat."""
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_perf14", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    # Extract workflow helpers & constants for direct unit assertions
+    helper_ns: dict = {
+        "re": re,
+        "Path": Path,
+        "STANDARDS_CANDIDATES": (
+            "AGENTS.md", "CLAUDE.md", "CODING_STANDARDS.md", "CONTRIBUTING.md",
+            "STYLE_GUIDE.md", ".github/CONTRIBUTING.md", "docs/CODING_STANDARDS.md",
+        ),
+    }
+    wf_tree = ast.parse(wf_src, filename="agy_pdd_workflow.py", type_comments=False)
+    wanted = {
+        "TIER_MODEL_MATRIX", "ROUTED_STANDARDS_SOURCES", "_CORE_STD_NAMES",
+        "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
+        "_extract_model_overrides", "_resolve_tier_models",
+        "_extract_routed_markdown_paths", "_extract_markdown_toc_after",
+        "_collect_standards_excerpt",
+    }
+    for node in wf_tree.body:
+        name = None
+        if isinstance(node, ast.FunctionDef):
+            name = node.name
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        if name in wanted:
+            seg = ast.get_source_segment(wf_src, node)
+            assert seg, f"Unable to extract {name}"
+            exec(compile(seg, "agy_pdd_workflow.py", "exec"), helper_ns)
+
+    def _setup_perf_repo(ws: Path, tid: str, profile: str = "balanced", plan_text: str | None = None, omit_p2_rev: bool = False) -> Path:
+        _init_temp_git_repo(ws)
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        prof_models = dict(helper_ns["TIER_MODEL_MATRIX"][profile]["M"])
+        if omit_p2_rev:
+            prof_models.pop("p2_reviewer", None)
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "perf14 test",
+                "requirement": "验证 5 项性能优化与成本收敛",
+                "tier": "M",
+                "profile": profile,
+                "status": "READY_FOR_IMPL",
+                "model_display_names": prof_models,
+                "models": prof_models,
+                "git_baseline": {"is_git_repo": True, "base_head": base_head, "branch": branch, "initial_dirty_files": ["pre_dirty.txt"]},
+                "plan_contract": {
+                    "ac_ids": ["AC-1", "AC-2"],
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": ["python3 -c 'print(1)'"],
+                    "parallel_groups": [],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        default_plan = "# Plan\n- AC-1: update greet.\n- AC-2: preserve compatibility.\n"
+        (tdir / "01-plan-handoff.md").write_text(plan_text or default_plan, encoding="utf-8")
+        (ws / ".handoff" / ".active-workflow.json").write_text(
+            json.dumps({"task_id": tid, "state_path": str(tdir / "state.json")}),
+            encoding="utf-8",
+        )
+        return tdir
+
+    # 14a & 14b (P0-1): recheck_cold_prefix, Turn 2 spec_warm dedup, spec_cold self-contained, Axis Skip self-contained, empty inc_diff fallback
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261223-perf14-recheck"
+        long_plan = "# Plan\n" + ("background detail line\n" * 160) + "- AC-1: first requirement.\n- AC-2: second requirement.\n"
+        _setup_perf_repo(ws, tid, plan_text=long_plan)
+        huge_marker = "HUGE_BASELINE_DIFF_MARKER_DO_NOT_INLINE_IN_RECHECK"
+        rev_prompts: list[tuple[str, str]] = []
+        usage_map: dict[int, dict[str, int]] = {}
+        ctr = [0]
+        round_seen = {"rev_calls": 0, "work_calls": 0}
+
+        class RecheckDedupAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                ctr[0] += 1
+                self.iid = ctr[0]
+                self.role = role
+                self.model = model
+                self.conversation_id = f"p14-rd-{self.iid}"
+                usage_map[self.iid] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        round_seen["work_calls"] += 1
+                        if round_seen["work_calls"] == 1:
+                            (ws / "app.py").write_text(
+                                f"def greet() -> str:\n    return 'v1'\n# {huge_marker}\n" + ("# pad\n" * 200),
+                                encoding="utf-8",
+                            )
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1"}
+                        (ws / "app.py").write_text(
+                            f"def greet() -> str:\n    return 'v2_fixed'\n# {huge_marker}\n" + ("# pad\n" * 200),
+                            encoding="utf-8",
+                        )
+                        return {"round": 2, "tests_passed": True, "impl_markdown": "r2", "summary": "r2"}
+                    round_seen["rev_calls"] += 1
+                    idx = round_seen["rev_calls"]
+                    rev_prompts.append((self.role, prompt))
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    if idx <= 2:
+                        # R1: both axes report P1 so R2 runs BOTH axes and exercises Turn 2 dedup
+                        if axis == "standards":
+                            return {
+                                "axis": "standards",
+                                "passed": False,
+                                "p0_issues": [],
+                                "p1_issues": [{"location": "app.py:1", "title": "std fix", "evidence": "e1", "fix_criteria": "f1"}],
+                                "p2_issues": [],
+                                "markdown_report": "std r1",
+                                "summary": "std r1",
+                            }
+                        return {
+                            "axis": "spec",
+                            "passed": False,
+                            "p0_issues": [],
+                            "p1_issues": [{"location": "app.py:2", "title": "AC-1 fix", "evidence": "e2", "fix_criteria": "f2"}],
+                            "p2_issues": [],
+                            "markdown_report": "spec r1",
+                            "summary": "spec r1",
+                        }
+                    if idx == 3:
+                        # Right after R2 Turn 1 (warm reuse), keep tokens low so R2 Turn 2 uses spec_warm dedup
+                        usage_map[self.iid] = {"input_tokens": 10_000, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 10_000}
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        def _tok_fn(handle):
+            return dict(usage_map.get(getattr(handle, "iid", -1), {}))
+
+        _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            RecheckDedupAgent,
+            fake_tokens_used=_tok_fn,
+        )
+        assert len(rev_prompts) == 4, f"Expected 4 review turns (R1x2 + R2x2), got {len(rev_prompts)}"
+        r2_spec_warm = rev_prompts[3][1]
+        assert "Scope Lock" in r2_spec_warm
+        assert "本轮增量 Diff 与待核验清单已在 Turn 1 上文完整提供" in r2_spec_warm
+        assert "上一轮未清零阻断项" not in r2_spec_warm
+        assert "本轮增量 Diff（r1 -> r2）" not in r2_spec_warm
+        assert "严禁对大文件（>800 行）逐段整文件通读" in r2_spec_warm
+        assert "严禁重复执行已通过的全量测试/校验命令" in r2_spec_warm
+
+    # 14a-cold: R2 Turn 2 watermark reboot -> spec_cold uses recheck_cold_prefix AND stays self-contained!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261223-perf14-cold"
+        long_plan = "# Plan\n" + ("context line\n" * 160) + "- AC-1: first.\n- AC-2: second.\n"
+        _setup_perf_repo(ws, tid, plan_text=long_plan)
+        huge_marker = "BASELINE_ONLY_SENTINEL_XYZ"
+        rev_prompts_cold: list[str] = []
+        usage_cold: dict[int, dict[str, int]] = {}
+        ctr_c = [0]
+        turn_c = [0]
+        work_c = [0]
+
+        class ColdRebootAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                ctr_c[0] += 1
+                self.iid = ctr_c[0]
+                self.role = role
+                self.model = model
+                self.conversation_id = f"p14-cr-{self.iid}"
+                usage_cold[self.iid] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        work_c[0] += 1
+                        val = "v1" if work_c[0] == 1 else "v2"
+                        (ws / "app.py").write_text(f"def greet() -> str:\n    return '{val}'\n" + ("# unchanged\n" * 20) + f"# {huge_marker}\n", encoding="utf-8")
+                        return {"round": (1 if val == "v1" else 2), "tests_passed": True, "impl_markdown": val, "summary": val}
+                    turn_c[0] += 1
+                    rev_prompts_cold.append(prompt)
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    if turn_c[0] == 3:
+                        # Force Turn 2 (idx=4) to exceed same_round_turn2_watermark_tokens (180k) and trigger spec_cold
+                        usage_cold[self.iid] = {"input_tokens": 190_000, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 190_000}
+                    if turn_c[0] <= 2:
+                        return {
+                            "axis": axis,
+                            "passed": False,
+                            "p0_issues": [],
+                            "p1_issues": [{"location": "app.py:1", "title": f"{axis} issue", "evidence": "e", "fix_criteria": "f"}],
+                            "p2_issues": [],
+                            "markdown_report": "fail",
+                            "summary": "fail",
+                        }
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            ColdRebootAgent,
+            fake_tokens_used=lambda h: dict(usage_cold.get(getattr(h, "iid", -1), {})),
+        )
+        assert len(rev_prompts_cold) == 4
+        r2_spec_cold = rev_prompts_cold[3]
+        assert "Recheck Lightweight" in r2_spec_cold
+        assert "AC-1: first." in r2_spec_cold
+        assert "完整基线补丁路径" in r2_spec_cold
+        assert huge_marker not in r2_spec_cold
+        assert "上一轮未清零阻断项" in r2_spec_cold
+        assert "本轮增量 Diff（r1 -> r2）" in r2_spec_cold
+        assert "已在 Turn 1 上文完整提供" not in r2_spec_cold
+
+    # 14b-skip: Axis Skip (run_standards=False) keeps Turn 2 self-contained
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261223-perf14-axisskip"
+        _setup_perf_repo(ws, tid)
+        rev_prompts_skip: list[str] = []
+        turn_s = [0]
+        work_s = [0]
+
+        class AxisSkipAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.conversation_id = "p14-skip"
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        work_s[0] += 1
+                        val = "v1" if work_s[0] == 1 else "v2"
+                        (ws / "app.py").write_text(f"def greet() -> str:\n    return '{val}'\n", encoding="utf-8")
+                        return {"round": (1 if val == "v1" else 2), "tests_passed": True, "impl_markdown": val, "summary": val}
+                    turn_s[0] += 1
+                    rev_prompts_skip.append(prompt)
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    if turn_s[0] == 2:
+                        return {
+                            "axis": "spec",
+                            "passed": False,
+                            "p0_issues": [],
+                            "p1_issues": [{"location": "app.py:1", "title": "AC-1", "evidence": "e", "fix_criteria": "f"}],
+                            "p2_issues": [],
+                            "markdown_report": "spec fail",
+                            "summary": "spec fail",
+                        }
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            AxisSkipAgent,
+        )
+        assert len(rev_prompts_skip) == 3, len(rev_prompts_skip)
+        assert "已在 Turn 1 上文完整提供" not in rev_prompts_skip[2]
+        assert "上一轮未清零阻断项" in rev_prompts_skip[2]
+        assert "本轮增量 Diff（r1 -> r2）" in rev_prompts_skip[2]
+
+    # 14a-empty: Empty inc_diff in P2 recheck falls back to full shared_static_prefix
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261223-perf14-empty-inc"
+        _setup_perf_repo(ws, tid)
+        p2_prompts_emp: list[str] = []
+
+        class P2SeedEmp:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'same'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": (["minor note"] if axis == "standards" else []), "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _exec_workflow({"task_id": tid, "skip_plan": True}, ws, P2SeedEmp)
+
+        class P2EmptyIncAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        # No change to app.py -> inc_diff is empty
+                        return {"round": 2, "tests_passed": True, "impl_markdown": "noop", "summary": "noop"}
+                    p2_prompts_emp.append(prompt)
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _exec_workflow({"task_id": tid, "p2_fix_all": True, "commit_mode": "template", "auto_cleanup": False}, ws, P2EmptyIncAgent)
+        assert len(p2_prompts_emp) == 2
+        assert "Recheck Lightweight" not in p2_prompts_emp[0]
+        assert "任务净变更 Diff" in p2_prompts_emp[0]
+
+    # 14c (P0-2): Default 18000 budget + TOC extraction with exact 1-based line numbers & fence skipping
+    import inspect
+    sig = inspect.signature(helper_ns["_collect_standards_excerpt"])
+    assert sig.parameters["max_total_chars"].default == 18000, sig
+    toc_sample = (
+        "\n\n# Top Heading\n"
+        "intro\n"
+        "```python\n"
+        "# not a heading\n"
+        "## also not a heading\n"
+        "```\n"
+        "~~~\n"
+        "### tilde comment\n"
+        "~~~\n"
+        "## Second Heading\n"
+        "body line\n"
+        "### Third Heading\n"
+    )
+    offset_after_top = toc_sample.index("intro")
+    toc = helper_ns["_extract_markdown_toc_after"](toc_sample, offset_after_top)
+    assert toc == ["## Second Heading (L12)", "### Third Heading (L14)"], toc
+    # Verify max_headings overflow suffix
+    many_md = "\n".join(f"## Sec {i}" for i in range(1, 35))
+    toc_many = helper_ns["_extract_markdown_toc_after"](many_md, 0, max_headings=30)
+    assert len(toc_many) == 31 and toc_many[-1] == "... (+4 more headings)", toc_many
+    # Verify partial truncation & complete omission attach TOC
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        (ws / "AGENTS.md").write_text(
+            "\n# Core\n" + ("rule detail line\n" * 35) + "## Tail Section\nmore\nSee `extra.md`.\n",
+            encoding="utf-8",
+        )
+        (ws / "extra.md").write_text("# Extra Title\nbody\n## Extra Sub\nend\n", encoding="utf-8")
+        _, excerpt = helper_ns["_collect_standards_excerpt"](ws, max_total_chars=300)
+        assert "剩余章节索引:" in excerpt
+        assert "## Tail Section (L38)" in excerpt, excerpt
+        assert "# Extra Title (L1)" in excerpt and "## Extra Sub (L3)" in excerpt, excerpt
+
+    # 14d (P1-1): Default TTL=270 & dual_session_patch_bytes=50000 across workflow + MCP + 55KB routing
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "check defaults"})
+        st = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))
+        assert st["context_policy"]["cache_ttl_seconds"] == 270
+        assert st["context_policy"]["dual_session_patch_bytes"] == 50000
+    assert "cache_ttl_seconds\", 270" in wf_src
+    assert "dual_session_patch_bytes\", 50_000" in wf_src
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261223-perf14-55k"
+        _setup_perf_repo(ws, tid)
+        # Generate ~58KB patch (>50KB and <80KB)
+        (ws / "app.py").write_text(
+            "def greet() -> str:\n    return '58k'\nDATA = [\n"
+            + ("    'line_between_50kb_and_80kb_threshold_check',\n" * 1150)
+            + "]\n",
+            encoding="utf-8",
+        )
+
+        class Patch55kAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    axis = "standards" if "Standards Reviewer" in self.role else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs_55k = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            Patch55kAgent,
+        )
+        assert any("mode=dual-session-parallel" in l and "threshold=50000" in l for l in logs_55k), logs_55k
+
+    # 14e (P1-2): TIER_MODEL_MATRIX parity (9 cells p2_reviewer), override, legacy fallback, single & dual P2 attribution
+    assert helper_ns["TIER_MODEL_MATRIX"] == mcp_mod.TIER_MODEL_MATRIX
+    for prof_k, tiers_d in helper_ns["TIER_MODEL_MATRIX"].items():
+        for tier_k, slot_d in tiers_d.items():
+            assert slot_d.get("p2_reviewer"), f"Missing p2_reviewer in {prof_k}/{tier_k}"
+    assert helper_ns["_resolve_tier_models"]("M", "balanced", {})["p2_reviewer"] == "Gemini Neon (Medium)"
+    assert helper_ns["_resolve_tier_models"]("M", "balanced", {"p2_reviewer_model": "Gemini Helium (High)"})["p2_reviewer"] == "Gemini Helium (High)"
+
+    for mode_case in ("single", "dual-override", "legacy-fallback"):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            tid = f"20261223-perf14-p2m-{mode_case}"
+            tdir = _setup_perf_repo(ws, tid, omit_p2_rev=(mode_case == "legacy-fallback"))
+            seed_usage: dict[int, dict[str, int]] = {}
+            s_ctr = [0]
+
+            class SeedP2Agent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    s_ctr[0] += 1
+                    self.iid = s_ctr[0]
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = f"p14-seed-{self.iid}"
+                    seed_usage[self.iid] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'p2seed'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        axis = "standards" if "Standards 轴" in prompt else "spec"
+                        return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": (["refine helper"] if axis == "standards" else []), "markdown_report": "ok", "summary": "ok"}
+
+                    return _turn()
+
+            _exec_workflow({"task_id": tid, "skip_plan": True}, ws, SeedP2Agent)
+            if mode_case == "legacy-fallback":
+                st_leg = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+                st_leg.get("model_display_names", {}).pop("p2_reviewer", None)
+                st_leg.get("models", {}).pop("p2_reviewer", None)
+                (tdir / "state.json").write_text(json.dumps(st_leg), encoding="utf-8")
+
+            p2_models_seen: list[tuple[str, str]] = []
+            p2_prompts_seen: list[str] = []
+            p2_usage: dict[int, dict[str, int]] = {}
+            p_ctr = [0]
+
+            class RunP2ModelAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    p_ctr[0] += 1
+                    self.iid = p_ctr[0]
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = f"p14-p2m-{self.iid}"
+                    p2_usage[self.iid] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Doc.\"\"\"\n    return 'p2seed'\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        p2_models_seen.append((self.role, self.model))
+                        p2_prompts_seen.append(prompt)
+                        p2_usage[self.iid] = {"input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 500}
+                        axis = "standards" if "Standards 轴" in prompt else "spec"
+                        return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                    return _turn()
+
+            extra_args: dict = {"task_id": tid, "p2_fix_all": True, "commit_mode": "template", "auto_cleanup": False}
+            if mode_case == "dual-override":
+                extra_args["force_dual_session_review"] = True
+                extra_args["p2_reviewer_model"] = "Gemini Helium (High)"
+            _exec_workflow(extra_args, ws, RunP2ModelAgent, fake_tokens_used=lambda h: dict(p2_usage.get(getattr(h, "iid", -1), {})))
+            st_after = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            if mode_case == "single":
+                assert all(m == "Gemini Neon (Medium)" for _, m in p2_models_seen), p2_models_seen
+                assert st_after["metrics"]["phases"]["reviewer"]["model"] == "Gemini Neon (Medium)"
+                assert st_after["metrics"]["by_model"]["Gemini Neon (Medium)"]["total_tokens"] == 500
+                # Turn 2 dedup inside P2 fix single-session!
+                assert "本轮增量 Diff 与待核验清单已在 Turn 1 上文完整提供" in p2_prompts_seen[1]
+            elif mode_case == "dual-override":
+                assert len(p2_models_seen) == 2 and all(m == "Gemini Helium (High)" for _, m in p2_models_seen), p2_models_seen
+                assert st_after["metrics"]["phases"]["standards_reviewer"]["model"] == "Gemini Helium (High)"
+                assert st_after["metrics"]["phases"]["spec_reviewer"]["model"] == "Gemini Helium (High)"
+                assert st_after["metrics"]["by_model"]["Gemini Helium (High)"]["total_tokens"] == 1000
+            else:
+                assert all(m == "Gemini Neon (Medium)" for _, m in p2_models_seen), p2_models_seen
+            assert all("可行动改进建议" in p for p in p2_prompts_seen)
+
+    # 14f (P1-3): Anchor & bounded read contracts present across all target docs & prompts
+    plan_skill = (PLUGIN_ROOT / "skills" / "plan-handoff" / "SKILL.md").read_text(encoding="utf-8")
+    impl_skill = (PLUGIN_ROOT / "skills" / "impl-handoff" / "SKILL.md").read_text(encoding="utf-8")
+    rev_skill = (PLUGIN_ROOT / "skills" / "review-handoff" / "SKILL.md").read_text(encoding="utf-8")
+    proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
+    agy_skill = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    readme_text = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert "file:start-end" in plan_skill and "符号签名" in plan_skill
+    assert "file:start-end" in impl_skill and "严禁对 >800 行既有大文件无界逐段通读" in impl_skill and "TTL < 270s" in impl_skill
+    assert "TTL" in rev_skill and "270s" in rev_skill and "可行动改进建议" in rev_skill
+    assert "< 270s" in proto_md and "50k" in proto_md and "18000" in proto_md
+    assert "p2_reviewer_model" in agy_skill and "50000" in agy_skill and "270s" in agy_skill
+    assert "p2_reviewer_model" in readme_text and "50000" in readme_text and "TTL<270s" in readme_text
+    assert "badge/Release-v2.1.3" in readme_text and "### v2.1.3" in readme_text
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -2933,6 +3450,9 @@ def main() -> None:
 
     run_workflow_v213_fixes_and_savings_tests()
     print("13. Workflow E2E (v2.1.3: frozen model attribution, p2_issues schema/prompt, Tier-L tighten, suggested_commit 0-token reuse, routed standards & Scout->Planner dedup): PASS")
+
+    run_workflow_perf_and_cost_opt_tests()
+    print("14. Workflow E2E (P0-1~P1-3: recheck lightweight prefix, Turn-2 dedup, 18k standards TOC, TTL=270/50KB, p2_reviewer routing & anchor discipline): PASS")
 
 
 if __name__ == "__main__":

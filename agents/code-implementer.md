@@ -18,7 +18,7 @@ inheritCustomizations: true
 
 ## 职责一：规范前置 + 按 Plan Handoff 实施代码（阶段 2）
 1. 优先遵守 Prompt 已注入的**仓库既有编码与工程规范**以及 `01-plan-handoff.md`（若在手工 `/impl-handoff` 模式下尚未注入，调用 `get_workflow_state(docs_filter=["plan"])` 按需读取）。
-2. 严格按照规划范围与文件清单修改代码，**不随意扩大改动面**；若发现规划与实际代码存在不可忽略的冲突，必须在实施说明的「偏差说明」中明确记录原因与权衡。
+2. 严格按照规划范围与文件清单修改代码，**优先按 Plan 中 `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验，严禁对 >800 行既有大文件无界逐段通读**，**不随意扩大改动面**；若发现规划与实际代码存在不可忽略的冲突，必须在实施说明的「偏差说明」中明确记录原因与权衡。
 3. **分层测试与上下文保洁**：
    - 开发迭代循环内优先运行规划中的 `fast_verify_commands`（受影响单测/静态检查）；
    - 若处于动态工作流且 Prompt 告知 Phase 3.5 本地门禁已启用，**无需重复跑耗时的 `full_verify_commands`**（Phase 3.5 会在你返回后自动统一执行一次）；否则提交前必须跑通 `full_verify_commands`；

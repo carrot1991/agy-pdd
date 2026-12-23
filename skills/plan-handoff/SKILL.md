@@ -11,7 +11,7 @@ description: >-
 2. 调用 MCP 工具 `init_workflow` 初始化任务（支持传入 `tier="auto"|"S"|"M"|"L"`、`profile="balanced"|"economy"|"quality"`；若用户指定了已有 `task_id` 则先调用 `get_workflow_state(docs_filter=["plan"])`）。
 3. **优先阅读 `init_workflow` 返回的 `standards_files`**（如 `AGENTS.md`、`CLAUDE.md`、`CONTRIBUTING.md`），确保规划从源头对齐仓库规范。
 4. 按照 `/plan` 的结构化方法深入分析代码库与需求（复杂任务可先由只读 Scout 摸底，再直读 2–3 个核心文件核验细节）：
-   - 明确改动文件清单（新建文件标注 `new:`）、接口/数据契约、边界条件、编号验收标准（`AC-1`, `AC-2`...）；
+   - 明确改动文件清单（新建文件标注 `new:`；对每个既有目标文件与待改测试文件须提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验）、接口/数据契约、边界条件、编号验收标准（`AC-1`, `AC-2`...）；
    - 给出真实可执行的 `fast_verify_commands`（开发循环秒级单测/Lint）与 `full_verify_commands`（Phase 3.5 全量门禁），严禁写占位符；
    - 若需求存在关键歧义，先向用户提出简短选择题确认；否则列出清晰假设后直接出方案。
 5. 调用 MCP 工具 `save_plan_handoff`（传入 `content`、`planned_files`、`fast_verify_commands`、`full_verify_commands`，可选 `tier` 修正与 L 级非重叠 `parallel_groups`），自动完成 0-Token 契约校验并落盘至 `.handoff/<task-id>/01-plan-handoff.md`。

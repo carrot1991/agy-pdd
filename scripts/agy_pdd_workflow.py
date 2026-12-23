@@ -1,4 +1,4 @@
-"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.1.0).
+"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.1.1).
 
 Cache-First, Tier-Routed, Context-Budgeted Architecture:
   0. Deterministic Pre-Flight (0 Token):
@@ -40,6 +40,7 @@ Cache-First, Tier-Routed, Context-Budgeted Architecture:
 import datetime as dt
 import difflib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -1212,6 +1213,7 @@ def _deterministic_gatekeeper_merge(
     spec_res: dict,
     reviewer_label: str,
     review_mode: str,
+    inherit_prev_p2: bool = False,
 ) -> dict:
     """0-Token Deterministic Gatekeeper: merges dual-axis findings, renders 03-review-r<N>.md, updates state."""
     blocking_policy = str(state.get("blocking_policy") or "P0+P1").upper()
@@ -1226,16 +1228,26 @@ def _deterministic_gatekeeper_merge(
     def _dedup(xs: list[str]) -> list[str]:
         out: list[str] = []
         seen: set[str] = set()
+        seen_titles: set[str] = set()
         for x in xs:
-            k = re.sub(r"\s+", " ", re.sub(r"^\[(Standards|Spec)\]\s*", "", x)).lower()
-            if k not in seen:
-                seen.add(k)
-                out.append(x)
+            body = re.sub(r"\s+", " ", re.sub(r"^\[(Standards|Spec)\]\s*", "", x)).strip()
+            k = body.lower()
+            if k in seen:
+                continue
+            is_structured = bool(re.match(r"^`[^`]+`\s*—\s*", body)) or (" | 证据:" in body) or (" | 修复标准:" in body)
+            if not is_structured and k in seen_titles:
+                continue
+            seen.add(k)
+            title_part = re.sub(r"^`[^`]+`\s*—\s*", "", body).split(" | 证据:", 1)[0].split(" | 修复标准:", 1)[0].strip().lower()
+            if title_part:
+                seen_titles.add(title_part)
+            out.append(x)
         return out
 
+    prev_p2 = list((state.get("last_review") or {}).get("p2_issues") or []) if inherit_prev_p2 else []
     p0_issues = _dedup([*std_p0, *spec_p0])
     p1_issues = _dedup([*std_p1, *spec_p1])
-    p2_issues = _dedup([*std_p2, *spec_p2])
+    p2_issues = _dedup([*prev_p2, *std_p2, *spec_p2])
 
     if blocking_policy == "P0":
         blocking_count = len(p0_issues)
@@ -1410,20 +1422,37 @@ class ManagedSession:
             for k in self.retired_usage
         }
 
-    def can_warm_reuse(self, now_ts: float, incoming_tokens: int) -> tuple[bool, str]:
+    def can_warm_reuse(
+        self,
+        now_ts: float,
+        incoming_tokens: int,
+        watermark_override: int | None = None,
+    ) -> tuple[bool, str]:
         if self.handle is None:
             return False, "cold_start"
         idle = now_ts - self.last_active_ts
         if idle >= self.ttl_seconds:
             return False, f"ttl_expired({idle:.0f}s>={self.ttl_seconds}s)"
+        effective_watermark = watermark_override if watermark_override is not None else self.watermark_tokens
         projected = self.est_tokens + incoming_tokens
-        if projected >= self.watermark_tokens:
-            return False, f"watermark_exceeded({projected}>={self.watermark_tokens}, {self.ctx_source})"
+        if projected >= effective_watermark:
+            return False, f"watermark_exceeded({projected}>={effective_watermark}, {self.ctx_source})"
         return True, f"warm_reuse(idle={idle:.0f}s, ctx={self.est_tokens} [{self.ctx_source}])"
 
-    async def run_turn(self, warm_prompt: str, cold_prompt: str, schema: dict, turn_label: str) -> tuple[dict, str]:
+    async def run_turn(
+        self,
+        warm_prompt: str,
+        cold_prompt: str,
+        schema: dict,
+        turn_label: str,
+        watermark_override: int | None = None,
+    ) -> tuple[dict, str]:
         now_ts = time.monotonic()
-        warm_ok, reason = self.can_warm_reuse(now_ts, _est_tokens(warm_prompt))
+        warm_ok, reason = self.can_warm_reuse(
+            now_ts,
+            _est_tokens(warm_prompt),
+            watermark_override=watermark_override,
+        )
         if warm_ok:
             prompt_to_send = warm_prompt
         else:
@@ -1531,9 +1560,14 @@ profile = str(args.get("profile") or "balanced").strip().lower()
 blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
 cache_ttl_seconds = int(args.get("cache_ttl_seconds", 240))
 context_watermark_tokens = int(args.get("context_watermark_tokens", 100_000))
+same_round_turn2_watermark_tokens = int(args.get("same_round_turn2_watermark_tokens", 180_000))
 single_session_review_max_tokens = int(args.get("single_session_review_max_tokens", 35_000))
+dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 80_000))
 inline_diff_max_bytes = int(args.get("inline_diff_max_bytes", 45_000))
 force_dual_session_review = bool(args.get("force_dual_session_review", False))
+commit_mode = str(args.get("commit_mode") or "auto").strip().lower()
+if commit_mode not in ("auto", "llm", "template"):
+    raise ValueError(f"Invalid commit_mode={commit_mode!r}; expected 'auto', 'llm', or 'template'.")
 wf_start_ts = time.monotonic()
 
 workspace_root = Path(WORKSPACES[0]).resolve() if WORKSPACES else Path.cwd().resolve()
@@ -1656,9 +1690,12 @@ state.setdefault("sessions", {"planner_session_id": None, "implementer_session_i
 state["context_policy"] = {
     "cache_ttl_seconds": cache_ttl_seconds,
     "context_watermark_tokens": context_watermark_tokens,
+    "same_round_turn2_watermark_tokens": same_round_turn2_watermark_tokens,
     "single_session_review_max_tokens": single_session_review_max_tokens,
+    "dual_session_patch_bytes": dual_session_patch_bytes,
     "inline_diff_max_bytes": inline_diff_max_bytes,
     "local_gate_timeout_seconds": local_gate_timeout_seconds,
+    "commit_mode": commit_mode,
 }
 
 # Validate mode-specific preconditions before running any agents
@@ -1682,6 +1719,8 @@ if p2_fix_mode:
     avail_p2 = list(last_rev.get("p2_issues") or [])
     selected_p2_items = _resolve_selected_p2_issues(avail_p2, p2_fix_all, p2_fix_items)
 
+state["engine_active"] = True
+state["engine_pid"] = os.getpid()
 _persist_state(workspace_root, task_id, state)
 
 log(
@@ -1809,8 +1848,10 @@ COMMIT_MSG_SCHEMA = {
 
 
 async def _execute_phase6_closeout(impl_summary_text: str) -> dict:
-    """Phase 6: ultra-lean 1-shot commit message + 0-token safe stage/commit/push/cleanup."""
-    phase(f"6. Ultra-Lean Closeout ({commit_model} + 0-Token Safe Git)")
+    """Phase 6: ultra-lean 1-shot commit message (or 0-token template) + 0-token safe stage/commit/push/cleanup."""
+    use_template_commit = (commit_mode == "template") or (commit_mode == "auto" and profile == "economy")
+    cm_phase_label = "0-token-template" if use_template_commit else commit_model
+    phase(f"6. Ultra-Lean Closeout ({cm_phase_label} + 0-Token Safe Git)")
     initial_dirty = git_baseline.get("initial_dirty_files") or []
     is_git_repo = bool(git_baseline.get("is_git_repo", False))
     if not is_git_repo:
@@ -1914,41 +1955,50 @@ Diff 统计：
     commit_data = None
     t_cm = time.monotonic()
     cm_handle = None
-    used_commit_model = commit_model
-    try:
-        cm_handle = agent(
-            commit_prompt,
-            schema=COMMIT_MSG_SCHEMA,
-            role=f"Committer ({commit_model})",
-            type_name="self",
-            workspace="inherit",
-            model=commit_model,
+    if use_template_commit:
+        used_commit_model = "0-token-template"
+        commit_data = _build_commit_message_fallback(requirement, task_files, task_id)
+        phase_metrics["committer"] = _format_usage_metrics(
+            {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            time.monotonic() - t_cm,
         )
-        commit_data = await cm_handle
-    except Exception as exc:
-        err_low = str(exc).lower()
-        fallback_cm = _resolve_model_fallback(commit_model)
-        if fallback_cm and fallback_cm != commit_model and any(k in err_low for k in ("model", "invalid", "unsupported", "entitlement", "quota")):
-            try:
-                log(f"[Committer Fallback] {commit_model} -> {fallback_cm} ({exc})")
-                used_commit_model = fallback_cm
-                cm_handle = agent(
-                    commit_prompt,
-                    schema=COMMIT_MSG_SCHEMA,
-                    role=f"Committer ({fallback_cm})",
-                    type_name="self",
-                    workspace="inherit",
-                    model=fallback_cm,
-                )
-                commit_data = await cm_handle
-            except Exception as exc2:
-                log(f"[Committer Fallback Failed] using 0-token template: {exc2}")
-        else:
-            log(f"[Committer LLM Failed] using 0-token template: {exc}")
+        log(f"[Closeout] commit_mode={commit_mode} profile={profile} -> using 0-token Conventional Commit template")
+    else:
+        used_commit_model = commit_model
+        try:
+            cm_handle = agent(
+                commit_prompt,
+                schema=COMMIT_MSG_SCHEMA,
+                role=f"Committer ({commit_model})",
+                type_name="self",
+                workspace="inherit",
+                model=commit_model,
+            )
+            commit_data = await cm_handle
+        except Exception as exc:
+            err_low = str(exc).lower()
+            fallback_cm = _resolve_model_fallback(commit_model)
+            if fallback_cm and fallback_cm != commit_model and any(k in err_low for k in ("model", "invalid", "unsupported", "entitlement", "quota")):
+                try:
+                    log(f"[Committer Fallback] {commit_model} -> {fallback_cm} ({exc})")
+                    used_commit_model = fallback_cm
+                    cm_handle = agent(
+                        commit_prompt,
+                        schema=COMMIT_MSG_SCHEMA,
+                        role=f"Committer ({fallback_cm})",
+                        type_name="self",
+                        workspace="inherit",
+                        model=fallback_cm,
+                    )
+                    commit_data = await cm_handle
+                except Exception as exc2:
+                    log(f"[Committer Fallback Failed] using 0-token template: {exc2}")
+            else:
+                log(f"[Committer LLM Failed] using 0-token template: {exc}")
 
-    if cm_handle is not None:
-        _record_session_id(state.setdefault("sessions", {}), "committer_session_id", cm_handle, multi=False)
-        phase_metrics["committer"] = _format_usage_metrics(_read_agent_tokens(cm_handle), time.monotonic() - t_cm)
+        if cm_handle is not None:
+            _record_session_id(state.setdefault("sessions", {}), "committer_session_id", cm_handle, multi=False)
+            phase_metrics["committer"] = _format_usage_metrics(_read_agent_tokens(cm_handle), time.monotonic() - t_cm)
 
     if not isinstance(commit_data, dict) or not str(commit_data.get("subject") or "").strip():
         commit_data = _build_commit_message_fallback(requirement, task_files, task_id)
@@ -2067,44 +2117,45 @@ Diff 统计：
         _persist_state(workspace_root, task_id, state)
     return res
 
-# ---------------------------------------------------------------------------
-# 3. Phase 1: Tiered Planning (+ L-tier Scout & Critique) or Reuse Existing Plan
-# ---------------------------------------------------------------------------
-enable_plan_critique = bool(args.get("enable_plan_critique", tier == "L" and profile in ("balanced", "quality")))
+try:
+    # ---------------------------------------------------------------------------
+    # 3. Phase 1: Tiered Planning (+ L-tier Scout & Critique) or Reuse Existing Plan
+    # ---------------------------------------------------------------------------
+    enable_plan_critique = bool(args.get("enable_plan_critique", tier == "L" and profile in ("balanced", "quality")))
 
-if closeout_only:
-    phase("1-5. Skip Planning, Impl & Review (closeout_only=True)")
-    plan_markdown = ""
-    if plan_path:
-        rp = Path(plan_path) if Path(plan_path).is_absolute() else (workspace_root / plan_path)
-        if rp.exists():
-            plan_markdown = rp.read_text(encoding="utf-8")
-    static_plan_text = _strip_volatile_plan_headers(plan_markdown)
-    plan_contract = state.get("plan_contract") or {}
-    planned_files = plan_contract.get("planned_files") or []
-    fast_verify_cmds = plan_contract.get("fast_verify_commands") or []
-    full_verify_cmds = plan_contract.get("full_verify_commands") or plan_contract.get("verify_commands") or fast_verify_cmds
-    parallel_groups = plan_contract.get("parallel_groups") or []
-    log(f"[Closeout Only] task_id={task_id} status={state.get('status')} -> jumping directly to Phase 6 Closeout")
-elif skip_plan:
-    phase("1. Reuse Existing Plan Handoff (Planner Skipped)")
-    resolved_plan_file = Path(plan_path) if Path(plan_path).is_absolute() else (workspace_root / plan_path)
-    plan_markdown = resolved_plan_file.read_text(encoding="utf-8")
-    plan_contract = state.get("plan_contract") or _validate_plan_contract(
-        workspace_root, plan_markdown, [], [], [], []
-    )
-    state["plan_contract"] = plan_contract
-    state["artifacts"]["plan_handoff"] = str(resolved_plan_file.relative_to(workspace_root)) if resolved_plan_file.is_relative_to(workspace_root) else str(resolved_plan_file)
-    _persist_state(workspace_root, task_id, state)
-    log(f"[Plan Reused] task_id={task_id} -> {plan_path}")
-else:
-    scout_brief = ""
-    if tier == "L":
-        phase(f"1a. Parallel Read-Only Codebase Scouts ({models['scout']})")
-        scout_tasks = [
-            (
-                "Codebase & Call-Graph Scout",
-                f"""你是高信噪比只读摸底侦察员（严禁修改文件）。请针对需求快速扫描代码结构、受影响模块、核心接口签名与真实调用链：
+    if closeout_only:
+        phase("1-5. Skip Planning, Impl & Review (closeout_only=True)")
+        plan_markdown = ""
+        if plan_path:
+            rp = Path(plan_path) if Path(plan_path).is_absolute() else (workspace_root / plan_path)
+            if rp.exists():
+                plan_markdown = rp.read_text(encoding="utf-8")
+        static_plan_text = _strip_volatile_plan_headers(plan_markdown)
+        plan_contract = state.get("plan_contract") or {}
+        planned_files = plan_contract.get("planned_files") or []
+        fast_verify_cmds = plan_contract.get("fast_verify_commands") or []
+        full_verify_cmds = plan_contract.get("full_verify_commands") or plan_contract.get("verify_commands") or fast_verify_cmds
+        parallel_groups = plan_contract.get("parallel_groups") or []
+        log(f"[Closeout Only] task_id={task_id} status={state.get('status')} -> jumping directly to Phase 6 Closeout")
+    elif skip_plan:
+        phase("1. Reuse Existing Plan Handoff (Planner Skipped)")
+        resolved_plan_file = Path(plan_path) if Path(plan_path).is_absolute() else (workspace_root / plan_path)
+        plan_markdown = resolved_plan_file.read_text(encoding="utf-8")
+        plan_contract = state.get("plan_contract") or _validate_plan_contract(
+            workspace_root, plan_markdown, [], [], [], []
+        )
+        state["plan_contract"] = plan_contract
+        state["artifacts"]["plan_handoff"] = str(resolved_plan_file.relative_to(workspace_root)) if resolved_plan_file.is_relative_to(workspace_root) else str(resolved_plan_file)
+        _persist_state(workspace_root, task_id, state)
+        log(f"[Plan Reused] task_id={task_id} -> {plan_path}")
+    else:
+        scout_brief = ""
+        if tier == "L":
+            phase(f"1a. Parallel Read-Only Codebase Scouts ({models['scout']})")
+            scout_tasks = [
+                (
+                    "Codebase & Call-Graph Scout",
+                    f"""你是高信噪比只读摸底侦察员（严禁修改文件）。请针对需求快速扫描代码结构、受影响模块、核心接口签名与真实调用链：
 
 需求：{requirement}
 
@@ -2114,10 +2165,10 @@ else:
 要求：
 1. 仅读取与需求强相关的模块、接口定义与调用方，跳过 lockfile / 构建产物 / 无关目录。
 2. 给出精确文件路径、关键符号签名与潜在耦合点，控制在 1500 字以内。""",
-            ),
-            (
-                "Tests & Conventions Scout",
-                f"""你是高信噪比只读摸底侦察员（严禁修改文件）。请快速核实当前仓库的构建/Lint/单测框架、真实可执行命令与同模块测试样例：
+                ),
+                (
+                    "Tests & Conventions Scout",
+                    f"""你是高信噪比只读摸底侦察员（严禁修改文件）。请快速核实当前仓库的构建/Lint/单测框架、真实可执行命令与同模块测试样例：
 
 需求：{requirement}
 
@@ -2128,38 +2179,38 @@ else:
 1. 找出现有的测试目录、1 个同模块代表性单测文件及真实可运行的快速单测命令与全量校验命令。
 2. 禁止编造占位命令，控制在 1000 字以内。
 3. 严禁把超时转后台（未自然退出）的命令记为「已实测 exit 0」；若使用 `node -e` 探测或构造校验命令，末尾必须显式加 `process.exit(0)`，且调用 `finish` 前必须用 `manage_task(Action="kill")` 清理所有残留后台任务。""",
-            ),
-        ]
-        scout_handles = [
-            agent(
-                item[1],
-                schema=SCOUT_SCHEMA,
-                role=f"{item[0]} ({models['scout']})",
-                type_name="self",
-                workspace="inherit",
-                model=models["scout"],
-            )
-            for item in scout_tasks
-        ]
-        t_scouts = time.monotonic()
-        scout_results = await parallel(scout_handles, lambda h: h)
-        scouts_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
-        for sh in scout_handles:
-            _record_session_id(state["sessions"], "scout_session_ids", sh, multi=True)
-            su = _read_agent_tokens(sh)
-            if su:
-                for k in scouts_usage:
-                    scouts_usage[k] += su[k]
-        phase_metrics["scouts"] = _format_usage_metrics(scouts_usage, time.monotonic() - t_scouts)
-        scout_brief = "\n\n".join(
-            f"### Scout: {r['focus']}\n- Relevant files: {r['relevant_files']}\n- Test cmds: {r['test_commands']}\n{r['brief_markdown']}"
-            for r in scout_results
-        )[:12000]
-        log(f"[Scouts] collected ~{_est_tokens(scout_brief)} tokens brief")
+                ),
+            ]
+            scout_handles = [
+                agent(
+                    item[1],
+                    schema=SCOUT_SCHEMA,
+                    role=f"{item[0]} ({models['scout']})",
+                    type_name="self",
+                    workspace="inherit",
+                    model=models["scout"],
+                )
+                for item in scout_tasks
+            ]
+            t_scouts = time.monotonic()
+            scout_results = await parallel(scout_handles, lambda h: h)
+            scouts_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            for sh in scout_handles:
+                _record_session_id(state["sessions"], "scout_session_ids", sh, multi=True)
+                su = _read_agent_tokens(sh)
+                if su:
+                    for k in scouts_usage:
+                        scouts_usage[k] += su[k]
+            phase_metrics["scouts"] = _format_usage_metrics(scouts_usage, time.monotonic() - t_scouts)
+            scout_brief = "\n\n".join(
+                f"### Scout: {r['focus']}\n- Relevant files: {r['relevant_files']}\n- Test cmds: {r['test_commands']}\n{r['brief_markdown']}"
+                for r in scout_results
+            )[:12000]
+            log(f"[Scouts] collected ~{_est_tokens(scout_brief)} tokens brief")
 
-    phase(f"1. Plan & Plan Handoff ({models['planner']} · Tier {tier})")
-    build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
-    plan_prompt = f"""## 仓库既有编码与工程规范（静态基线，方案必须严格遵循）
+        phase(f"1. Plan & Plan Handoff ({models['planner']} · Tier {tier})")
+        build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
+        plan_prompt = f"""## 仓库既有编码与工程规范（静态基线，方案必须严格遵循）
 {standards_excerpt}
 
 ## 仓库目录结构概览
@@ -2181,35 +2232,35 @@ else:
 3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令）。
 4. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。"""
 
-    t_plan = time.monotonic()
-    plan_handle = agent(
-        plan_prompt,
-        schema=PLAN_SCHEMA,
-        role=f"Planner ({models['planner']})",
-        type_name="self",
-        workspace="inherit",
-        model=models["planner"],
-    )
-    plan_res = await plan_handle
-    _record_session_id(state["sessions"], "planner_session_id", plan_handle, multi=False)
-    phase_metrics["planner"] = _format_usage_metrics(_read_agent_tokens(plan_handle), time.monotonic() - t_plan)
+        t_plan = time.monotonic()
+        plan_handle = agent(
+            plan_prompt,
+            schema=PLAN_SCHEMA,
+            role=f"Planner ({models['planner']})",
+            type_name="self",
+            workspace="inherit",
+            model=models["planner"],
+        )
+        plan_res = await plan_handle
+        _record_session_id(state["sessions"], "planner_session_id", plan_handle, multi=False)
+        phase_metrics["planner"] = _format_usage_metrics(_read_agent_tokens(plan_handle), time.monotonic() - t_plan)
 
-    plan_markdown = plan_res["plan_markdown"].strip()
-    rec_tier = str(plan_res.get("recommended_tier") or "").strip().upper()
-    if rec_tier in ("S", "M", "L") and rec_tier != tier and requested_tier.lower() == "auto":
-        log(f"[Tier Refined] {tier} -> {rec_tier} by Planner")
-        tier = rec_tier
-        models = _resolve_tier_models(tier, profile, args)
-        wf_models = _resolve_workflow_models(models)
-        state["tier"] = tier
-        state["model_display_names"] = models
-        state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
-        state["workflow_model_tiers"] = wf_models
+        plan_markdown = plan_res["plan_markdown"].strip()
+        rec_tier = str(plan_res.get("recommended_tier") or "").strip().upper()
+        if rec_tier in ("S", "M", "L") and rec_tier != tier and requested_tier.lower() == "auto":
+            log(f"[Tier Refined] {tier} -> {rec_tier} by Planner")
+            tier = rec_tier
+            models = _resolve_tier_models(tier, profile, args)
+            wf_models = _resolve_workflow_models(models)
+            state["tier"] = tier
+            state["model_display_names"] = models
+            state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
+            state["workflow_model_tiers"] = wf_models
 
-    # Optional L-tier lightweight pre-implementation Plan Critique
-    if tier == "L" and enable_plan_critique:
-        phase(f"1b. Pre-Impl Plan Critique ({models['plan_critic']})")
-        critique_prompt = f"""## 仓库规范基线
+        # Optional L-tier lightweight pre-implementation Plan Critique
+        if tier == "L" and enable_plan_critique:
+            phase(f"1b. Pre-Impl Plan Critique ({models['plan_critic']})")
+            critique_prompt = f"""## 仓库规范基线
 {standards_excerpt}
 
 ## 待审技术规划（Plan Handoff）
@@ -2221,104 +2272,104 @@ else:
 2. 并发竞态、数据一致性或安全隐患；
 3. 不可执行的验收标准或遗漏的关键测试覆盖。
 仅报告真正会引发返工的 `critical_gaps`（无关键漏洞则 `approved=true`）。"""
-        t_crit = time.monotonic()
-        critique_handle = agent(
-            critique_prompt,
-            schema=PLAN_CRITIQUE_SCHEMA,
-            role=f"Plan Critic ({models['plan_critic']})",
-            type_name="self",
-            workspace="inherit",
-            model=models["plan_critic"],
+            t_crit = time.monotonic()
+            critique_handle = agent(
+                critique_prompt,
+                schema=PLAN_CRITIQUE_SCHEMA,
+                role=f"Plan Critic ({models['plan_critic']})",
+                type_name="self",
+                workspace="inherit",
+                model=models["plan_critic"],
+            )
+            critique_res = await critique_handle
+            _record_session_id(state["sessions"], "plan_critic_session_id", critique_handle, multi=False)
+            phase_metrics["plan_critic"] = _format_usage_metrics(_read_agent_tokens(critique_handle), time.monotonic() - t_crit)
+            if not critique_res.get("approved") and critique_res.get("critical_gaps"):
+                gaps_md = "\n".join(f"- {g}" for g in critique_res["critical_gaps"])
+                addendum = critique_res.get("addendum_markdown") or ""
+                plan_markdown += f"\n\n---\n## Plan Critique 补充约束（实施前必遵守）\n{gaps_md}\n\n{addendum}".strip()
+                log(f"[Plan Critique] folded {len(critique_res['critical_gaps'])} critical gap(s) into Plan Handoff")
+            else:
+                log("[Plan Critique] APPROVED (no critical gaps)")
+
+        plan_file = task_dir / "01-plan-handoff.md"
+        plan_file.parent.mkdir(parents=True, exist_ok=True)
+        plan_file.write_text(plan_markdown + "\n", encoding="utf-8")
+        plan_path = str(plan_file.relative_to(workspace_root))
+
+        plan_contract = _validate_plan_contract(
+            workspace_root,
+            plan_markdown,
+            plan_res.get("planned_files") or [],
+            plan_res.get("fast_verify_commands") or [],
+            plan_res.get("full_verify_commands") or [],
+            plan_res.get("parallel_groups") or [],
         )
-        critique_res = await critique_handle
-        _record_session_id(state["sessions"], "plan_critic_session_id", critique_handle, multi=False)
-        phase_metrics["plan_critic"] = _format_usage_metrics(_read_agent_tokens(critique_handle), time.monotonic() - t_crit)
-        if not critique_res.get("approved") and critique_res.get("critical_gaps"):
-            gaps_md = "\n".join(f"- {g}" for g in critique_res["critical_gaps"])
-            addendum = critique_res.get("addendum_markdown") or ""
-            plan_markdown += f"\n\n---\n## Plan Critique 补充约束（实施前必遵守）\n{gaps_md}\n\n{addendum}".strip()
-            log(f"[Plan Critique] folded {len(critique_res['critical_gaps'])} critical gap(s) into Plan Handoff")
-        else:
-            log("[Plan Critique] APPROVED (no critical gaps)")
+        state["plan_contract"] = plan_contract
+        state["status"] = "READY_FOR_IMPL"
+        state["artifacts"]["plan_handoff"] = plan_path
+        _persist_state(workspace_root, task_id, state)
+        log(
+            f"[Plan Saved] {plan_path} ac={len(plan_contract['ac_ids'])} "
+            f"planned_files={len(plan_contract['planned_files'])} warnings={len(plan_contract['warnings'])}"
+        )
 
-    plan_file = task_dir / "01-plan-handoff.md"
-    plan_file.parent.mkdir(parents=True, exist_ok=True)
-    plan_file.write_text(plan_markdown + "\n", encoding="utf-8")
-    plan_path = str(plan_file.relative_to(workspace_root))
+    static_plan_text = _strip_volatile_plan_headers(plan_markdown) if not closeout_only else static_plan_text
+    plan_contract = state.get("plan_contract") or {}
+    planned_files = plan_contract.get("planned_files") or []
+    fast_verify_cmds = plan_contract.get("fast_verify_commands") or []
+    full_verify_cmds = plan_contract.get("full_verify_commands") or plan_contract.get("verify_commands") or fast_verify_cmds
+    parallel_groups = plan_contract.get("parallel_groups") or []
 
-    plan_contract = _validate_plan_contract(
-        workspace_root,
-        plan_markdown,
-        plan_res.get("planned_files") or [],
-        plan_res.get("fast_verify_commands") or [],
-        plan_res.get("full_verify_commands") or [],
-        plan_res.get("parallel_groups") or [],
-    )
-    state["plan_contract"] = plan_contract
-    state["status"] = "READY_FOR_IMPL"
-    state["artifacts"]["plan_handoff"] = plan_path
-    _persist_state(workspace_root, task_id, state)
-    log(
-        f"[Plan Saved] {plan_path} ac={len(plan_contract['ac_ids'])} "
-        f"planned_files={len(plan_contract['planned_files'])} warnings={len(plan_contract['warnings'])}"
+    # ---------------------------------------------------------------------------
+    # 4. Phase 2-3: Cache-Locked Work Agent Implementation (+ Optional L-tier Parallel Groups / P2 Fix)
+    # ---------------------------------------------------------------------------
+    work_session = ManagedSession(
+        role_base=f"Work Agent ({models['implementer']})",
+        type_name="self",
+        model=models["implementer"],
+        ttl_seconds=cache_ttl_seconds,
+        watermark_tokens=context_watermark_tokens,
+        display_model=models["implementer"],
     )
 
-static_plan_text = _strip_volatile_plan_headers(plan_markdown) if not closeout_only else static_plan_text
-plan_contract = state.get("plan_contract") or {}
-planned_files = plan_contract.get("planned_files") or []
-fast_verify_cmds = plan_contract.get("fast_verify_commands") or []
-full_verify_cmds = plan_contract.get("full_verify_commands") or plan_contract.get("verify_commands") or fast_verify_cmds
-parallel_groups = plan_contract.get("parallel_groups") or []
+    start_round = 1
+    if p2_fix_mode:
+        start_round = int((state.get("last_review") or {}).get("round") or state.get("round") or 1) + 1
+    loop_end_round = start_round + max_rounds - 1
+    if p2_fix_mode:
+        state["max_rounds"] = loop_end_round
+        _persist_state(workspace_root, task_id, state)
 
-# ---------------------------------------------------------------------------
-# 4. Phase 2-3: Cache-Locked Work Agent Implementation (+ Optional L-tier Parallel Groups / P2 Fix)
-# ---------------------------------------------------------------------------
-work_session = ManagedSession(
-    role_base=f"Work Agent ({models['implementer']})",
-    type_name="self",
-    model=models["implementer"],
-    ttl_seconds=cache_ttl_seconds,
-    watermark_tokens=context_watermark_tokens,
-    display_model=models["implementer"],
-)
+    single_reviewer = None
+    standards_reviewer = None
+    spec_reviewer = None
+    review_mode = ""
+    prev_patch_text = ""
+    prev_changed_files: set[str] = set()
+    prev_standards_passed = False
+    prev_spec_passed = False
+    prev_p0_keys: set[str] = set()
+    final_review = state.get("last_review") if closeout_only else None
+    impl_res = {"summary": ""}
+    diff_bundle: dict = {}
+    gate_res: dict = {"passed": True, "warnings": [], "out_of_plan_files": []}
+    impl_handoff_rel = ""
+    closeout_result: dict = {
+        "status": "SKIPPED",
+        "committed": False,
+        "commit_sha": "",
+        "push_status": "SKIPPED",
+        "cleaned": False,
+    }
 
-start_round = 1
-if p2_fix_mode:
-    start_round = int((state.get("last_review") or {}).get("round") or state.get("round") or 1) + 1
-loop_end_round = start_round + max_rounds - 1
-if p2_fix_mode:
-    state["max_rounds"] = loop_end_round
-    _persist_state(workspace_root, task_id, state)
+    if not closeout_only:
+        parallel_notes = ""
+        if not skip_impl and not p2_fix_mode and tier == "L" and len(parallel_groups) >= 2:
+            phase(f"2a. Disjoint Sub-Module Parallel Implementation ({models['implementer']} x{len(parallel_groups)})")
 
-single_reviewer = None
-standards_reviewer = None
-spec_reviewer = None
-review_mode = ""
-prev_patch_text = ""
-prev_changed_files: set[str] = set()
-prev_standards_passed = False
-prev_spec_passed = False
-prev_p0_keys: set[str] = set()
-final_review = state.get("last_review") if closeout_only else None
-impl_res = {"summary": ""}
-diff_bundle: dict = {}
-gate_res: dict = {"passed": True, "warnings": [], "out_of_plan_files": []}
-impl_handoff_rel = ""
-closeout_result: dict = {
-    "status": "SKIPPED",
-    "committed": False,
-    "commit_sha": "",
-    "push_status": "SKIPPED",
-    "cleaned": False,
-}
-
-if not closeout_only:
-    parallel_notes = ""
-    if not skip_impl and not p2_fix_mode and tier == "L" and len(parallel_groups) >= 2:
-        phase(f"2a. Disjoint Sub-Module Parallel Implementation ({models['implementer']} x{len(parallel_groups)})")
-
-        def _build_group_prompt(grp: dict) -> str:
-            return f"""## 仓库既有规范基线（静态前缀）
+            def _build_group_prompt(grp: dict) -> str:
+                return f"""## 仓库既有规范基线（静态前缀）
 {standards_excerpt}
 
 ## 完整技术规划（Plan Handoff）
@@ -2335,63 +2386,63 @@ if not closeout_only:
 2. 运行本分组快速验证命令（如有：{fast_verify_cmds}），结束前用 `manage_task(Action="kill")` 清理所有残留后台任务。
 3. 返回精简实施摘要（无需手动调用 MCP 落盘）。"""
 
-        grp_handles = [
-            agent(
-                _build_group_prompt(g),
-                schema=IMPL_SCHEMA,
-                role=f"Parallel Worker:{g['name']} ({models['implementer']})",
-                type_name="self",
-                workspace="inherit",
-                model=models["implementer"],
-            )
-            for g in parallel_groups
-        ]
-        t_par = time.monotonic()
-        grp_results = await parallel(grp_handles, lambda h: h)
-        par_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
-        for gh in grp_handles:
-            _record_session_id(state["sessions"], "parallel_worker_session_ids", gh, multi=True)
-            gu = _read_agent_tokens(gh)
-            if gu:
-                for k in par_usage:
-                    par_usage[k] += gu[k]
-        phase_metrics["parallel_impl"] = _format_usage_metrics(par_usage, time.monotonic() - t_par)
-        parallel_notes = "\n".join(f"- `{g['name']}`: {r['summary']} (tests_passed={r['tests_passed']})" for g, r in zip(parallel_groups, grp_results))
-        log(f"[Parallel Impl] completed {len(grp_results)} disjoint sub-module groups")
+            grp_handles = [
+                agent(
+                    _build_group_prompt(g),
+                    schema=IMPL_SCHEMA,
+                    role=f"Parallel Worker:{g['name']} ({models['implementer']})",
+                    type_name="self",
+                    workspace="inherit",
+                    model=models["implementer"],
+                )
+                for g in parallel_groups
+            ]
+            t_par = time.monotonic()
+            grp_results = await parallel(grp_handles, lambda h: h)
+            par_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            for gh in grp_handles:
+                _record_session_id(state["sessions"], "parallel_worker_session_ids", gh, multi=True)
+                gu = _read_agent_tokens(gh)
+                if gu:
+                    for k in par_usage:
+                        par_usage[k] += gu[k]
+            phase_metrics["parallel_impl"] = _format_usage_metrics(par_usage, time.monotonic() - t_par)
+            parallel_notes = "\n".join(f"- `{g['name']}`: {r['summary']} (tests_passed={r['tests_passed']})" for g, r in zip(parallel_groups, grp_results))
+            log(f"[Parallel Impl] completed {len(grp_results)} disjoint sub-module groups")
 
-    work_build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
-    work_static_prefix = f"""## 仓库既有编码与工程规范（静态基线，编码必须严格遵循）
+        work_build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
+        work_static_prefix = f"""## 仓库既有编码与工程规范（静态基线，编码必须严格遵循）
 {standards_excerpt}{work_build_env_block}
 
 ## 技术规划文档（`{plan_path}`）
 {static_plan_text}"""
 
-    if run_local_gate and fast_verify_cmds:
-        verify_instruction_r1 = (
-            f"开发循环及提交前仅需跑通快速定向验证命令：`{fast_verify_cmds}`；"
-            f"**无需重复运行耗时的全量门禁命令**（Phase 3.5 本地确定性门禁将在你返回后自动统一执行一次全量校验，失败则 0 Review Token 打回）。"
-        )
-        verify_instruction_fix = (
-            f"仅需跑通快速定向校验 `{fast_verify_cmds}` 确认修复生效，**无需重复跑全量门禁**（Phase 3.5 会自动统一执行）。"
-        )
-    else:
-        verify_instruction_r1 = (
-            f"迭代开发期优先运行快速定向命令：`{fast_verify_cmds or ['(按规划测试命令)']}`；"
-            f"准备提交前必须跑通全量校验命令：`{full_verify_cmds or ['(按规划测试命令)']}`。"
-        )
-        verify_instruction_fix = (
-            f"先跑快速定向校验 `{fast_verify_cmds or ['(受影响单测)']}`，确认通过后再跑全量校验 `{full_verify_cmds or ['(全量校验)']}`。"
-        )
+        if run_local_gate and fast_verify_cmds:
+            verify_instruction_r1 = (
+                f"开发循环及提交前仅需跑通快速定向验证命令：`{fast_verify_cmds}`；"
+                f"**无需重复运行耗时的全量门禁命令**（Phase 3.5 本地确定性门禁将在你返回后自动统一执行一次全量校验，失败则 0 Review Token 打回）。"
+            )
+            verify_instruction_fix = (
+                f"仅需跑通快速定向校验 `{fast_verify_cmds}` 确认修复生效，**无需重复跑全量门禁**（Phase 3.5 会自动统一执行）。"
+            )
+        else:
+            verify_instruction_r1 = (
+                f"迭代开发期优先运行快速定向命令：`{fast_verify_cmds or ['(按规划测试命令)']}`；"
+                f"准备提交前必须跑通全量校验命令：`{full_verify_cmds or ['(按规划测试命令)']}`。"
+            )
+            verify_instruction_fix = (
+                f"先跑快速定向校验 `{fast_verify_cmds or ['(受影响单测)']}`，确认通过后再跑全量校验 `{full_verify_cmds or ['(全量校验)']}`。"
+            )
 
-    if p2_fix_mode:
-        prev_diff_bundle = _capture_task_diff_bundle(workspace_root, git_baseline.get("initial_dirty_files") or [])
-        prev_patch_file = task_dir / "diffs" / f"r{start_round - 1}.patch"
-        if prev_patch_file.exists():
-            prev_patch_text = prev_patch_file.read_text(encoding="utf-8", errors="replace").strip()
-        prev_changed_files = set((state.get("last_impl") or {}).get("changed_files") or prev_diff_bundle.get("changed_files") or [])
-        selected_p2_bullets = "\n".join(f"- P2-{i}: {item}" for i, item in enumerate(selected_p2_items, start=1))
-        phase(f"2-3. Work Agent P2 Fix Continuation ({models['implementer']} · Round {start_round})")
-        p2_fix_prompt = f"""{work_static_prefix}
+        if p2_fix_mode:
+            prev_diff_bundle = _capture_task_diff_bundle(workspace_root, git_baseline.get("initial_dirty_files") or [])
+            prev_patch_file = task_dir / "diffs" / f"r{start_round - 1}.patch"
+            if prev_patch_file.exists():
+                prev_patch_text = prev_patch_file.read_text(encoding="utf-8", errors="replace").strip()
+            prev_changed_files = set((state.get("last_impl") or {}).get("changed_files") or prev_diff_bundle.get("changed_files") or [])
+            selected_p2_bullets = "\n".join(f"- P2-{i}: {item}" for i, item in enumerate(selected_p2_items, start=1))
+            phase(f"2-3. Work Agent P2 Fix Continuation ({models['implementer']} · Round {start_round})")
+            p2_fix_prompt = f"""{work_static_prefix}
 
 ## 当前仓库净变更概览（保留原 git_baseline）
 {prev_diff_bundle.get("diff_stat") or prev_diff_bundle.get("status") or "(clean)"}
@@ -2406,24 +2457,24 @@ if not closeout_only:
 2. {verify_instruction_fix}
 3. 结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`。
 4. 返回 JSON 结构结果（`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`）。"""
-        impl_res, _ = await work_session.run_turn(p2_fix_prompt, p2_fix_prompt, IMPL_SCHEMA, f"P2 Fix R{start_round}")
-        log(f"[P2 Fix Started] task_id={task_id} start_round={start_round} selected_count={len(selected_p2_items)}")
-    elif skip_impl:
-        phase("2-3. Skip Initial Work Agent Implementation (Resume at Phase 3.5 Local Gate)")
-        existing_impl_r1 = task_dir / "02-impl-handoff-r1.md"
-        reused_md = existing_impl_r1.read_text(encoding="utf-8").strip() if existing_impl_r1.exists() else (
-            "断点续跑（`skip_impl=True`）：直接沿用当前工作区已完成的业务代码与单测改动，进入 Phase 3.5 本地确定性门禁与双轴评审。"
-        )
-        impl_res = {
-            "round": 1,
-            "tests_passed": True,
-            "impl_markdown": reused_md,
-            "summary": "Resumed at Phase 3.5 with existing workspace implementation (skip_impl=True).",
-        }
-        log(f"[Impl Skipped] task_id={task_id} -> jumping directly to Phase 3.5 Local Gate & Review")
-    else:
-        phase(f"2-3. Work Agent Implement & Local Verify ({models['implementer']} · Round 1)")
-        impl_r1_prompt = f"""{work_static_prefix}
+            impl_res, _ = await work_session.run_turn(p2_fix_prompt, p2_fix_prompt, IMPL_SCHEMA, f"P2 Fix R{start_round}")
+            log(f"[P2 Fix Started] task_id={task_id} start_round={start_round} selected_count={len(selected_p2_items)}")
+        elif skip_impl:
+            phase("2-3. Skip Initial Work Agent Implementation (Resume at Phase 3.5 Local Gate)")
+            existing_impl_r1 = task_dir / "02-impl-handoff-r1.md"
+            reused_md = existing_impl_r1.read_text(encoding="utf-8").strip() if existing_impl_r1.exists() else (
+                "断点续跑（`skip_impl=True`）：直接沿用当前工作区已完成的业务代码与单测改动，进入 Phase 3.5 本地确定性门禁与双轴评审。"
+            )
+            impl_res = {
+                "round": 1,
+                "tests_passed": True,
+                "impl_markdown": reused_md,
+                "summary": "Resumed at Phase 3.5 with existing workspace implementation (skip_impl=True).",
+            }
+            log(f"[Impl Skipped] task_id={task_id} -> jumping directly to Phase 3.5 Local Gate & Review")
+        else:
+            phase(f"2-3. Work Agent Implement & Local Verify ({models['implementer']} · Round 1)")
+            impl_r1_prompt = f"""{work_static_prefix}
 {f'''
 ## 并行子模块已完成进展（请完成集成联调与全量验证）
 {parallel_notes}''' if parallel_notes else ''}
@@ -2435,86 +2486,86 @@ if not closeout_only:
 3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（`round=1`、`tests_passed`、`impl_markdown`、`summary`）。"""
 
-        impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, IMPL_SCHEMA, "Implement R1")
+            impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, IMPL_SCHEMA, "Implement R1")
 
 
-async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict) -> tuple[dict, dict, dict, str]:
-    """Run Phase 3.5 0-Token local gate; bounce back at 0 Review cost on failure; persist impl handoff."""
-    consecutive_gate_fails = 0
-    latest_impl = current_impl_res
-    prev_timeout_sig: tuple[str, tuple[str, ...]] | None = None
-    while True:
-        # Support self-healing verify commands returned by Work Agent OR hot-edited in state.json
-        updated_cmds = [str(c).strip() for c in (latest_impl.get("updated_full_verify_commands") or []) if str(c).strip()]
-        if updated_cmds and updated_cmds != full_verify_cmds:
-            full_verify_cmds[:] = updated_cmds
-            state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
-            _persist_state(workspace_root, task_id, state)
-            log(f"[Local Gate R{round_num}] adopted {len(full_verify_cmds)} updated full_verify_commands from Work Agent")
-        elif state_path.exists():
-            try:
-                disk_state = json.loads(state_path.read_text(encoding="utf-8"))
-                disk_cmds = (disk_state.get("plan_contract") or {}).get("full_verify_commands") or []
-                if disk_cmds and disk_cmds != full_verify_cmds:
-                    full_verify_cmds[:] = list(disk_cmds)
-                    state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
-                    log(f"[Local Gate R{round_num}] hot-reloaded {len(full_verify_cmds)} full_verify_commands from state.json")
-            except Exception:
-                pass
+    async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict) -> tuple[dict, dict, dict, str]:
+        """Run Phase 3.5 0-Token local gate; bounce back at 0 Review cost on failure; persist impl handoff."""
+        consecutive_gate_fails = 0
+        latest_impl = current_impl_res
+        prev_timeout_sig: tuple[str, tuple[str, ...]] | None = None
+        while True:
+            # Support self-healing verify commands returned by Work Agent OR hot-edited in state.json
+            updated_cmds = [str(c).strip() for c in (latest_impl.get("updated_full_verify_commands") or []) if str(c).strip()]
+            if updated_cmds and updated_cmds != full_verify_cmds:
+                full_verify_cmds[:] = updated_cmds
+                state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
+                _persist_state(workspace_root, task_id, state)
+                log(f"[Local Gate R{round_num}] adopted {len(full_verify_cmds)} updated full_verify_commands from Work Agent")
+            elif state_path.exists():
+                try:
+                    disk_state = json.loads(state_path.read_text(encoding="utf-8"))
+                    disk_cmds = (disk_state.get("plan_contract") or {}).get("full_verify_commands") or []
+                    if disk_cmds and disk_cmds != full_verify_cmds:
+                        full_verify_cmds[:] = list(disk_cmds)
+                        state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
+                        log(f"[Local Gate R{round_num}] hot-reloaded {len(full_verify_cmds)} full_verify_commands from state.json")
+                except Exception:
+                    pass
 
-        diff_bundle = _capture_task_diff_bundle(workspace_root, git_baseline.get("initial_dirty_files") or [])
+            diff_bundle = _capture_task_diff_bundle(workspace_root, git_baseline.get("initial_dirty_files") or [])
 
-        # Anti-deadlock guard: never blindly re-run the exact same hanging command(s) when neither
-        # code diff nor verify commands changed since the previous timeout.
-        curr_sig = (diff_bundle.get("full_patch") or "", tuple(full_verify_cmds))
-        if prev_timeout_sig is not None and curr_sig == prev_timeout_sig:
-            deadlock_gate = {
-                "passed": False,
-                "failures": [
-                    "Local Gate anti-deadlock stop: previous timed-out verify command(s) and workspace diff "
-                    "are both unchanged. Skipped redundant timeout cycle; inspect diagnostic in impl handoff."
-                ],
-                "warnings": ["Skipped duplicate hanging verify command (anti-deadlock)."],
-                "out_of_plan_files": sorted(
-                    f for f in (diff_bundle.get("changed_files") or []) if planned_files and f not in set(planned_files)
-                ),
-                "cmd_results": [],
-                "timed_out_commands": [],
-            }
-            impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, deadlock_gate)
-            log(f"[Local Gate R{round_num}] ANTI-DEADLOCK STOP -> unchanged diff & hanging command; skipping redundant retry -> {impl_rel}")
-            return latest_impl, diff_bundle, deadlock_gate, impl_rel
+            # Anti-deadlock guard: never blindly re-run the exact same hanging command(s) when neither
+            # code diff nor verify commands changed since the previous timeout.
+            curr_sig = (diff_bundle.get("full_patch") or "", tuple(full_verify_cmds))
+            if prev_timeout_sig is not None and curr_sig == prev_timeout_sig:
+                deadlock_gate = {
+                    "passed": False,
+                    "failures": [
+                        "Local Gate anti-deadlock stop: previous timed-out verify command(s) and workspace diff "
+                        "are both unchanged. Skipped redundant timeout cycle; inspect diagnostic in impl handoff."
+                    ],
+                    "warnings": ["Skipped duplicate hanging verify command (anti-deadlock)."],
+                    "out_of_plan_files": sorted(
+                        f for f in (diff_bundle.get("changed_files") or []) if planned_files and f not in set(planned_files)
+                    ),
+                    "cmd_results": [],
+                    "timed_out_commands": [],
+                }
+                impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, deadlock_gate)
+                log(f"[Local Gate R{round_num}] ANTI-DEADLOCK STOP -> unchanged diff & hanging command; skipping redundant retry -> {impl_rel}")
+                return latest_impl, diff_bundle, deadlock_gate, impl_rel
 
-        gate_res = _run_local_quality_gate(
-            ws=workspace_root,
-            tdir=task_dir,
-            round_num=round_num,
-            attempt=consecutive_gate_fails + 1,
-            impl_tests_passed=bool(latest_impl.get("tests_passed", True)),
-            verify_commands=full_verify_cmds,
-            diff_bundle=diff_bundle,
-            planned_files=planned_files,
-            execute_commands=run_local_gate,
-            cmd_timeout=local_gate_timeout_seconds,
-        )
-        if gate_res["passed"]:
-            impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res)
-            log(f"[Local Gate R{round_num}] PASS -> {impl_rel} (changed={len(diff_bundle['changed_files'])}, patch={diff_bundle['patch_bytes']}B)")
-            return latest_impl, diff_bundle, gate_res, impl_rel
+            gate_res = _run_local_quality_gate(
+                ws=workspace_root,
+                tdir=task_dir,
+                round_num=round_num,
+                attempt=consecutive_gate_fails + 1,
+                impl_tests_passed=bool(latest_impl.get("tests_passed", True)),
+                verify_commands=full_verify_cmds,
+                diff_bundle=diff_bundle,
+                planned_files=planned_files,
+                execute_commands=run_local_gate,
+                cmd_timeout=local_gate_timeout_seconds,
+            )
+            if gate_res["passed"]:
+                impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res)
+                log(f"[Local Gate R{round_num}] PASS -> {impl_rel} (changed={len(diff_bundle['changed_files'])}, patch={diff_bundle['patch_bytes']}B)")
+                return latest_impl, diff_bundle, gate_res, impl_rel
 
-        prev_timeout_sig = curr_sig if gate_res.get("timed_out_commands") else None
-        consecutive_gate_fails += 1
-        log(f"[Local Gate R{round_num}] FAIL (attempt {consecutive_gate_fails}/{max_gate_retries}): {len(gate_res['failures'])} failure(s)")
-        if consecutive_gate_fails > max_gate_retries:
-            impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res)
-            log(f"[Local Gate R{round_num}] Exhausted local retries; proceeding to Review with recorded failures.")
-            return latest_impl, diff_bundle, gate_res, impl_rel
+            prev_timeout_sig = curr_sig if gate_res.get("timed_out_commands") else None
+            consecutive_gate_fails += 1
+            log(f"[Local Gate R{round_num}] FAIL (attempt {consecutive_gate_fails}/{max_gate_retries}): {len(gate_res['failures'])} failure(s)")
+            if consecutive_gate_fails > max_gate_retries:
+                impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res)
+                log(f"[Local Gate R{round_num}] Exhausted local retries; proceeding to Review with recorded failures.")
+                return latest_impl, diff_bundle, gate_res, impl_rel
 
-        failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
-        surgeon_advice = ""
-        if consecutive_gate_fails >= 2:
-            phase(f"3.5b. Surgeon Escalation on Local Gate Stall ({models['surgeon']})")
-            surgeon_prompt = f"""你是短上下文外科手术诊断专家（严禁直接大改代码，仅定位根因与最小补丁方案；结束前清理所有残留后台任务）。
+            failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
+            surgeon_advice = ""
+            if consecutive_gate_fails >= 2:
+                phase(f"3.5b. Surgeon Escalation on Local Gate Stall ({models['surgeon']})")
+                surgeon_prompt = f"""你是短上下文外科手术诊断专家（严禁直接大改代码，仅定位根因与最小补丁方案；结束前清理所有残留后台任务）。
 
 ## 核心规划摘要
 {static_plan_text[:6000]}
@@ -2526,29 +2577,29 @@ async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict)
 {failure_text}
 
 请直接读取报错指向的 1-3 个核心文件定位根因，输出精确的 `root_cause`、`target_files` 与逐步 `fix_steps`。"""
-            t_sg = time.monotonic()
-            surgeon_handle = agent(
-                surgeon_prompt,
-                schema=SURGEON_SCHEMA,
-                role=f"Surgeon ({models['surgeon']})",
-                type_name="self",
-                workspace="inherit",
-                model=models["surgeon"],
-            )
-            surgeon_res = await surgeon_handle
-            _record_session_id(state["sessions"], "surgeon_session_ids", surgeon_handle, multi=True)
-            phase_metrics[f"surgeon_gate_r{round_num}_{consecutive_gate_fails}"] = _format_usage_metrics(
-                _read_agent_tokens(surgeon_handle), time.monotonic() - t_sg
-            )
-            surgeon_advice = (
-                f"\n\n### 外科手术诊断建议（来自 {models['surgeon']}）\n"
-                f"- **根因**: {surgeon_res['root_cause']}\n"
-                f"- **目标文件**: {surgeon_res['target_files']}\n"
-                + "\n".join(f"- 步骤: {s}" for s in surgeon_res["fix_steps"])
-            )
+                t_sg = time.monotonic()
+                surgeon_handle = agent(
+                    surgeon_prompt,
+                    schema=SURGEON_SCHEMA,
+                    role=f"Surgeon ({models['surgeon']})",
+                    type_name="self",
+                    workspace="inherit",
+                    model=models["surgeon"],
+                )
+                surgeon_res = await surgeon_handle
+                _record_session_id(state["sessions"], "surgeon_session_ids", surgeon_handle, multi=True)
+                phase_metrics[f"surgeon_gate_r{round_num}_{consecutive_gate_fails}"] = _format_usage_metrics(
+                    _read_agent_tokens(surgeon_handle), time.monotonic() - t_sg
+                )
+                surgeon_advice = (
+                    f"\n\n### 外科手术诊断建议（来自 {models['surgeon']}）\n"
+                    f"- **根因**: {surgeon_res['root_cause']}\n"
+                    f"- **目标文件**: {surgeon_res['target_files']}\n"
+                    + "\n".join(f"- 步骤: {s}" for s in surgeon_res["fix_steps"])
+                )
 
-        phase(f"3.5. Local Gate Fast Fix Bounce-Back (0 Review Token · R{round_num} Try {consecutive_gate_fails})")
-        warm_gate_fix = f"""Phase 3.5 本地确定性质量门禁未通过（未消耗 Review 额度），请直接修复以下硬性失败项并重新跑通校验：
+            phase(f"3.5. Local Gate Fast Fix Bounce-Back (0 Review Token · R{round_num} Try {consecutive_gate_fails})")
+            warm_gate_fix = f"""Phase 3.5 本地确定性质量门禁未通过（未消耗 Review 额度），请直接修复以下硬性失败项并重新跑通校验：
 
 {failure_text}{surgeon_advice}
 
@@ -2557,7 +2608,7 @@ async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict)
 2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；
 3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`）。"""
 
-        cold_gate_fix = f"""{work_static_prefix}
+            cold_gate_fix = f"""{work_static_prefix}
 
 ## 当前仓库变更概览
 {diff_bundle.get("diff_stat") or diff_bundle.get("status")}
@@ -2565,20 +2616,20 @@ async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict)
 ---
 {warm_gate_fix}"""
 
-        latest_impl, _ = await work_session.run_turn(warm_gate_fix, cold_gate_fix, IMPL_SCHEMA, f"LocalGateFix R{round_num}.{consecutive_gate_fails}")
+            latest_impl, _ = await work_session.run_turn(warm_gate_fix, cold_gate_fix, IMPL_SCHEMA, f"LocalGateFix R{round_num}.{consecutive_gate_fails}")
 
 
-if not closeout_only:
-    impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(start_round, impl_res)
+    if not closeout_only:
+        impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(start_round, impl_res)
 
-# ---------------------------------------------------------------------------
-# 5. Phase 4 & 5: Cache-First Dual-Axis Review + 0-Token Gatekeeper + Fix Loop
-# ---------------------------------------------------------------------------
+    # ---------------------------------------------------------------------------
+    # 5. Phase 4 & 5: Cache-First Dual-Axis Review + 0-Token Gatekeeper + Fix Loop
+    # ---------------------------------------------------------------------------
 
 
-def _build_diff_context_block(bundle: dict, patch_rel: str) -> str:
-    if bundle["patch_bytes"] <= inline_diff_max_bytes:
-        return f"""### 变更文件与状态
+    def _build_diff_context_block(bundle: dict, patch_rel: str) -> str:
+        if bundle["patch_bytes"] <= inline_diff_max_bytes:
+            return f"""### 变更文件与状态
 ```text
 {bundle.get("status") or "(clean)"}
 ```
@@ -2587,31 +2638,31 @@ def _build_diff_context_block(bundle: dict, patch_rel: str) -> str:
 {bundle.get("full_patch") or "(empty diff)"}
 ```"""
 
-    # Production-first tiered inlining: inline production source diffs first up to budget,
-    # then test diffs if space remains, and index omitted large files instead of dropping all diffs.
-    entries = list(bundle.get("file_patches") or [])
-    if entries:
-        ordered = [e for e in entries if not e.get("is_test")] + [e for e in entries if e.get("is_test")]
-        inlined_texts: list[str] = []
-        omitted_lines: list[str] = []
-        used_bytes = 0
-        for idx, entry in enumerate(ordered):
-            entry_bytes = int(entry.get("bytes") or len(str(entry.get("text") or "").encode("utf-8")))
-            tag = "test" if entry.get("is_test") else "prod"
-            if used_bytes + entry_bytes <= inline_diff_max_bytes:
-                inlined_texts.append(str(entry["text"]))
-                used_bytes += entry_bytes
-            elif idx == 0 and not entry.get("is_test"):
-                # Ensure Reviewer always sees at least the leading production file within budget
-                clipped = str(entry["text"])[:max(2000, inline_diff_max_bytes)] + f"\n... [truncated; full diff at `{patch_rel}`]"
-                inlined_texts.append(clipped)
-                used_bytes += len(clipped.encode("utf-8"))
-                omitted_lines.append(f"- `{entry['path']}` ({entry_bytes}B, `{tag}`, 已截断，完整见 `{patch_rel}`)")
-            else:
-                omitted_lines.append(f"- `{entry['path']}` ({entry_bytes}B, `{tag}`, 未内联，按需 `read_file` 或查 `{patch_rel}`)")
+        # Production-first tiered inlining: inline production source diffs first up to budget,
+        # then test diffs if space remains, and index omitted large files instead of dropping all diffs.
+        entries = list(bundle.get("file_patches") or [])
+        if entries:
+            ordered = [e for e in entries if not e.get("is_test")] + [e for e in entries if e.get("is_test")]
+            inlined_texts: list[str] = []
+            omitted_lines: list[str] = []
+            used_bytes = 0
+            for idx, entry in enumerate(ordered):
+                entry_bytes = int(entry.get("bytes") or len(str(entry.get("text") or "").encode("utf-8")))
+                tag = "test" if entry.get("is_test") else "prod"
+                if used_bytes + entry_bytes <= inline_diff_max_bytes:
+                    inlined_texts.append(str(entry["text"]))
+                    used_bytes += entry_bytes
+                elif idx == 0 and not entry.get("is_test"):
+                    # Ensure Reviewer always sees at least the leading production file within budget
+                    clipped = str(entry["text"])[:max(2000, inline_diff_max_bytes)] + f"\n... [truncated; full diff at `{patch_rel}`]"
+                    inlined_texts.append(clipped)
+                    used_bytes += len(clipped.encode("utf-8"))
+                    omitted_lines.append(f"- `{entry['path']}` ({entry_bytes}B, `{tag}`, 已截断，完整见 `{patch_rel}`)")
+                else:
+                    omitted_lines.append(f"- `{entry['path']}` ({entry_bytes}B, `{tag}`, 未内联，按需 `read_file` 或查 `{patch_rel}`)")
 
-        omitted_block = "\n".join(omitted_lines) or "- 无"
-        return f"""### 变更文件与分层内联策略（总 Diff {bundle['patch_bytes']}B > 阈值 {inline_diff_max_bytes}B，已优先内联生产代码）
+            omitted_block = "\n".join(omitted_lines) or "- 无"
+            return f"""### 变更文件与分层内联策略（总 Diff {bundle['patch_bytes']}B > 阈值 {inline_diff_max_bytes}B，已优先内联生产代码）
 - **完整补丁文件**: `{patch_rel}`
 - **变更文件清单**: {bundle.get("changed_files") or []}
 - **未内联的大体积文件（多为单测或大文件，按需 `read_file` 核验）**:
@@ -2625,7 +2676,7 @@ def _build_diff_context_block(bundle: dict, patch_rel: str) -> str:
 {chr(10).join(inlined_texts) or "(empty diff)"}
 ```"""
 
-    return f"""### 变更文件与统计（Diff 体积 {bundle['patch_bytes']}B 超过内联阈值 {inline_diff_max_bytes}B，已分层落盘防窗口膨胀）
+        return f"""### 变更文件与统计（Diff 体积 {bundle['patch_bytes']}B 超过内联阈值 {inline_diff_max_bytes}B，已分层落盘防窗口膨胀）
 - **完整补丁文件**: `{patch_rel}`（请按需分段 `read_file` 或直读重点修改函数体）
 - **变更文件清单**: {bundle.get("changed_files") or []}
 ```text
@@ -2634,16 +2685,16 @@ def _build_diff_context_block(bundle: dict, patch_rel: str) -> str:
 ```"""
 
 
-def _build_standards_tail(
-    round_num: int,
-    is_recheck: bool,
-    prev_blocking: list[str],
-    inc_diff: str,
-    p2_recheck_items: list[str] | None = None,
-) -> str:
-    if p2_recheck_items:
-        p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
-        return f"""---
+    def _build_standards_tail(
+        round_num: int,
+        is_recheck: bool,
+        prev_blocking: list[str],
+        inc_diff: str,
+        p2_recheck_items: list[str] | None = None,
+    ) -> str:
+        if p2_recheck_items:
+            p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
+            return f"""---
 ### 复审任务指令（Standards 轴 · Round {round_num} · P2 顺手修复严格范围锁定）
 本轮为 **P2 顺手修复续跑双轴复审**，严格遵守 **P2 严格范围锁定**：
 - **本轮用户选修的 P2 项（必核验）**:
@@ -2656,8 +2707,8 @@ def _build_standards_tail(
 1. 核心核验：① 上述选修 P2 项是否已彻底修复（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否引入新的 P0/P1 规范或逻辑回归（直读被修改函数完整上下文）。
 2. **严格范围锁定**：严禁对未改动的老代码或用户未选修的其余 P2 项开新 P1，严禁发散新的主观 P2 建议。
 3. 返回 JSON（`axis="standards"`）。"""
-    if not is_recheck:
-        return f"""---
+        if not is_recheck:
+            return f"""---
 ### 评审任务指令（Standards 轴 · 代码规范与工程质量）
 你是全新独立上下文的 **Standards 轴代码审查员**（严禁修改业务代码），负责第 {round_num} 轮评审：
 1. 基于上述静态规范与净变更 Diff 审查代码；**对存在复杂逻辑/并发/资源生命周期的改动块，务必 `read_file` 读取所在完整函数体/类上下文**，绝不仅凭孤立几行 Diff 下结论。
@@ -2665,7 +2716,7 @@ def _build_standards_tail(
 {STANDARDS_SMELL_BASELINE}
 3. **证据门槛（强制）**：每条 `p0_issues` / `p1_issues` 必须给出 `location`（`file:line`）、`title`、`evidence`（可复现触发场景/输入或违反的具体规范条款）与 `fix_criteria`；缺乏实证的主观风格/命名建议一律归入 `p2_issues`。
 4. 返回 JSON（`axis="standards"`）。"""
-    return f"""---
+        return f"""---
 ### 复审任务指令（Standards 轴 · Round {round_num} · Scope Lock）
 本轮为增量复审，严格遵守 **Scope Lock（复审范围锁定）**：
 - **上一轮未清零阻断项**:
@@ -2680,18 +2731,18 @@ def _build_standards_tail(
 3. 返回 JSON（`axis="standards"`）。"""
 
 
-def _build_spec_tail(
-    round_num: int,
-    is_recheck: bool,
-    prev_blocking: list[str],
-    inc_diff: str,
-    oop_files: list[str],
-    p2_recheck_items: list[str] | None = None,
-) -> str:
-    oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
-    if p2_recheck_items:
-        p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
-        return f"""---
+    def _build_spec_tail(
+        round_num: int,
+        is_recheck: bool,
+        prev_blocking: list[str],
+        inc_diff: str,
+        oop_files: list[str],
+        p2_recheck_items: list[str] | None = None,
+    ) -> str:
+        oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
+        if p2_recheck_items:
+            p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
+            return f"""---
 ### 复审任务指令（Spec 轴 · Round {round_num} · P2 顺手修复严格范围锁定）
 本轮为 **P2 顺手修复续跑双轴复审**（**严禁被 Standards 轴掩盖**），严格遵守 **P2 严格范围锁定**：
 {oop_line}
@@ -2705,8 +2756,8 @@ def _build_spec_tail(
 1. 核心核验：① 上述选修 P2 项是否彻底按要求落实（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否破坏既有 `AC-*` 或引入范围蔓延。
 2. **严格范围锁定**：严禁对未改动的老代码或用户未选修的其余 P2 项开新 P1，严禁发散新的主观 P2 建议。
 3. 返回 JSON（`axis="spec"`）。"""
-    if not is_recheck:
-        return f"""---
+        if not is_recheck:
+            return f"""---
 ### 评审任务指令（Spec 轴 · 需求与规划规格对齐）
 你是独立视角的 **Spec 轴代码审查员**（严禁修改业务代码，**绝不被 Standards 轴结论掩盖或干扰**），负责第 {round_num} 轮评审：
 {oop_line}
@@ -2716,7 +2767,7 @@ def _build_spec_tail(
    (c) 表面实现但行为逻辑、边界条件或接口契约与规划不符的缺陷。
 2. **证据门槛（强制）**：每条 `p0_issues` / `p1_issues` 必须引用对应 `AC-*`/规划条目，给出 `location`、`title`、`evidence` 与 `fix_criteria`；说明微调类归入 `p2_issues`。
 3. 返回 JSON（`axis="spec"`），`markdown_report` 中附逐条 AC 核对表。"""
-    return f"""---
+        return f"""---
 ### 复审任务指令（Spec 轴 · Round {round_num} · Scope Lock）
 本轮为增量复审（**严禁被 Standards 轴掩盖**），严格遵守 **Scope Lock（复审范围锁定）**：
 {oop_line}
@@ -2732,22 +2783,22 @@ def _build_spec_tail(
 3. 返回 JSON（`axis="spec"`）。"""
 
 
-for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1)):
-    # Save round diff patch deterministically
-    diffs_dir = task_dir / "diffs"
-    diffs_dir.mkdir(parents=True, exist_ok=True)
-    patch_file = diffs_dir / f"r{round_num}.patch"
-    curr_patch_text = diff_bundle.get("full_patch") or ""
-    patch_file.write_text(curr_patch_text + "\n", encoding="utf-8")
-    patch_rel = str(patch_file.relative_to(workspace_root))
-    if patch_rel not in state["artifacts"].setdefault("diffs", []):
-        state["artifacts"]["diffs"].append(patch_rel)
+    for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1)):
+        # Save round diff patch deterministically
+        diffs_dir = task_dir / "diffs"
+        diffs_dir.mkdir(parents=True, exist_ok=True)
+        patch_file = diffs_dir / f"r{round_num}.patch"
+        curr_patch_text = diff_bundle.get("full_patch") or ""
+        patch_file.write_text(curr_patch_text + "\n", encoding="utf-8")
+        patch_rel = str(patch_file.relative_to(workspace_root))
+        if patch_rel not in state["artifacts"].setdefault("diffs", []):
+            state["artifacts"]["diffs"].append(patch_rel)
 
-    diff_block = _build_diff_context_block(diff_bundle, patch_rel)
-    gate_summary = f"Local Gate Passed: {gate_res['passed']} | Warnings: {gate_res.get('warnings') or ['无']}"
+        diff_block = _build_diff_context_block(diff_bundle, patch_rel)
+        gate_summary = f"Local Gate Passed: {gate_res['passed']} | Warnings: {gate_res.get('warnings') or ['无']}"
 
-    # Frozen Static Shared Prefix (Layer 1 + Layer 2) — byte-identical across both axes
-    shared_static_prefix = f"""## [Layer 1 · Static] 仓库编码规范与工程基线
+        # Frozen Static Shared Prefix (Layer 1 + Layer 2) — byte-identical across both axes
+        shared_static_prefix = f"""## [Layer 1 · Static] 仓库编码规范与工程基线
 {standards_excerpt}
 
 ## [Layer 1 · Static] 技术规划文档（`{plan_path}`）
@@ -2760,100 +2811,78 @@ for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1
 
 {diff_block}"""
 
-    curr_changed_files = set(diff_bundle.get("changed_files") or [])
-    is_first_loop_round = round_num == start_round
-    is_p2_first_recheck = p2_fix_mode and is_first_loop_round
-    inc_diff = _compute_incremental_patch(prev_patch_text, curr_patch_text) if (round_num >= 2 and prev_patch_text) else ""
-    prev_blocking_all = [*(final_review.get("p0_issues") or []), *(final_review.get("p1_issues") or [])] if (final_review and not is_p2_first_recheck) else []
-    oop_files = gate_res.get("out_of_plan_files") or []
+        curr_changed_files = set(diff_bundle.get("changed_files") or [])
+        is_first_loop_round = round_num == start_round
+        is_p2_first_recheck = p2_fix_mode and is_first_loop_round
+        inc_diff = _compute_incremental_patch(prev_patch_text, curr_patch_text) if (round_num >= 2 and prev_patch_text) else ""
+        prev_blocking_all = [*(final_review.get("p0_issues") or []), *(final_review.get("p1_issues") or [])] if (final_review and not is_p2_first_recheck) else []
+        oop_files = gate_res.get("out_of_plan_files") or []
 
-    # Decide Review Architecture on first loop round by measured payload tokens + tier
-    if is_first_loop_round:
-        payload_tokens = _est_tokens(shared_static_prefix)
-        use_dual_sessions = force_dual_session_review or tier == "L" or payload_tokens > single_session_review_max_tokens
-        if use_dual_sessions:
-            review_mode = "dual-session-parallel"
-            standards_reviewer = ManagedSession(
-                role_base=f"Standards Reviewer ({models['standards_reviewer']})",
-                type_name="self",
-                model=models["standards_reviewer"],
-                ttl_seconds=cache_ttl_seconds,
-                watermark_tokens=context_watermark_tokens,
-                display_model=models["standards_reviewer"],
+        # Decide Review Architecture on first loop round by measured payload tokens + patch bytes + tier
+        if is_first_loop_round:
+            payload_tokens = _est_tokens(shared_static_prefix)
+            patch_bytes = int(diff_bundle.get("patch_bytes") or 0)
+            use_dual_sessions = (
+                force_dual_session_review
+                or tier == "L"
+                or payload_tokens > single_session_review_max_tokens
+                or patch_bytes > dual_session_patch_bytes
             )
-            spec_reviewer = ManagedSession(
-                role_base=f"Spec Reviewer ({models['spec_reviewer']})",
-                type_name="self",
-                model=models["spec_reviewer"],
-                ttl_seconds=cache_ttl_seconds,
-                watermark_tokens=context_watermark_tokens,
-                display_model=models["spec_reviewer"],
+            if use_dual_sessions:
+                review_mode = "dual-session-parallel"
+                standards_reviewer = ManagedSession(
+                    role_base=f"Standards Reviewer ({models['standards_reviewer']})",
+                    type_name="self",
+                    model=models["standards_reviewer"],
+                    ttl_seconds=cache_ttl_seconds,
+                    watermark_tokens=context_watermark_tokens,
+                    display_model=models["standards_reviewer"],
+                )
+                spec_reviewer = ManagedSession(
+                    role_base=f"Spec Reviewer ({models['spec_reviewer']})",
+                    type_name="self",
+                    model=models["spec_reviewer"],
+                    ttl_seconds=cache_ttl_seconds,
+                    watermark_tokens=context_watermark_tokens,
+                    display_model=models["spec_reviewer"],
+                )
+                reviewer_label = f"Standards={models['standards_reviewer']}, Spec={models['spec_reviewer']}"
+            else:
+                review_mode = "single-session-two-turn"
+                single_reviewer = ManagedSession(
+                    role_base=f"Dual-Axis Reviewer ({models['reviewer']})",
+                    type_name="self",
+                    model=models["reviewer"],
+                    ttl_seconds=cache_ttl_seconds,
+                    watermark_tokens=context_watermark_tokens,
+                    display_model=models["reviewer"],
+                )
+                reviewer_label = models["reviewer"]
+            log(
+                f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) "
+                f"patch_bytes={patch_bytes} (threshold={dual_session_patch_bytes}) "
+                f"tier={tier} -> mode={review_mode}"
             )
-            reviewer_label = f"Standards={models['standards_reviewer']}, Spec={models['spec_reviewer']}"
-        else:
-            review_mode = "single-session-two-turn"
-            single_reviewer = ManagedSession(
-                role_base=f"Dual-Axis Reviewer ({models['reviewer']})",
-                type_name="self",
-                model=models["reviewer"],
-                ttl_seconds=cache_ttl_seconds,
-                watermark_tokens=context_watermark_tokens,
-                display_model=models["reviewer"],
-            )
-            reviewer_label = models["reviewer"]
-        log(f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) tier={tier} -> mode={review_mode}")
 
-    phase(f"4. Independent Dual-Axis Review ({review_mode} · Round {round_num})")
+        phase(f"4. Independent Dual-Axis Review ({review_mode} · Round {round_num})")
+        state["status"] = "REVIEWING"
+        _persist_state(workspace_root, task_id, state)
 
-    # Subsequent round Axis Skip Logic: P2 first recheck ALWAYS runs both axes; later bounce-back skips passed axes
-    newly_added_files = curr_changed_files - prev_changed_files
-    run_standards = is_first_loop_round or (not prev_standards_passed) or bool(newly_added_files)
-    run_spec = is_first_loop_round or (not prev_spec_passed) or bool(newly_added_files) or bool(oop_files)
-    p2_recheck_arg = selected_p2_items if is_p2_first_recheck else None
+        # Subsequent round Axis Skip Logic: P2 first recheck ALWAYS runs both axes; later bounce-back skips passed axes
+        newly_added_files = curr_changed_files - prev_changed_files
+        run_standards = is_first_loop_round or (not prev_standards_passed) or bool(newly_added_files)
+        run_spec = is_first_loop_round or (not prev_spec_passed) or bool(newly_added_files) or bool(oop_files)
+        p2_recheck_arg = selected_p2_items if is_p2_first_recheck else None
 
-    if review_mode == "single-session-two-turn":
-        assert single_reviewer is not None
-        if run_standards:
-            std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg)
-            std_warm = std_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + std_tail)
-            std_cold = shared_static_prefix + "\n\n" + std_tail
-            standards_res, _ = await single_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
-        else:
-            standards_res = {
-                "axis": "standards",
-                "passed": True,
-                "p0_issues": [],
-                "p1_issues": [],
-                "p2_issues": [],
-                "markdown_report": "上一轮已 PASS，本轮未新增文件，增量跳过（0 Token）。",
-                "summary": "Inherited PASS (axis skipped on incremental re-review).",
-            }
-            log(f"[Axis Skip R{round_num}] Standards axis inherited PASS (0 Token)")
-
-        if run_spec:
-            spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg)
-            # In single-session mode, Turn 2 reuses Turn 1's warmed prefix cache (~90% hit)!
-            spec_warm = spec_tail
-            spec_cold = shared_static_prefix + "\n\n" + spec_tail
-            spec_res, _ = await single_reviewer.run_turn(spec_warm, spec_cold, AXIS_REVIEW_SCHEMA, f"Spec R{round_num}")
-        else:
-            spec_res = {
-                "axis": "spec",
-                "passed": True,
-                "p0_issues": [],
-                "p1_issues": [],
-                "p2_issues": [],
-                "markdown_report": "上一轮已 PASS，本轮无越界或新增文件，增量跳过（0 Token）。",
-                "summary": "Inherited PASS (axis skipped on incremental re-review).",
-            }
-            log(f"[Axis Skip R{round_num}] Spec axis inherited PASS (0 Token)")
-    else:
-        assert standards_reviewer is not None and spec_reviewer is not None
-
-        async def _run_std_axis() -> dict:
-            if not run_standards:
-                log(f"[Axis Skip R{round_num}] Standards axis inherited PASS (0 Token)")
-                return {
+        if review_mode == "single-session-two-turn":
+            assert single_reviewer is not None
+            if run_standards:
+                std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg)
+                std_warm = std_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + std_tail)
+                std_cold = shared_static_prefix + "\n\n" + std_tail
+                standards_res, _ = await single_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
+            else:
+                standards_res = {
                     "axis": "standards",
                     "passed": True,
                     "p0_issues": [],
@@ -2862,16 +2891,28 @@ for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1
                     "markdown_report": "上一轮已 PASS，本轮未新增文件，增量跳过（0 Token）。",
                     "summary": "Inherited PASS (axis skipped on incremental re-review).",
                 }
-            std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg)
-            std_warm = std_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + std_tail)
-            std_cold = shared_static_prefix + "\n\n" + std_tail
-            res, _ = await standards_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
-            return res
+                log(f"[Axis Skip R{round_num}] Standards axis inherited PASS (0 Token)")
 
-        async def _run_spec_axis() -> dict:
-            if not run_spec:
-                log(f"[Axis Skip R{round_num}] Spec axis inherited PASS (0 Token)")
-                return {
+            if run_spec:
+                spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg)
+                # In single-session mode, Turn 2 reuses Turn 1's warmed prefix cache (~90% hit)
+                # with a relaxed same-round watermark to avoid idle=0s cold restarts.
+                spec_warm = spec_tail
+                spec_cold = shared_static_prefix + "\n\n" + spec_tail
+                turn2_watermark = (
+                    max(context_watermark_tokens, same_round_turn2_watermark_tokens)
+                    if (run_standards and single_reviewer.handle is not None)
+                    else None
+                )
+                spec_res, _ = await single_reviewer.run_turn(
+                    spec_warm,
+                    spec_cold,
+                    AXIS_REVIEW_SCHEMA,
+                    f"Spec R{round_num}",
+                    watermark_override=turn2_watermark,
+                )
+            else:
+                spec_res = {
                     "axis": "spec",
                     "passed": True,
                     "p0_issues": [],
@@ -2880,70 +2921,105 @@ for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1
                     "markdown_report": "上一轮已 PASS，本轮无越界或新增文件，增量跳过（0 Token）。",
                     "summary": "Inherited PASS (axis skipped on incremental re-review).",
                 }
-            spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg)
-            spec_warm = spec_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + spec_tail)
-            spec_cold = shared_static_prefix + "\n\n" + spec_tail
-            res, _ = await spec_reviewer.run_turn(spec_warm, spec_cold, AXIS_REVIEW_SCHEMA, f"Spec R{round_num}")
-            return res
+                log(f"[Axis Skip R{round_num}] Spec axis inherited PASS (0 Token)")
+        else:
+            assert standards_reviewer is not None and spec_reviewer is not None
 
-        standards_res, spec_res = await parallel(
-            [_run_std_axis, _run_spec_axis],
-            lambda fn: fn(),
+            async def _run_std_axis() -> dict:
+                if not run_standards:
+                    log(f"[Axis Skip R{round_num}] Standards axis inherited PASS (0 Token)")
+                    return {
+                        "axis": "standards",
+                        "passed": True,
+                        "p0_issues": [],
+                        "p1_issues": [],
+                        "p2_issues": [],
+                        "markdown_report": "上一轮已 PASS，本轮未新增文件，增量跳过（0 Token）。",
+                        "summary": "Inherited PASS (axis skipped on incremental re-review).",
+                    }
+                std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg)
+                std_warm = std_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + std_tail)
+                std_cold = shared_static_prefix + "\n\n" + std_tail
+                res, _ = await standards_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
+                return res
+
+            async def _run_spec_axis() -> dict:
+                if not run_spec:
+                    log(f"[Axis Skip R{round_num}] Spec axis inherited PASS (0 Token)")
+                    return {
+                        "axis": "spec",
+                        "passed": True,
+                        "p0_issues": [],
+                        "p1_issues": [],
+                        "p2_issues": [],
+                        "markdown_report": "上一轮已 PASS，本轮无越界或新增文件，增量跳过（0 Token）。",
+                        "summary": "Inherited PASS (axis skipped on incremental re-review).",
+                    }
+                spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg)
+                spec_warm = spec_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + spec_tail)
+                spec_cold = shared_static_prefix + "\n\n" + spec_tail
+                res, _ = await spec_reviewer.run_turn(spec_warm, spec_cold, AXIS_REVIEW_SCHEMA, f"Spec R{round_num}")
+                return res
+
+            standards_res, spec_res = await parallel(
+                [_run_std_axis, _run_spec_axis],
+                lambda fn: fn(),
+            )
+
+        # 0-Token Deterministic Gatekeeper Merge & State Persistence
+        final_review = _deterministic_gatekeeper_merge(
+            ws=workspace_root,
+            tid=task_id,
+            round_num=round_num,
+            max_rounds_val=loop_end_round,
+            state=state,
+            standards_res=standards_res,
+            spec_res=spec_res,
+            reviewer_label=reviewer_label,
+            review_mode=review_mode,
+            inherit_prev_p2=(round_num >= 2 and not p2_fix_mode),
         )
+        prev_patch_text = curr_patch_text
+        prev_changed_files = curr_changed_files
+        prev_standards_passed = final_review["standards_passed"]
+        prev_spec_passed = final_review["spec_passed"]
 
-    # 0-Token Deterministic Gatekeeper Merge & State Persistence
-    final_review = _deterministic_gatekeeper_merge(
-        ws=workspace_root,
-        tid=task_id,
-        round_num=round_num,
-        max_rounds_val=loop_end_round,
-        state=state,
-        standards_res=standards_res,
-        spec_res=spec_res,
-        reviewer_label=reviewer_label,
-        review_mode=review_mode,
-    )
-    prev_patch_text = curr_patch_text
-    prev_changed_files = curr_changed_files
-    prev_standards_passed = final_review["standards_passed"]
-    prev_spec_passed = final_review["spec_passed"]
+        p0_count = final_review["p0_count"]
+        p1_count = final_review["p1_count"]
+        p2_count = final_review["p2_count"]
+        blocking_count = final_review["blocking_count"]
+        verdict = final_review["verdict"]
 
-    p0_count = final_review["p0_count"]
-    p1_count = final_review["p1_count"]
-    p2_count = final_review["p2_count"]
-    blocking_count = final_review["blocking_count"]
-    verdict = final_review["verdict"]
-
-    log(
-        f"[Gatekeeper 0-Token R{round_num}] verdict={verdict} p0={p0_count} "
-        f"(standards={final_review['standards_p0_count']}, spec={final_review['spec_p0_count']}) "
-        f"p1={p1_count} (standards={final_review['standards_p1_count']}, spec={final_review['spec_p1_count']}) "
-        f"p2={p2_count} -> {final_review['review_path']}"
-    )
-
-    if verdict == "APPROVED" and blocking_count == 0:
-        log(f"[Done] Task {task_id} APPROVED with 0 blocking issues at Round {round_num} (optional P2={p2_count}).")
-        break
-
-    if round_num >= loop_end_round:
         log(
-            f"[Escalated] Task {task_id} still has {p0_count} P0 and {p1_count} P1 issue(s) "
-            f"after {round_num} rounds."
+            f"[Gatekeeper 0-Token R{round_num}] verdict={verdict} p0={p0_count} "
+            f"(standards={final_review['standards_p0_count']}, spec={final_review['spec_p0_count']}) "
+            f"p1={p1_count} (standards={final_review['standards_p1_count']}, spec={final_review['spec_p1_count']}) "
+            f"p2={p2_count} -> {final_review['review_path']}"
         )
-        break
 
-    # Phase 5: Bounce-Back Fix with TTL+Watermark Guard & Persistent P0 Surgeon Escalation
-    next_round = round_num + 1
-    p0_issues = final_review["p0_issues"]
-    p1_issues = final_review["p1_issues"]
-    curr_p0_keys = {re.sub(r"\s+", " ", x).lower() for x in p0_issues}
-    repeated_p0 = bool(prev_p0_keys and curr_p0_keys.intersection(prev_p0_keys))
-    prev_p0_keys = curr_p0_keys
+        if verdict == "APPROVED" and blocking_count == 0:
+            log(f"[Done] Task {task_id} APPROVED with 0 blocking issues at Round {round_num} (optional P2={p2_count}).")
+            break
 
-    surgeon_block = ""
-    if (round_num - start_round + 1) >= 2 and (repeated_p0 or p0_count > 0):
-        phase(f"5a. Surgeon Escalation for Persistent P0 ({models['surgeon']} · Round {next_round})")
-        surgeon_prompt = f"""你是短上下文外科手术专家（不替换主 Work Agent 缓存，只产出精确根因与最小补丁方案）。
+        if round_num >= loop_end_round:
+            log(
+                f"[Escalated] Task {task_id} still has {p0_count} P0 and {p1_count} P1 issue(s) "
+                f"after {round_num} rounds."
+            )
+            break
+
+        # Phase 5: Bounce-Back Fix with TTL+Watermark Guard & Persistent P0 Surgeon Escalation
+        next_round = round_num + 1
+        p0_issues = final_review["p0_issues"]
+        p1_issues = final_review["p1_issues"]
+        curr_p0_keys = {re.sub(r"\s+", " ", x).lower() for x in p0_issues}
+        repeated_p0 = bool(prev_p0_keys and curr_p0_keys.intersection(prev_p0_keys))
+        prev_p0_keys = curr_p0_keys
+
+        surgeon_block = ""
+        if (round_num - start_round + 1) >= 2 and (repeated_p0 or p0_count > 0):
+            phase(f"5a. Surgeon Escalation for Persistent P0 ({models['surgeon']} · Round {next_round})")
+            surgeon_prompt = f"""你是短上下文外科手术专家（不替换主 Work Agent 缓存，只产出精确根因与最小补丁方案）。
 
 ## 规划关键约束
 {static_plan_text[:6000]}
@@ -2956,33 +3032,33 @@ for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1
 {inc_diff or curr_patch_text[:8000]}
 ```
 请直接读取相关 1-3 个核心文件，输出 `root_cause`、`target_files` 和可一步到位的 `fix_steps`。"""
-        t_sg2 = time.monotonic()
-        s_handle = agent(
-            surgeon_prompt,
-            schema=SURGEON_SCHEMA,
-            role=f"Surgeon ({models['surgeon']})",
-            type_name="self",
-            workspace="inherit",
-            model=models["surgeon"],
-        )
-        s_res = await s_handle
-        _record_session_id(state["sessions"], "surgeon_session_ids", s_handle, multi=True)
-        phase_metrics[f"surgeon_p0_r{next_round}"] = _format_usage_metrics(
-            _read_agent_tokens(s_handle), time.monotonic() - t_sg2
-        )
-        surgeon_block = (
-            f"\n\n### 外科手术诊断方案（来自 {models['surgeon']}）\n"
-            f"- **根因**: {s_res['root_cause']}\n"
-            f"- **目标文件**: {s_res['target_files']}\n"
-            + "\n".join(f"- 修复步骤: {step}" for step in s_res["fix_steps"])
-        )
+            t_sg2 = time.monotonic()
+            s_handle = agent(
+                surgeon_prompt,
+                schema=SURGEON_SCHEMA,
+                role=f"Surgeon ({models['surgeon']})",
+                type_name="self",
+                workspace="inherit",
+                model=models["surgeon"],
+            )
+            s_res = await s_handle
+            _record_session_id(state["sessions"], "surgeon_session_ids", s_handle, multi=True)
+            phase_metrics[f"surgeon_p0_r{next_round}"] = _format_usage_metrics(
+                _read_agent_tokens(s_handle), time.monotonic() - t_sg2
+            )
+            surgeon_block = (
+                f"\n\n### 外科手术诊断方案（来自 {models['surgeon']}）\n"
+                f"- **根因**: {s_res['root_cause']}\n"
+                f"- **目标文件**: {s_res['target_files']}\n"
+                + "\n".join(f"- 修复步骤: {step}" for step in s_res["fix_steps"])
+            )
 
-    phase(f"5. Blocking Fix Bounce-Back ({models['implementer']} · Round {next_round})")
-    p0_bullets = "\n".join(f"- [P0] {item}" for item in p0_issues) or "- 无"
-    p1_bullets = "\n".join(f"- [P1] {item}" for item in p1_issues) or "- 无"
+        phase(f"5. Blocking Fix Bounce-Back ({models['implementer']} · Round {next_round})")
+        p0_bullets = "\n".join(f"- [P0] {item}" for item in p0_issues) or "- 无"
+        p1_bullets = "\n".join(f"- [P1] {item}" for item in p1_issues) or "- 无"
 
-    # Append-Only Warm Fix Prompt (NEVER re-dump full plan/impl docs into warm Work Agent!)
-    warm_fix_prompt = f"""独立双轴 Code Review（Round {round_num}）发现 {blocking_count} 项必修复阻断问题（报告：`{final_review['review_path']}`），请在本会话直接增量修复（**无需重读全量 Plan 或上一轮 Impl Handoff**）：
+        # Append-Only Warm Fix Prompt (NEVER re-dump full plan/impl docs into warm Work Agent!)
+        warm_fix_prompt = f"""独立双轴 Code Review（Round {round_num}）发现 {blocking_count} 项必修复阻断问题（报告：`{final_review['review_path']}`），请在本会话直接增量修复（**无需重读全量 Plan 或上一轮 Impl Handoff**）：
 
 - **P0 阻断性问题**：
 {p0_bullets}
@@ -2994,8 +3070,8 @@ for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1
 2. {verify_instruction_fix}
 3. 返回 JSON（`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`）。"""
 
-    # Compact Checkpoint Reboot Prompt (only used if Work Agent cache TTL expired or context > watermark)
-    cold_fix_prompt = f"""{work_static_prefix}
+        # Compact Checkpoint Reboot Prompt (only used if Work Agent cache TTL expired or context > watermark)
+        cold_fix_prompt = f"""{work_static_prefix}
 
 ## 当前仓库净变更概览（Checkpoint Clean Reboot）
 {diff_bundle.get("diff_stat") or diff_bundle.get("status")}
@@ -3003,144 +3079,208 @@ for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1
 ---
 {warm_fix_prompt}"""
 
-    impl_res, _ = await work_session.run_turn(warm_fix_prompt, cold_fix_prompt, IMPL_SCHEMA, f"Fix R{next_round}")
-    impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(next_round, impl_res)
+        state["status"] = "FIXING"
+        _persist_state(workspace_root, task_id, state)
+        impl_res, _ = await work_session.run_turn(warm_fix_prompt, cold_fix_prompt, IMPL_SCHEMA, f"Fix R{next_round}")
+        impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(next_round, impl_res)
 
-final_review = final_review or {
-    "verdict": str(state.get("status") or ""),
-    "p0_count": 0,
-    "p1_count": 0,
-    "p2_count": 0,
-    "p2_issues": [],
-    "review_path": "",
-}
-final_p2 = list((final_review or {}).get("p2_issues") or [])
-final_verdict = str((final_review or {}).get("verdict") or "").upper()
-final_p0_cnt = int((final_review or {}).get("p0_count") or 0)
-final_p1_cnt = int((final_review or {}).get("p1_count") or 0)
-final_p2_cnt = int((final_review or {}).get("p2_count") or len(final_p2))
-
-should_auto_closeout = (
-    closeout_only
-    or (p2_fix_mode and final_verdict == "APPROVED" and final_p0_cnt == 0 and final_p1_cnt == 0)
-    or (not p2_fix_mode and final_verdict == "APPROVED" and final_p0_cnt == 0 and final_p1_cnt == 0 and final_p2_cnt == 0)
-)
-should_pause_for_p2 = (
-    not closeout_only
-    and not p2_fix_mode
-    and final_verdict == "APPROVED"
-    and final_p0_cnt == 0
-    and final_p1_cnt == 0
-    and final_p2_cnt > 0
-)
-
-rev_reboots = (
-    (single_reviewer.reboots if single_reviewer else 0)
-    + (standards_reviewer.reboots if standards_reviewer else 0)
-    + (spec_reviewer.reboots if spec_reviewer else 0)
-)
-
-# Persist real session IDs and per-phase + workflow token/timing metrics into state.json
-sessions_map = state.setdefault("sessions", {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []})
-if work_session.conversation_ids:
-    sessions_map["implementer_session_id"] = work_session.conversation_ids[-1]
-    sessions_map["implementer_session_ids"] = list(work_session.conversation_ids)
-rev_cids: list[str] = []
-for r_sess in (single_reviewer, standards_reviewer, spec_reviewer):
-    if r_sess is not None:
-        for cid in r_sess.conversation_ids:
-            if cid not in rev_cids:
-                rev_cids.append(cid)
-if rev_cids:
-    sessions_map["reviewer_session_ids"] = rev_cids
-
-if not closeout_only:
-    phase_metrics["implementer"] = _format_usage_metrics(work_session.total_usage(), work_session.total_duration_seconds)
-if single_reviewer is not None:
-    phase_metrics["reviewer"] = _format_usage_metrics(single_reviewer.total_usage(), single_reviewer.total_duration_seconds)
-if standards_reviewer is not None:
-    phase_metrics["standards_reviewer"] = _format_usage_metrics(standards_reviewer.total_usage(), standards_reviewer.total_duration_seconds)
-if spec_reviewer is not None:
-    phase_metrics["spec_reviewer"] = _format_usage_metrics(spec_reviewer.total_usage(), spec_reviewer.total_duration_seconds)
-
-wf_usage_fn = globals().get("tokens_used")
-wf_usage_raw = None
-wf_usage_str = ""
-if callable(wf_usage_fn):
-    try:
-        wf_u = wf_usage_fn()
-        if isinstance(wf_u, dict) and int(wf_u.get("total_tokens") or 0) > 0:
-            wf_usage_raw = {
-                "input_tokens": int(wf_u.get("input_tokens") or 0),
-                "cache_read_tokens": int(wf_u.get("cache_read_tokens") or 0),
-                "output_tokens": int(wf_u.get("output_tokens") or 0),
-                "total_tokens": int(wf_u.get("total_tokens") or 0),
-            }
-            u_tot_in = wf_usage_raw["input_tokens"] + wf_usage_raw["cache_read_tokens"]
-            u_hit = (wf_usage_raw["cache_read_tokens"] / u_tot_in * 100.0) if u_tot_in > 0 else 0.0
-            wf_usage_str = (
-                f", tokens(new_in={wf_usage_raw['input_tokens']}, "
-                f"cache={wf_usage_raw['cache_read_tokens']} [{u_hit:.1f}%], "
-                f"out={wf_usage_raw['output_tokens']})"
-            )
-    except Exception:
-        wf_usage_raw = None
-        wf_usage_str = ""
-
-total_wf_dur = time.monotonic() - wf_start_ts
-state["metrics"] = {
-    "total_duration_seconds": round(max(0.0, total_wf_dur), 2),
-    "work_reboots": work_session.reboots,
-    "review_reboots": rev_reboots,
-    "workflow_total": _format_usage_metrics(wf_usage_raw, total_wf_dur) if wf_usage_raw else None,
-    "phases": phase_metrics,
-}
-
-if should_auto_closeout:
-    impl_sum_for_commit = str(impl_res.get("summary") or (state.get("last_impl") or {}).get("summary") or "")
-    closeout_result = await _execute_phase6_closeout(impl_sum_for_commit)
-elif should_pause_for_p2:
-    closeout_result = {
-        "status": "AWAITING_P2_DECISION",
-        "pending_p2_count": final_p2_cnt,
-        "committed": False,
-        "commit_sha": "",
-        "push_status": "SKIPPED_AWAITING_P2",
-        "cleaned": False,
-        "updated_at": _utc_now(),
+    final_review = final_review or {
+        "verdict": str(state.get("status") or ""),
+        "p0_count": 0,
+        "p1_count": 0,
+        "p2_count": 0,
+        "p2_issues": [],
+        "review_path": "",
     }
-    state["closeout"] = closeout_result
-    _persist_state(workspace_root, task_id, state)
-    log(f"[Closeout Paused] task_id={task_id} APPROVED with {final_p2_cnt} optional P2 issue(s); keeping .handoff/ for user decision.")
-else:
-    closeout_result = {
-        "status": "SKIPPED_NOT_APPROVED",
-        "committed": False,
-        "commit_sha": "",
-        "push_status": "SKIPPED",
-        "cleaned": False,
-        "updated_at": _utc_now(),
+    final_p2 = list((final_review or {}).get("p2_issues") or [])
+    final_verdict = str((final_review or {}).get("verdict") or "").upper()
+    final_p0_cnt = int((final_review or {}).get("p0_count") or 0)
+    final_p1_cnt = int((final_review or {}).get("p1_count") or 0)
+    final_p2_cnt = int((final_review or {}).get("p2_count") or len(final_p2))
+
+    should_auto_closeout = (
+        closeout_only
+        or (p2_fix_mode and final_verdict == "APPROVED" and final_p0_cnt == 0 and final_p1_cnt == 0)
+        or (not p2_fix_mode and final_verdict == "APPROVED" and final_p0_cnt == 0 and final_p1_cnt == 0 and final_p2_cnt == 0)
+    )
+    should_pause_for_p2 = (
+        not closeout_only
+        and not p2_fix_mode
+        and final_verdict == "APPROVED"
+        and final_p0_cnt == 0
+        and final_p1_cnt == 0
+        and final_p2_cnt > 0
+    )
+
+    rev_reboots = (
+        (single_reviewer.reboots if single_reviewer else 0)
+        + (standards_reviewer.reboots if standards_reviewer else 0)
+        + (spec_reviewer.reboots if spec_reviewer else 0)
+    )
+
+    # Execute Phase 6 closeout (or pause/skip) BEFORE sampling tokens_used() so Committer tokens are included!
+    if should_auto_closeout:
+        impl_sum_for_commit = str(impl_res.get("summary") or (state.get("last_impl") or {}).get("summary") or "")
+        closeout_result = await _execute_phase6_closeout(impl_sum_for_commit)
+    elif should_pause_for_p2:
+        closeout_result = {
+            "status": "AWAITING_P2_DECISION",
+            "pending_p2_count": final_p2_cnt,
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_AWAITING_P2",
+            "cleaned": False,
+            "updated_at": _utc_now(),
+        }
+        state["closeout"] = closeout_result
+        _persist_state(workspace_root, task_id, state)
+        log(f"[Closeout Paused] task_id={task_id} APPROVED with {final_p2_cnt} optional P2 issue(s); keeping .handoff/ for user decision.")
+    else:
+        closeout_result = {
+            "status": "SKIPPED_NOT_APPROVED",
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED",
+            "cleaned": False,
+            "updated_at": _utc_now(),
+        }
+        state["closeout"] = closeout_result
+        _persist_state(workspace_root, task_id, state)
+
+    # Persist real session IDs and per-phase + by-model + workflow token/timing metrics (including Committer)
+    sessions_map = state.setdefault("sessions", {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []})
+    if work_session.conversation_ids:
+        sessions_map["implementer_session_id"] = work_session.conversation_ids[-1]
+        sessions_map["implementer_session_ids"] = list(work_session.conversation_ids)
+    rev_cids: list[str] = []
+    for r_sess in (single_reviewer, standards_reviewer, spec_reviewer):
+        if r_sess is not None:
+            for cid in r_sess.conversation_ids:
+                if cid not in rev_cids:
+                    rev_cids.append(cid)
+    if rev_cids:
+        sessions_map["reviewer_session_ids"] = rev_cids
+
+    if not closeout_only:
+        phase_metrics["implementer"] = _format_usage_metrics(work_session.total_usage(), work_session.total_duration_seconds)
+    if single_reviewer is not None:
+        phase_metrics["reviewer"] = _format_usage_metrics(single_reviewer.total_usage(), single_reviewer.total_duration_seconds)
+    if standards_reviewer is not None:
+        phase_metrics["standards_reviewer"] = _format_usage_metrics(standards_reviewer.total_usage(), standards_reviewer.total_duration_seconds)
+    if spec_reviewer is not None:
+        phase_metrics["spec_reviewer"] = _format_usage_metrics(spec_reviewer.total_usage(), spec_reviewer.total_duration_seconds)
+
+
+    def _resolve_phase_model_label(phase_key: str) -> str:
+        if phase_key == "implementer":
+            return work_session.model
+        if phase_key == "reviewer" and single_reviewer is not None:
+            return single_reviewer.model
+        if phase_key == "standards_reviewer" and standards_reviewer is not None:
+            return standards_reviewer.model
+        if phase_key == "spec_reviewer" and spec_reviewer is not None:
+            return spec_reviewer.model
+        if phase_key == "committer":
+            default_cm = "0-token-template" if (commit_mode == "template" or (commit_mode == "auto" and profile == "economy")) else commit_model
+            return str(closeout_result.get("commit_model") or default_cm)
+        if phase_key == "parallel_impl":
+            return models.get("implementer", "")
+        if phase_key.startswith("surgeon"):
+            return models.get("surgeon", "")
+        if phase_key.startswith("scout"):
+            return models.get("scout", "")
+        if phase_key == "plan_critic":
+            return models.get("plan_critic", "")
+        if phase_key.startswith("planner"):
+            return models.get("planner", "")
+        return "unknown"
+
+
+    by_model: dict[str, dict] = {}
+    for pk, pm in phase_metrics.items():
+        if not isinstance(pm, dict):
+            continue
+        ml = _resolve_phase_model_label(pk) or "unknown"
+        bucket = by_model.setdefault(ml, {
+            "input_tokens": 0,
+            "cache_read_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "duration_seconds": 0.0,
+            "phases": [],
+        })
+        for tok_k in ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens"):
+            bucket[tok_k] += int(pm.get(tok_k) or 0)
+        bucket["duration_seconds"] = round(bucket["duration_seconds"] + float(pm.get("duration_seconds") or 0.0), 2)
+        bucket["phases"].append(pk)
+
+    wf_usage_fn = globals().get("tokens_used")
+    wf_usage_raw = None
+    wf_usage_str = ""
+    if callable(wf_usage_fn):
+        try:
+            wf_u = wf_usage_fn()
+            if isinstance(wf_u, dict) and int(wf_u.get("total_tokens") or 0) > 0:
+                wf_usage_raw = {
+                    "input_tokens": int(wf_u.get("input_tokens") or 0),
+                    "cache_read_tokens": int(wf_u.get("cache_read_tokens") or 0),
+                    "output_tokens": int(wf_u.get("output_tokens") or 0),
+                    "total_tokens": int(wf_u.get("total_tokens") or 0),
+                }
+                u_tot_in = wf_usage_raw["input_tokens"] + wf_usage_raw["cache_read_tokens"]
+                u_hit = (wf_usage_raw["cache_read_tokens"] / u_tot_in * 100.0) if u_tot_in > 0 else 0.0
+                wf_usage_str = (
+                    f", tokens(new_in={wf_usage_raw['input_tokens']}, "
+                    f"cache={wf_usage_raw['cache_read_tokens']} [{u_hit:.1f}%], "
+                    f"out={wf_usage_raw['output_tokens']})"
+                )
+        except Exception:
+            wf_usage_raw = None
+            wf_usage_str = ""
+
+    total_wf_dur = time.monotonic() - wf_start_ts
+    state["metrics"] = {
+        "total_duration_seconds": round(max(0.0, total_wf_dur), 2),
+        "work_reboots": work_session.reboots,
+        "review_reboots": rev_reboots,
+        "workflow_total": _format_usage_metrics(wf_usage_raw, total_wf_dur) if wf_usage_raw else None,
+        "phases": phase_metrics,
+        "by_model": by_model,
     }
-    state["closeout"] = closeout_result
-    _persist_state(workspace_root, task_id, state)
+    if state_path.exists():
+        _persist_state(workspace_root, task_id, state)
 
-log(
-    f"CLOSEOUT_RESULT: status={closeout_result['status']}, committed={closeout_result.get('committed', False)}, "
-    f"commit_sha={closeout_result.get('commit_sha', '')}, push_status={closeout_result.get('push_status', 'SKIPPED')}, "
-    f"cleaned={closeout_result.get('cleaned', False)}"
-    + (f", error={closeout_result['error']}" if closeout_result.get("error") else "")
-    + (f", push_error={closeout_result['push_error']}" if closeout_result.get("push_error") else "")
-    + (f", secret_files={closeout_result['secret_files']}" if closeout_result.get("secret_files") else "")
-)
+    log(
+        f"CLOSEOUT_RESULT: status={closeout_result['status']}, committed={closeout_result.get('committed', False)}, "
+        f"commit_sha={closeout_result.get('commit_sha', '')}, push_status={closeout_result.get('push_status', 'SKIPPED')}, "
+        f"cleaned={closeout_result.get('cleaned', False)}"
+        + (f", error={closeout_result['error']}" if closeout_result.get("error") else "")
+        + (f", push_error={closeout_result['push_error']}" if closeout_result.get("push_error") else "")
+        + (f", secret_files={closeout_result['secret_files']}" if closeout_result.get("secret_files") else "")
+    )
 
-log(
-    f"FINAL_SUMMARY: task_id={task_id}, tier={tier}, profile={profile}, review_mode={review_mode or 'closeout-only'}, "
-    f"verdict={final_review['verdict']}, p0_count={final_p0_cnt}, "
-    f"p1_count={final_p1_cnt}, p2_count={final_p2_cnt}, "
-    f"work_reboots={work_session.reboots}, review_reboots={rev_reboots}, "
-    f"closeout_status={closeout_result['status']}, commit_sha={closeout_result.get('commit_sha', '')}, "
-    f"push_status={closeout_result.get('push_status', 'SKIPPED')}, cleaned={closeout_result.get('cleaned', False)}, "
-    f"review={final_review.get('review_path', '')}{wf_usage_str}"
-)
-if final_p2 and not ((p2_fix_mode or closeout_only) and closeout_result.get("cleaned")):
-    log("OPTIONAL_P2_ISSUES:\n" + "\n".join(f"- P2-{idx}: {item}" for idx, item in enumerate(final_p2, start=1)))
+    log(
+        f"FINAL_SUMMARY: task_id={task_id}, tier={tier}, profile={profile}, review_mode={review_mode or 'closeout-only'}, "
+        f"verdict={final_review['verdict']}, p0_count={final_p0_cnt}, "
+        f"p1_count={final_p1_cnt}, p2_count={final_p2_cnt}, "
+        f"work_reboots={work_session.reboots}, review_reboots={rev_reboots}, "
+        f"closeout_status={closeout_result['status']}, commit_sha={closeout_result.get('commit_sha', '')}, "
+        f"push_status={closeout_result.get('push_status', 'SKIPPED')}, cleaned={closeout_result.get('cleaned', False)}, "
+        f"review={final_review.get('review_path', '')}{wf_usage_str}"
+    )
+    if final_p2 and not ((p2_fix_mode or closeout_only) and closeout_result.get("cleaned")):
+        log("OPTIONAL_P2_ISSUES:\n" + "\n".join(f"- P2-{idx}: {item}" for idx, item in enumerate(final_p2, start=1)))
+finally:
+    if state_path.exists():
+        try:
+            _exit_state = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            _exit_state = state
+        _exit_state["engine_active"] = False
+        _exit_state["engine_pid"] = None
+        state["engine_active"] = False
+        state["engine_pid"] = None
+        try:
+            _persist_state(workspace_root, task_id, _exit_state)
+        except Exception:
+            pass

@@ -8,7 +8,7 @@ description: >-
   planning, implementation, independent dual-axis review, and P0/P1-gated fix loops.
 ---
 
-# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.1.0）
+# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.1.1）
 
 当用户触发 `/agy-pdd <需求描述>` 时，按「**省（分级模型路由 + 前缀缓存最大化 + 实测水位熔断）> 好（规范前置 + 0-Token 本地门禁 + 证据驱动双轴评审）> 快（0-Token Gatekeeper + 生产优先分层 Diff + 动态单/双会话 + 增量复审）**」架构执行全自动闭环。
 
@@ -24,7 +24,7 @@ description: >-
 | **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k：单会话两轮（`Neon Medium`） | 载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；>35k 自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
 | **Phase 4: Gatekeeper 汇总** | **0-Token Python 确定性合并与落盘** | **0-Token Python** | **0-Token Python** |
 | **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<240s 且 水位<100k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
-| **Phase 6: 极省收尾 (`committer`)** | `Gemini Helium (Low)` 1-shot 无工具中文提交信息（降级 `flash_lite` / 0-Token 模板）+ 0-Token 安全提交/推送/清理 | 同左 | 同左 |
+| **Phase 6: 极省收尾 (`committer`)** | `Gemini Helium (Low)` 1-shot 无工具中文提交信息（`commit_mode="auto"` 下 `economy` 档默认 0-Token 模板，亦支持 `commit_mode="template"`）+ 0-Token 安全提交/推送/清理 | 同左 | 同左 |
 
 > **关键缓存纪律**：持久 Work Agent 与持久独立 Reviewer **严禁中途切模型/思考强度**；当 `idle_seconds >= 240s` 或由 `tokens_used()` 实测的上下文水位 `>= 100k` 时自动执行 **Checkpoint Clean Reboot**，避免缓存过期全价重算大历史或触及长上下文悬崖。
 >
@@ -72,7 +72,10 @@ description: >-
   - `auto_commit`: `True`（常规 `P0=P1=P2=0`、P2 续跑 `APPROVED` 或 `closeout_only=True` 时自动安全提交）
   - `auto_push`: `True`（`git commit` 成功后自动 `git push`，无 upstream 自动 `-u`）
   - `auto_cleanup`: `True`（`git commit` 成功后自动清理 `.handoff/<task-id>/` 及匹配的 `.active-workflow.json`，空 `.handoff/` 一并删除）
+  - `commit_mode`: `"auto"`（默认：`economy` 档走 0-Token 确定性提交模板，其余档位调 1-shot `Gemini Helium (Low)`）/ `"llm"`（强制调 Committer LLM）/ `"template"`（强制 0-Token 模板）
   - `commit_model`: `""`（可选覆盖 Phase 6 `committer` 模型，默认 `Gemini Helium (Low)`）
+  - `same_round_turn2_watermark_tokens`: `180000`（`single-session-two-turn` 同轮 Turn 2 Spec 轴水位豁免阈值；跨轮 R2+ 仍受 `context_watermark_tokens=100000` 约束）
+  - `dual_session_patch_bytes`: `80000`（原始 `patch_bytes` 超阈值时 R1 自动分流至 `dual-session-parallel` 双会话并行）
 
 #### 通道 B（原生 `invoke_subagent` 或 `agy` CLI 桥接）
 - **原生 `invoke_subagent`**：按上表 Tier 选型，Work Agent 全程锁定单一 `(model, effort)` 并用 `send_message` 承接 Append-Only 增量修复；Reviewer 在 R1 独立隔离创建，R2+ 复用同一独立 Reviewer 会话（超过 4 分钟或上下文过重则新开干净 Checkpoint 会话）。

@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Antigravity Stop lifecycle hook enforcing the blocking review gate (v2).
+"""Antigravity Stop lifecycle hook enforcing the blocking review gate (v2.1.1).
 
 Reads camelCase JSON event context on stdin and writes JSON to stdout (exit 0).
 Prevents premature completion when the active workflow in `<cwd>/.handoff/.active-workflow.json`
-is in `CHANGES_REQUESTED` (or legacy `P0_REJECTED`) status with unresolved blocking issues
+is in `CHANGES_REQUESTED`, `FIXING`, `REVIEWING` (or legacy `P0_REJECTED`) status with unresolved blocking issues
 (P0+P1 by default, or P0-only if configured). Dynamically reads tier & model routing from state.json.
-P2 issues never block completion. Fails open (`{}`) for all other sessions.
+Passes through (`{}`) while a live dynamic workflow engine (`engine_active=True` with alive `engine_pid`)
+is actively orchestrating subagents. P2 issues never block completion. Fails open (`{}`) for all other sessions.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -54,6 +56,26 @@ def main() -> None:
         sys.stdout.write("{}\n")
         return
 
+    if state.get("engine_active") is True:
+        engine_pid = state.get("engine_pid")
+        if isinstance(engine_pid, int) and not isinstance(engine_pid, bool) and engine_pid > 0:
+            try:
+                os.kill(engine_pid, 0)
+                sys.stdout.write("{}\n")
+                return
+            except PermissionError:
+                sys.stdout.write("{}\n")
+                return
+            except ProcessLookupError:
+                # Stale flag left behind by a crashed engine process; fall through to gate check.
+                pass
+            except OSError:
+                pass
+        elif engine_pid is None or not isinstance(engine_pid, int) or isinstance(engine_pid, bool):
+            # Tolerant pass-through when engine_pid is absent or non-integer.
+            sys.stdout.write("{}\n")
+            return
+
     status = state.get("status")
     round_num = int(state.get("round") or 1)
     max_rounds = int(state.get("max_rounds") or 3)
@@ -70,7 +92,7 @@ def main() -> None:
     p1_issues = last_review.get("p1_issues") or []
     blocking_issues = list(p0_issues) if blocking_policy == "P0" else [*p0_issues, *p1_issues]
 
-    if status in ("CHANGES_REQUESTED", "P0_P1_REJECTED", "P0_REJECTED") and round_num <= max_rounds and len(blocking_issues) > 0:
+    if status in ("CHANGES_REQUESTED", "FIXING", "REVIEWING", "P0_P1_REJECTED", "P0_REJECTED") and round_num <= max_rounds and len(blocking_issues) > 0:
         task_id = state.get("task_id", "unknown")
         review_path = last_review.get("review_path", "")
         summary = "; ".join(str(item) for item in blocking_issues[:5])

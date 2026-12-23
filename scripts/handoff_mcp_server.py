@@ -28,7 +28,7 @@ from typing import Any
 
 SERVER_INFO = {
     "name": "agy-pdd-handoff-orchestrator",
-    "version": "2.1.0",
+    "version": "2.1.1",
 }
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -907,6 +907,8 @@ def tool_save_review_report(args: dict[str, Any]) -> dict[str, Any]:
 
     state = read_json(state_path)
     blocking_policy = str(args.get("blocking_policy") or state.get("blocking_policy") or "P0+P1").upper()
+    round_num = int(args.get("round") or state.get("round") or 1)
+    max_rounds = int(state.get("max_rounds") or 3)
 
     p0_issues, standards_p0, spec_p0 = merge_dual_axis_issues(
         args.get("p0_issues"),
@@ -923,6 +925,18 @@ def tool_save_review_report(args: dict[str, Any]) -> dict[str, Any]:
         args.get("standards_p2_issues"),
         args.get("spec_p2_issues"),
     )
+    inherit_arg = args.get("inherit_previous_p2")
+    inherit_previous_p2 = (round_num >= 2) if inherit_arg is None else bool(inherit_arg)
+    if inherit_previous_p2:
+        prev_p2 = list((state.get("last_review") or {}).get("p2_issues") or [])
+        if prev_p2:
+            prev_std_p2 = [x for x in prev_p2 if str(x).strip().startswith("[Standards]")]
+            prev_spec_p2 = [x for x in prev_p2 if str(x).strip().startswith("[Spec]")]
+            p2_issues, standards_p2, spec_p2 = merge_dual_axis_issues(
+                [*prev_p2, *p2_issues],
+                [*prev_std_p2, *standards_p2],
+                [*prev_spec_p2, *spec_p2],
+            )
 
     requested_verdict = str(args.get("verdict", "")).strip().upper()
     if blocking_policy == "P0":
@@ -940,9 +954,6 @@ def tool_save_review_report(args: dict[str, Any]) -> dict[str, Any]:
         verdict = requested_verdict
     else:
         verdict = "APPROVED"
-
-    round_num = int(args.get("round") or state.get("round") or 1)
-    max_rounds = int(state.get("max_rounds") or 3)
 
     review_file = tdir / f"03-review-r{round_num}.md"
     review_file.write_text(content + "\n", encoding="utf-8")
@@ -1536,6 +1547,10 @@ TOOLS: list[dict[str, Any]] = [
                 "p2_issues": {"type": "array", "items": {"type": "string"}, "default": []},
                 "standards_p2_issues": {"type": "array", "items": {"type": "string"}, "default": []},
                 "spec_p2_issues": {"type": "array", "items": {"type": "string"}, "default": []},
+                "inherit_previous_p2": {
+                    "type": "boolean",
+                    "description": "Whether to inherit and deduplicate previous round's p2_issues (defaults to true for round >= 2, false for round == 1).",
+                },
                 "reviewer_session_id": {"type": "string"},
                 "content": {"type": "string", "description": "Full Markdown content of 03-review-r<round>.md."},
             },

@@ -1,4 +1,4 @@
-# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.1.0）
+# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.1.1）
 
 **AGY PDD（反重力拼多多）** 是一款面向 **Antigravity Desktop App / CLI** 的零外部依赖自动化研发闭环插件，核心理念就是 **「快、好、省」**：
 
@@ -74,7 +74,7 @@
 
 | 组件 | 路径 | 职责 |
 |---|---|---|
-| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.1.0`） |
+| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.1.1`） |
 | 主编排技能 | `skills/agy-pdd/SKILL.md` | `/agy-pdd` 全自动闭环入口与防重复调研路由指引 |
 | 分阶段技能 | `skills/{plan,impl,review}-handoff/SKILL.md` | `/plan-handoff`、`/impl-handoff`、`/review-handoff` 独立阶段入口 |
 | 自定义 Agent | `agents/code-implementer.md`、`agents/planner-reviewer.md` | 锁模 Work Agent 与只读 Scout/Planner/Critic/Surgeon/Dual-Axis Reviewer |
@@ -118,7 +118,10 @@ cd agy-pdd
   - `auto_commit` / `auto_push` / `auto_cleanup`: `True`（Phase 6 自动提交/推送/清理开关）
   - `closeout_only`: `False`（跳过 P2 一键直达 Phase 6 极省收尾，要求状态已 `APPROVED`）
   - `p2_fix_all`: `False` / `p2_fix_items`: `[]`（P2 顺手修复续跑闭环，支持 1-based 序号、`P2-N` 与文本匹配）
+  - `commit_mode`: `"auto"`（默认：`economy` 档自动 0-Token 模板，其余 `Helium Low` 1-shot）/ `"llm"` / `"template"`
   - `commit_model`: `""`（可选覆盖 Phase 6 `committer` 模型，默认 `Gemini Helium (Low)`）
+  - `same_round_turn2_watermark_tokens`: `180000`（`single-session-two-turn` 同轮 Turn 2 水位豁免阈值；跨轮仍按 `100000` 约束）
+  - `dual_session_patch_bytes`: `80000`（原始 `patch_bytes` 超阈值时 R1 自动路由至 `dual-session-parallel`）
 
 ---
 
@@ -131,6 +134,12 @@ python3 scripts/validate_plugin.py
 ---
 
 ## 版本记录
+
+### v2.1.1
+- **[P0] Stop Hook 托管态保护**：动态工作流通过前置校验后写入 `engine_active=True` 与 `engine_pid=os.getpid()`（退出含异常通过 `try ... finally` 在 `state_path.exists()` 时复位），Phase 4/5 分别切换 `REVIEWING`/`FIXING`；`handoff_stop_guard.py` 通过 `os.kill(pid, 0)` 检测托管引擎存活，存活时放行子代理、异常崩溃残留仍严格拦截。
+- **[P0] 多轮 Scope Lock 复审继承前轮遗留 P2**：`_deterministic_gatekeeper_merge` 新增 `inherit_prev_p2`（Phase 4 常规 R2+ 默认开启，`p2_fix_mode=True` 关闭），避免前轮 P2 被清空后跳过 `AWAITING_P2_DECISION` 暂停门禁；MCP `save_review_report` 同步新增可选参数 `inherit_previous_p2`（`round >= 2` 默认 `True`）。
+- **[P1] 同轮 Turn 2 水位豁免与大补丁双会话路由**：`ManagedSession` 支持 `watermark_override`，新增 `same_round_turn2_watermark_tokens=180_000`（同轮 Standards → Spec 避免 `idle=0s` 冷重启，跨轮仍守 `100_000`）；新增 `dual_session_patch_bytes=80_000`，大补丁自动分流 `dual-session-parallel`。
+- **[P1] Phase 6 完整指标统计与 `economy` 0-Token 提交模式**：将 `tokens_used()` 采样与 `metrics`（含 `phases["committer"]` 与 `by_model`）汇总移至 Phase 6 之后，确保 `FINAL_SUMMARY` 包含 Committer 消耗；新增 `commit_mode`（`auto`/`llm`/`template`），`economy` 档默认走 0-Token 确定性中文提交模板。
 
 ### v2.1.0
 - **Phase 6 极省模型自动收尾**：常规评审 `APPROVED` 且 `P0=0 && P1=0 && P2=0` 时，自动调用 **1 次无工具 `Gemini Helium (Low)`**（降级 `flash_lite` / 0-Token 模板）生成中文 Conventional Commit，Python 0-Token 确定性拼装英文 `AI-Coding`/`AI-Agent`/`AI-Model` 标签；内置敏感文件守卫、`git_baseline` 净文件隔离与 `--only` 提交、自动 `git push [-u]` 及仅在 `commit` 成功后清理 `.handoff/<task-id>/`（hook 失败保留现场；push 失败不回滚并照常清理）。

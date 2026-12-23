@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.0).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.1).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -82,8 +82,8 @@ def validate_structure() -> list[str]:
         if name.startswith(forbidden):
             errors.append(f"Plugin name must not start with {forbidden!r}")
 
-    if manifest.get("version") != "2.1.0":
-        errors.append(f"Expected plugin.json version '2.1.0', got {manifest.get('version')!r}")
+    if manifest.get("version") != "2.1.1":
+        errors.append(f"Expected plugin.json version '2.1.1', got {manifest.get('version')!r}")
 
     logo = manifest.get("logo")
     if logo and not (PLUGIN_ROOT / logo).exists():
@@ -170,6 +170,15 @@ def validate_structure() -> list[str]:
             "closeout_only",
             "p2_fix_all",
             "p2_fix_items",
+            "engine_active",
+            "engine_pid",
+            "inherit_prev_p2",
+            "watermark_override",
+            "same_round_turn2_watermark_tokens",
+            "dual_session_patch_bytes",
+            "commit_mode",
+            "0-token-template",
+            "by_model",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -179,9 +188,16 @@ def validate_structure() -> list[str]:
     mcp_path_py = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
     if mcp_path_py.exists():
         mcp_src = mcp_path_py.read_text(encoding="utf-8")
-        for mcp_tok in ("tool_cleanup_workflow", "tool_finalize_workflow", '"cleanup_workflow"', '"finalize_workflow"'):
+        for mcp_tok in ("tool_cleanup_workflow", "tool_finalize_workflow", '"cleanup_workflow"', '"finalize_workflow"', "inherit_previous_p2"):
             if mcp_tok not in mcp_src:
-                errors.append(f"handoff_mcp_server.py missing v2.1.0 closeout token: {mcp_tok}")
+                errors.append(f"handoff_mcp_server.py missing v2.1.1 token: {mcp_tok}")
+
+    guard_path_py = PLUGIN_ROOT / "scripts" / "handoff_stop_guard.py"
+    if guard_path_py.exists():
+        guard_src = guard_path_py.read_text(encoding="utf-8")
+        for g_tok in ("engine_active", "engine_pid", "os.kill"):
+            if g_tok not in guard_src:
+                errors.append(f"handoff_stop_guard.py missing v2.1.1 token: {g_tok}")
 
     return errors
 
@@ -232,7 +248,7 @@ def run_mcp_and_hook_tests() -> None:
             return json.loads(resp["result"]["content"][0]["text"])
 
         init_resp = rpc(1, "initialize", {})
-        assert init_resp["result"]["serverInfo"]["version"] == "2.1.0"
+        assert init_resp["result"]["serverInfo"]["version"] == "2.1.1"
 
         # 1. Init workflow with auto tier detection (M tier balanced) + git baseline + standards discovery
         (ws / "unrelated_staged.txt").write_text("wip before workflow\n", encoding="utf-8")
@@ -1612,17 +1628,33 @@ def run_workflow_v210_closeout_and_p2_tests() -> None:
                         subprocess.run(["git", "mv", "old_mod.py", "new_mod.py"], cwd=str(ws), check=True)
                         (ws / "说明.md").write_text("# 中文说明\n", encoding="utf-8")
                         return {"round": 3, "tests_passed": True, "impl_markdown": "renamed + doc", "summary": "r3 p2 fix"}
-                    # Round 4 bounce-back: verify Stop Hook STILL blocks (round=4 <= max_rounds=5)
-                    st_bounce = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
-                    assert st_bounce["status"] == "CHANGES_REQUESTED" and st_bounce["round"] == 4 and st_bounce["max_rounds"] == 5, st_bounce
-                    hb = subprocess.run(
+                    # Round 4 bounce-back: live engine sets status=FIXING & engine_active=True so Stop Hook passes through `{}`;
+                    # when engine is inactive (crashed/manual) with CHANGES_REQUESTED, Stop Hook still blocks (round=4 <= max_rounds=5).
+                    raw_bounce = (tdir / "state.json").read_text(encoding="utf-8")
+                    st_bounce = json.loads(raw_bounce)
+                    assert st_bounce["status"] == "FIXING" and st_bounce["round"] == 4 and st_bounce["max_rounds"] == 5, st_bounce
+                    assert st_bounce.get("engine_active") is True and isinstance(st_bounce.get("engine_pid"), int), st_bounce
+                    hb_live = subprocess.run(
                         [sys.executable, str(hook_script)],
                         input=json.dumps({"hookEventName": "Stop", "cwd": str(ws)}),
                         capture_output=True,
                         text=True,
                         check=True,
                     )
-                    assert json.loads(hb.stdout).get("decision") == "continue", f"Stop hook failed to block R4 bounce: {hb.stdout}"
+                    assert json.loads(hb_live.stdout) == {}, f"Stop hook must allow live engine FIXING state: {hb_live.stdout}"
+                    st_inactive = dict(st_bounce, status="CHANGES_REQUESTED", engine_active=False, engine_pid=None)
+                    (tdir / "state.json").write_text(json.dumps(st_inactive), encoding="utf-8")
+                    try:
+                        hb = subprocess.run(
+                            [sys.executable, str(hook_script)],
+                            input=json.dumps({"hookEventName": "Stop", "cwd": str(ws)}),
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        )
+                        assert json.loads(hb.stdout).get("decision") == "continue", f"Stop hook failed to block inactive R4 bounce: {hb.stdout}"
+                    finally:
+                        (tdir / "state.json").write_text(raw_bounce, encoding="utf-8")
                     (ws / "说明.md").write_text("# 中文说明（已完善）\n", encoding="utf-8")
                     return {"round": 4, "tests_passed": True, "impl_markdown": "fixed p1", "summary": "r4 fix"}
                 if "Dual-Axis Reviewer" in self.role:
@@ -1676,6 +1708,461 @@ def run_workflow_v210_closeout_and_p2_tests() -> None:
         assert "local_dir/.env" not in filtered_legacy["changed_files"], filtered_legacy
 
 
+def run_workflow_v211_p0_p1_fixes_tests() -> None:
+    """Scenario 11: v2.1.1 P0+P1 fixes — Stop Hook engine_active/pid guard & REVIEWING/FIXING states,
+    multi-round P2 inheritance (+ MCP inherit_previous_p2), same-round Turn 2 watermark exemption &
+    large-patch dual-session routing, post-Phase-6 Committer metrics/by_model & economy 0-token commit mode."""
+    import os
+
+    hook_script = PLUGIN_ROOT / "scripts" / "handoff_stop_guard.py"
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+
+    def _run_hook(ws: Path) -> dict:
+        proc = subprocess.run(
+            [sys.executable, str(hook_script)],
+            input=json.dumps({"hookEventName": "Stop", "cwd": str(ws)}),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def _setup_repo(ws: Path, tid: str, rem: Path | None = None, profile: str = "balanced") -> Path:
+        _init_temp_git_repo(ws)
+        if rem is not None:
+            subprocess.run(["git", "init", "--bare", "-q", str(rem)], check=True)
+            subprocess.run(["git", "remote", "add", "origin", str(rem)], cwd=str(ws), check=True)
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "v2.1.1 test",
+                "requirement": "更新问候语并验证 v2.1.1 修复",
+                "tier": "M",
+                "profile": profile,
+                "status": "READY_FOR_IMPL",
+                "git_baseline": {"is_git_repo": True, "base_head": base_head, "branch": branch, "initial_dirty_files": ["pre_dirty.txt"]},
+                "plan_contract": {
+                    "ac_ids": ["AC-1"],
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": ["python3 -c 'print(1)'"],
+                    "parallel_groups": [],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- [ ] AC-1: update greet.\n", encoding="utf-8")
+        (ws / ".handoff" / ".active-workflow.json").write_text(
+            json.dumps({"task_id": tid, "state_path": str(tdir / "state.json")}),
+            encoding="utf-8",
+        )
+        return tdir
+
+    # 11a. AC-1: Stop Hook engine_active + engine_pid liveness + REVIEWING/FIXING + exception finally cleanup
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261223-v211-guard"
+        tdir = _setup_repo(ws, tid)
+        st_path = tdir / "state.json"
+
+        # Spawn & reap a short-lived process to get a guaranteed-dead PID
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=5)
+        dead_pid = dead_proc.pid
+
+        base_st = json.loads(st_path.read_text(encoding="utf-8"))
+        base_st.update({
+            "status": "CHANGES_REQUESTED",
+            "round": 2,
+            "max_rounds": 3,
+            "last_review": {"p0_issues": [], "p1_issues": ["[Standards] fix bug"], "review_path": ".handoff/r1.md"},
+        })
+
+        # Alive PID -> pass through {}
+        st_path.write_text(json.dumps({**base_st, "engine_active": True, "engine_pid": os.getpid()}), encoding="utf-8")
+        assert _run_hook(ws) == {}, "Alive engine_pid must pass through Stop Hook"
+
+        # Missing / non-int PID -> tolerant pass through {}
+        for bad_pid in (None, "not-an-int", True):
+            st_path.write_text(json.dumps({**base_st, "engine_active": True, "engine_pid": bad_pid}), encoding="utf-8")
+            assert _run_hook(ws) == {}, f"Missing/non-int engine_pid={bad_pid!r} must pass through"
+
+        # Dead PID -> stale crash residue MUST block (including FIXING / REVIEWING states)
+        st_path.write_text(json.dumps({**base_st, "engine_active": True, "engine_pid": dead_pid}), encoding="utf-8")
+        assert _run_hook(ws).get("decision") == "continue", "Dead engine_pid must still trigger Stop Hook block"
+        for active_status in ("FIXING", "REVIEWING"):
+            st_path.write_text(json.dumps({**base_st, "status": active_status, "engine_active": True, "engine_pid": os.getpid()}), encoding="utf-8")
+            assert _run_hook(ws) == {}, f"Alive engine_pid in {active_status} must pass through Stop Hook"
+            st_path.write_text(json.dumps({**base_st, "status": active_status, "engine_active": True, "engine_pid": dead_pid}), encoding="utf-8")
+            assert _run_hook(ws).get("decision") == "continue", f"Dead engine_pid in {active_status} must trigger Stop Hook block"
+
+        # engine_active=False -> block
+        st_path.write_text(json.dumps({**base_st, "engine_active": False, "engine_pid": None}), encoding="utf-8")
+        assert _run_hook(ws).get("decision") == "continue", "Inactive engine must trigger Stop Hook block"
+
+        # Exception inside workflow while in FIXING must clear engine_active=False & engine_pid=None via finally,
+        # and Stop Hook MUST still return decision="continue" for the unresolved P0/P1.
+        st_path.write_text(json.dumps({**base_st, "status": "READY_FOR_IMPL", "engine_active": False, "engine_pid": None}), encoding="utf-8")
+
+        class ExplodingAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _boom():
+                    st_live = json.loads(st_path.read_text(encoding="utf-8"))
+                    assert st_live.get("engine_active") is True and st_live.get("engine_pid") == os.getpid()
+                    st_live["status"] = "FIXING"
+                    st_path.write_text(json.dumps(st_live), encoding="utf-8")
+                    raise RuntimeError("simulated crash inside Work Agent")
+
+                return _boom()
+
+        raised = False
+        try:
+            _exec_workflow({"task_id": tid, "skip_plan": True}, ws, ExplodingAgent)
+        except RuntimeError:
+            raised = True
+        assert raised, "Expected ExplodingAgent to raise"
+        st_after_err = json.loads(st_path.read_text(encoding="utf-8"))
+        assert st_after_err.get("engine_active") is False and st_after_err.get("engine_pid") is None, st_after_err
+        assert st_after_err.get("status") == "FIXING", st_after_err
+        assert _run_hook(ws).get("decision") == "continue", f"Exception exit in FIXING must still block Stop Hook: {st_after_err}"
+
+    # 11b. AC-2: Multi-round P2 inheritance (workflow + MCP save_review_report)
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws = Path(tmpdir)
+        rem = Path(rem_tmp)
+        tid = "20261223-v211-p2-inherit"
+        tdir = _setup_repo(ws, tid, rem=rem)
+        observed_states: list[tuple[str, str, bool]] = []
+        r_calls = [0]
+
+        class P2InheritAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+
+            def _exec(self, prompt_text: str) -> dict:
+                st_cur = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+                if "Work Agent" in self.role:
+                    observed_states.append(("work", st_cur["status"], bool(st_cur.get("engine_active"))))
+                    (ws / "app.py").write_text("def greet() -> str:\n    return 'v2.1.1'\n", encoding="utf-8")
+                    return {"round": 1 if "Round 1" in prompt_text else 2, "tests_passed": True, "impl_markdown": "ok", "summary": "done"}
+                if "Dual-Axis Reviewer" in self.role:
+                    r_calls[0] += 1
+                    observed_states.append(("review", st_cur["status"], bool(st_cur.get("engine_active"))))
+                    if r_calls[0] == 1:
+                        return {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": ["Fix edge case"], "p2_issues": ["Legacy P2 polish"], "markdown_report": "r1 std", "summary": "1 p1 1 p2"}
+                    if r_calls[0] == 2:
+                        return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r1 spec", "summary": "ok"}
+                    # R2 Scope Lock returns p2_issues=[] -> MUST inherit R1 P2!
+                    return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r2 std", "summary": "ok"}
+                raise AssertionError(f"Should NOT spawn {self.role} when inherited P2 pauses closeout!")
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    return self._exec(prompt)
+
+                return _turn()
+
+        _, logs_inh = _exec_workflow({"task_id": tid, "skip_plan": True}, ws, P2InheritAgent)
+        assert any(kind == "review" and st == "REVIEWING" and active for kind, st, active in observed_states), observed_states
+        assert any(kind == "work" and st == "FIXING" and active for kind, st, active in observed_states), observed_states
+        st_inh = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_inh["engine_active"] is False and st_inh["engine_pid"] is None
+        assert st_inh["closeout"]["status"] == "AWAITING_P2_DECISION" and st_inh["closeout"]["pending_p2_count"] == 1
+        assert st_inh["last_review"]["p2_issues"] == ["[Standards] Legacy P2 polish"], st_inh["last_review"]
+        assert "Legacy P2 polish" in (tdir / "03-review-r2.md").read_text(encoding="utf-8")
+        assert any("P2-1: [Standards] Legacy P2 polish" in l for l in logs_inh), logs_inh
+
+        # Follow up with p2_fix_all=True -> inherit_prev_p2=False -> passes cleanly and closes out!
+        class P2FixAllAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+
+            def _exec(self, prompt_text: str) -> dict:
+                if "Work Agent" in self.role:
+                    (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Greet user.\"\"\"\n    return 'v2.1.1'\n", encoding="utf-8")
+                    return {"round": 3, "tests_passed": True, "impl_markdown": "fixed p2", "summary": "p2 fixed"}
+                if "Dual-Axis Reviewer" in self.role:
+                    axis = "standards" if "Standards 轴" in prompt_text else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                if "Committer" in self.role:
+                    return {"commit_type": "style", "subject": "落实遗留 P2 优化建议"}
+                raise AssertionError(f"Unexpected role: {self.role}")
+
+            def __await__(self):
+                async def _run():
+                    return self._exec(self.prompt or "")
+
+                return _run().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    return self._exec(prompt)
+
+                return _turn()
+
+        _, logs_done = _exec_workflow({"task_id": tid, "p2_fix_all": True}, ws, P2FixAllAgent)
+        assert any("closeout_status=COMPLETED" in l and "p2_count=0" in l and "cleaned=True" in l for l in logs_done), logs_done
+        assert not (ws / ".handoff").exists()
+
+    # MCP save_review_report inherit_previous_p2 contract
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_v211", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        wf = mcp_mod.tool_init_workflow({"workspace_path": tmpdir, "requirement": "Test MCP P2 inherit"})
+        tid = wf["task_id"]
+        r1 = mcp_mod.tool_save_review_report({
+            "workspace_path": tmpdir, "task_id": tid, "round": 1, "verdict": "CHANGES_REQUESTED",
+            "standards_p1_issues": ["Fix P1"],
+            "standards_p2_issues": ["Old P2 A"],
+            "spec_p2_issues": ["Old P2 B"],
+            "content": "# R1",
+        })
+        assert r1["p2_count"] == 2
+        r2 = mcp_mod.tool_save_review_report({
+            "workspace_path": tmpdir, "task_id": tid, "round": 2, "verdict": "APPROVED",
+            "standards_p2_issues": ["Old P2 A", "New P2 C"],
+            "content": "# R2",
+        })
+        assert r2["p2_count"] == 3, f"Expected inherited+deduped 3 P2s, got {r2['p2_issues']}"
+        assert "[Standards] Old P2 A" in r2["p2_issues"] and "[Spec] Old P2 B" in r2["p2_issues"] and "[Standards] New P2 C" in r2["p2_issues"]
+        r3 = mcp_mod.tool_save_review_report({
+            "workspace_path": tmpdir, "task_id": tid, "round": 3, "verdict": "APPROVED",
+            "inherit_previous_p2": False,
+            "content": "# R3",
+        })
+        assert r3["p2_count"] == 0, r3
+
+    # 11c. AC-3: Same-round Turn 2 watermark exemption (135k warm reuse, R2 cross-round reboots at >=100k) + large-patch dual routing
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261223-v211-turn2-wm"
+        tdir = _setup_repo(ws, tid)
+        usage_map: dict[int, dict[str, int]] = {}
+        ctr = [0]
+        rt = [0]
+        rev_ids: list[int] = []
+
+        class Turn2WatermarkAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                ctr[0] += 1
+                self.iid = ctr[0]
+                self.conversation_id = f"wm-{self.iid}"
+                self.role = role
+                usage_map[self.iid] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    u = usage_map[self.iid]
+                    if "Work Agent" in self.role:
+                        u["input_tokens"] += 15_000
+                        u["total_tokens"] = u["input_tokens"]
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    rt[0] += 1
+                    rev_ids.append(self.iid)
+                    if rt[0] == 1:
+                        # Turn 1 Standards ends at 135k (>=100k, <180k)
+                        u["input_tokens"] += 135_000
+                        u["total_tokens"] = u["input_tokens"]
+                        return {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": ["Need fix"], "p2_issues": [], "markdown_report": "r1", "summary": "1 p1"}
+                    if rt[0] == 2:
+                        # Turn 2 Spec MUST warm-reuse same session (same iid) because of same_round_turn2_watermark_tokens=180k!
+                        u["input_tokens"] += 5_000
+                        u["total_tokens"] = u["input_tokens"]
+                        return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r1", "summary": "ok"}
+                    # Cross-round R2 Standards MUST reboot (new iid) under context_watermark_tokens=100k!
+                    u["input_tokens"] += 10_000
+                    u["total_tokens"] = u["input_tokens"]
+                    return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r2", "summary": "ok"}
+
+                return _turn()
+
+        def fake_tok_wm(handle=None):
+            if handle is None:
+                return {k: sum(u[k] for u in usage_map.values()) for k in ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens")}
+            return dict(usage_map.get(getattr(handle, "iid", -1), {}))
+
+        _, logs_wm = _exec_workflow(
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "context_watermark_tokens": 100_000,
+                "same_round_turn2_watermark_tokens": 180_000,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            Turn2WatermarkAgent,
+            fake_tokens_used=fake_tok_wm,
+        )
+        assert rev_ids[0] == rev_ids[1], f"Same-round Turn 2 must warm reuse Turn 1 session: {rev_ids}"
+        assert rev_ids[2] != rev_ids[0], f"Cross-round R2 must reboot under 100k watermark: {rev_ids}"
+        assert any("review_reboots=1" in l for l in logs_wm), logs_wm
+
+    # Large patch_bytes > dual_session_patch_bytes (80_000) routes to dual-session-parallel
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261223-v211-large-patch"
+        tdir = _setup_repo(ws, tid)
+        # Modify tracked app.py so git diff -U6 captures >80KB (single untracked files are capped at 12KB in diff bundle)
+        (ws / "app.py").write_text(
+            "def greet() -> str:\n    return 'large'\n\nDATA = [\n"
+            + ("    'padding_line_for_dual_session_routing_check',\n" * 1800)
+            + "]\n",
+            encoding="utf-8",
+        )
+
+        class DualRouteAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    axis = "standards" if "Standards Reviewer" in self.role else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs_dp = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            DualRouteAgent,
+        )
+        assert any("mode=dual-session-parallel" in l and "patch_bytes=" in l and "threshold=80000" in l for l in logs_dp), logs_dp
+
+    # 11d. AC-4: Post-Phase-6 Committer tokens included in FINAL_SUMMARY + by_model + economy/template 0-token commit
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws = Path(tmpdir)
+        rem = Path(rem_tmp)
+        tid = "20261223-v211-metrics"
+        tdir = _setup_repo(ws, tid, rem=rem, profile="balanced")
+        usage_m: dict[int, dict[str, int]] = {}
+        cm_ctr = [0]
+
+        class MetricsOrderAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                cm_ctr[0] += 1
+                self.iid = cm_ctr[0]
+                self.conversation_id = f"m-{self.iid}"
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+                usage_m[self.iid] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+            def _exec(self, prompt_text: str) -> dict:
+                u = usage_m[self.iid]
+                if "Work Agent" in self.role:
+                    (ws / "app.py").write_text("def greet() -> str:\n    return 'metrics'\n", encoding="utf-8")
+                    u.update({"input_tokens": 10_000, "cache_read_tokens": 5_000, "output_tokens": 1_000, "total_tokens": 16_000})
+                    return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                if "Dual-Axis Reviewer" in self.role:
+                    u["input_tokens"] += 4_000
+                    u["cache_read_tokens"] += 2_000
+                    u["output_tokens"] += 500
+                    u["total_tokens"] = u["input_tokens"] + u["cache_read_tokens"] + u["output_tokens"]
+                    axis = "standards" if "Standards 轴" in prompt_text else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                if "Committer" in self.role:
+                    u.update({"input_tokens": 33_600, "cache_read_tokens": 0, "output_tokens": 2_000, "total_tokens": 35_600})
+                    return {"commit_type": "feat", "subject": "验证指标统计包含提交阶段"}
+                raise AssertionError(f"Unexpected role: {self.role}")
+
+            def __await__(self):
+                async def _run():
+                    return self._exec(self.prompt or "")
+
+                return _run().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    return self._exec(prompt)
+
+                return _turn()
+
+        def fake_tok_m(handle=None):
+            if handle is None:
+                return {k: sum(u[k] for u in usage_m.values()) for k in ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens")}
+            return dict(usage_m.get(getattr(handle, "iid", -1), {}))
+
+        _, logs_m = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "commit_mode": "llm", "auto_cleanup": False},
+            ws,
+            MetricsOrderAgent,
+            fake_tokens_used=fake_tok_m,
+        )
+        # Expected new_in = 10_000 (work) + 8_000 (rev 2 turns) + 33_600 (committer) = 51_600
+        assert any("tokens(new_in=51600," in l for l in logs_m), f"FINAL_SUMMARY must include Committer tokens: {logs_m}"
+        st_m = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_m["metrics"]["phases"]["committer"]["total_tokens"] == 35_600, st_m["metrics"]["phases"]
+        assert "Gemini Helium (Low)" in st_m["metrics"]["by_model"], st_m["metrics"]["by_model"]
+        assert st_m["metrics"]["by_model"]["Gemini Helium (Low)"]["total_tokens"] == 35_600
+        assert st_m["engine_active"] is False and st_m["engine_pid"] is None
+
+    # economy profile (default commit_mode="auto") & explicit commit_mode="template" skip Committer LLM
+    for prof, cm_arg in (("economy", "auto"), ("balanced", "template")):
+        with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+            ws = Path(tmpdir)
+            rem = Path(rem_tmp)
+            tid = f"20261223-v211-tpl-{prof}"
+            _setup_repo(ws, tid, rem=rem, profile=prof)
+            spawned_roles: list[str] = []
+
+            class NoCommitterAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    spawned_roles.append(role)
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text(f"def greet() -> str:\n    return '{prof}'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        if "Dual-Axis Reviewer" in self.role:
+                            axis = "standards" if "Standards 轴" in prompt else "spec"
+                            return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                        raise AssertionError(f"Committer LLM must be skipped in {prof}/{cm_arg}: {self.role}")
+
+                    return _turn()
+
+            _, logs_tpl = _exec_workflow(
+                {"task_id": tid, "skip_plan": True, "profile": prof, "commit_mode": cm_arg},
+                ws,
+                NoCommitterAgent,
+            )
+            assert not any("Committer" in r for r in spawned_roles), spawned_roles
+            assert any("0-token Conventional Commit template" in l for l in logs_tpl), logs_tpl
+            assert any("closeout_status=COMPLETED" in l and "push_status=PUSHED" in l and "cleaned=True" in l for l in logs_tpl), logs_tpl
+            assert not (ws / ".handoff").exists()
+
+    # Invalid commit_mode must raise ValueError
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261223-v211-bad-cm"
+        _setup_repo(ws, tid)
+        bad_raised = False
+        try:
+            _exec_workflow({"task_id": tid, "skip_plan": True, "commit_mode": "invalid_mode"}, ws, object)
+        except ValueError:
+            bad_raised = True
+        assert bad_raised, "Expected invalid commit_mode to raise ValueError"
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -1711,6 +2198,9 @@ def main() -> None:
 
     run_workflow_v210_closeout_and_p2_tests()
     print("10. Workflow E2E (v2.1.0: Phase 6 auto closeout, P2 pause/fix loop, closeout_only, secret/hook/push faults): PASS")
+
+    run_workflow_v211_p0_p1_fixes_tests()
+    print("11. Workflow E2E (v2.1.1: Stop Hook guard, P2 inheritance, Turn-2 watermark/large-patch routing, Committer metrics & 0-token template): PASS")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ globs: ".handoff/**/*.md"
 description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, and Evidence-Backed P0/P1/P2 Review protocol
 ---
 
-# Handoff & Review 文档规范（v2）
+# Handoff & Review 文档规范（v2.1.1）
 
 所有位于 `.handoff/<task-id>/` 目录下的交接、补丁、日志与评审文档必须严格遵循以下约定：
 
@@ -18,7 +18,8 @@ description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, a
 2. **任务分级（Tier）与缓存/窗口策略**：
    - 按复杂度分 `S` / `M`（默认） / `L` 三档，并支持 `economy` / `balanced`（默认） / `quality` 成本偏好。
    - **锁模保缓存**：持久 Work Agent 与持久独立 Reviewer 全程锁定 `(model, effort)`，绝不在会话中途切档导致前缀缓存失效。
-   - **TTL + 水位双因子熔断**：闲置 `< 240s` 且估算上下文 `< 100k` 时走热复用（Append-Only 增量追加）；超时或超水位时执行 Checkpoint 干净接力重启，避开长上下文计费悬崖与注意力衰减。
+   - **TTL + 水位双因子熔断**：闲置 `< 240s` 且估算/实测上下文 `< 100k` 时走热复用（Append-Only 增量追加）；`single-session-two-turn` 同轮 Turn 2（Spec 轴）豁免阈值放宽至 `180k`（`same_round_turn2_watermark_tokens`），跨轮（R1 → R2）仍按 `100k` 约束；原始补丁 `patch_bytes > 80k`（`dual_session_patch_bytes`）时自动分流 `dual-session-parallel`；超时或超水位时执行 Checkpoint 干净接力重启，避开长上下文计费悬崖与注意力衰减。
+   - **托管态保护与多轮 P2 继承**：动态工作流运行时置 `engine_active=True` 与 `engine_pid`，并在 Phase 4/5 切换 `REVIEWING`/`FIXING`，Stop Hook 仅在进程死亡或非托管态时拦截未决阻断项；常规 R2+ Scope Lock 复审默认继承并去重前轮遗留 `p2_issues`（`p2_fix_mode=True` 除外），避免遗漏 `AWAITING_P2_DECISION`。
    - **Phase 3.5 确定性本地门禁**：进入 LLM Review 前必须通过测试/Lint/`git diff --check`/密钥正则检查，失败以 0 Review Token 直接回退 Work Agent。
 
 3. **证据驱动的严重级别定义（默认 `P0+P1` 必修复门禁，可选 `P0`）**：

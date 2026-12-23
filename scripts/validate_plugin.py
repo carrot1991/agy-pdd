@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.0.2).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.0.3).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -214,7 +214,7 @@ def run_mcp_and_hook_tests() -> None:
             return json.loads(resp["result"]["content"][0]["text"])
 
         init_resp = rpc(1, "initialize", {})
-        assert init_resp["result"]["serverInfo"]["version"] == "2.0.2"
+        assert init_resp["result"]["serverInfo"]["version"] == "2.0.3"
 
         # 1. Init workflow with auto tier detection (M tier balanced) + git baseline + standards discovery
         wf = call_tool(2, "init_workflow", {"workspace_path": tmpdir, "requirement": "Add greeting formatting helper", "max_rounds": 3})
@@ -444,7 +444,7 @@ def run_workflow_m_tier_cache_tests() -> None:
             encoding="utf-8",
         )
 
-        trace: list[tuple[int, str, str, int]] = []  # (instance_id, role, model, prompt_len)
+        trace: list[tuple[int, str, str, str, int]] = []  # (instance_id, type_name, role, model, prompt_len)
         instance_counter = [0]
         work_calls = [0]
         review_calls = [0]
@@ -453,13 +453,14 @@ def run_workflow_m_tier_cache_tests() -> None:
             def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
                 instance_counter[0] += 1
                 self.inst_id = instance_counter[0]
+                self.type_name = type_name
                 self.role = role
                 self.model = model
                 self.prompts: list[str] = []
 
             def _handle_turn(self, prompt_text: str) -> dict:
                 self.prompts.append(prompt_text)
-                trace.append((self.inst_id, self.role, str(self.model), len(prompt_text)))
+                trace.append((self.inst_id, self.type_name, self.role, str(self.model), len(prompt_text)))
 
                 if "Work Agent" in self.role:
                     work_calls[0] += 1
@@ -526,16 +527,16 @@ def run_workflow_m_tier_cache_tests() -> None:
         _, logs = _exec_workflow({"skip_plan": True, "max_rounds": 3}, ws, FakeAgent)
 
         # Assertions:
-        # 1. No LLM Gatekeeper ever spawned, and every agent uses canonical run_workflow model tiers
-        assert not any("Gatekeeper" in role for _, role, _, _ in trace)
-        assert all(m in ("inherit", "flash_lite", "flash", "pro") for _, _, m, _ in trace), f"Non-canonical model passed: {trace}"
-        assert all(m == "flash" for _, role, m, _ in trace if "Work Agent" in role), f"M-tier Work Agent must route to flash: {trace}"
-        assert all(m == "pro" for _, role, m, _ in trace if "Dual-Axis Reviewer" in role), f"M-tier Reviewer must route to pro: {trace}"
+        # 1. No LLM Gatekeeper ever spawned; all workflow agents use type_name="self" + exact model routing
+        assert not any("Gatekeeper" in role for _, _, role, _, _ in trace)
+        assert all(tn == "self" for _, tn, _, _, _ in trace), f"Workflow agents must use type_name='self' to avoid model:inherit override: {trace}"
+        assert all(m == "Gemini Helium (High)" for _, _, role, m, _ in trace if "Work Agent" in role), f"M-tier Work Agent must route to Gemini Helium (High): {trace}"
+        assert all(m == "Gemini Neon (High)" for _, _, role, m, _ in trace if "Dual-Axis Reviewer" in role), f"M-tier Reviewer must route to Gemini Neon (High): {trace}"
         # 2. Local gate intercepted attempt 1 BEFORE any Reviewer was called
         assert any("[Local Gate R1] FAIL" in l for l in logs)
         # 3. Exactly 2 agent instances total across entire 2-round workflow (1 persistent Work Agent + 1 persistent Dual-Axis Reviewer)!
-        work_ids = {iid for iid, role, _, _ in trace if "Work Agent" in role}
-        rev_ids = {iid for iid, role, _, _ in trace if "Dual-Axis Reviewer" in role}
+        work_ids = {iid for iid, _, role, _, _ in trace if "Work Agent" in role}
+        rev_ids = {iid for iid, _, role, _, _ in trace if "Dual-Axis Reviewer" in role}
         assert len(work_ids) == 1, f"Work Agent should stay warm without reboot: {trace}"
         assert len(rev_ids) == 1, f"Reviewer should stay warm across Turn 1->2 and R1->R2: {trace}"
         assert review_calls[0] == 3, f"Expected 3 review turns (R1 Std, R1 Spec, R2 Std; R2 Spec skipped), got {review_calls[0]}"
@@ -586,7 +587,7 @@ def run_workflow_ttl_and_watermark_tests() -> None:
                 async def _turn():
                     if "Work Agent" in self.role:
                         work_inst_ids.append(self.iid)
-                        assert self.model == "flash"  # S-tier Helium Medium -> canonical workflow tier `flash`
+                        assert self.model == "Gemini Helium (Medium)"  # S-tier locked exact display model
                         return {"round": len(work_inst_ids), "tests_passed": True, "impl_markdown": "# Impl", "summary": "ok"}
                     rev_inst_ids.append(self.iid)
                     r_turn[0] += 1
@@ -680,14 +681,13 @@ def run_workflow_l_tier_full_tests() -> None:
         )
 
         role_names = [r for r, _ in called_roles]
-        # Verify full L-tier stages executed with exact canonical run_workflow model tiers
-        assert all(m in ("inherit", "flash_lite", "flash", "pro") for _, m in called_roles), f"Non-canonical model passed: {called_roles}"
-        assert any("Scout" in r and m == "flash_lite" for r, m in called_roles)
-        assert any("Planner" in r and m == "pro" for r, m in called_roles)
-        assert any("Plan Critic" in r and m == "pro" for r, m in called_roles)
+        # Verify full L-tier stages executed with exact display model routing
+        assert any("Scout" in r and m == "Gemini Helium (Low)" for r, m in called_roles)
+        assert any("Planner" in r and m == "Gemini Neon (High)" for r, m in called_roles)
+        assert any("Plan Critic" in r and m == "Gemini Neon (Medium)" for r, m in called_roles)
         assert sum(1 for r in role_names if r.startswith("Parallel Worker:")) == 2
-        assert all(m == "flash" for r, m in called_roles if r.startswith("Parallel Worker:") or r.startswith("Work Agent"))
-        assert any("Surgeon" in r and m == "pro" for r, m in called_roles), f"Expected Surgeon escalation: {called_roles}"
+        assert all(m == "Gemini Helium (High)" for r, m in called_roles if r.startswith("Parallel Worker:") or r.startswith("Work Agent"))
+        assert any("Surgeon" in r and m == "Gemini Neon (High)" for r, m in called_roles), f"Expected Surgeon escalation: {called_roles}"
         # Verify byte-for-byte identical static prefix between parallel Standards & Spec Reviewers!
         assert len(r1_dual_prefixes) == 2 and r1_dual_prefixes[0] == r1_dual_prefixes[1], "Parallel dual-axis reviewers must share byte-identical static prefix!"
         assert any("review_mode=dual-session-parallel" in l for l in logs)
@@ -950,6 +950,177 @@ def run_workflow_p1_p2_regression_tests() -> None:
         assert "planner" in st["metrics"]["phases"] and "implementer" in st["metrics"]["phases"]
 
 
+def run_workflow_v203_resilience_tests() -> None:
+    """Scenario 9: Verify v2.0.3 Phase 3.5 timeout self-healing (`updated_full_verify_commands`),
+    anti-deadlock stop on unchanged hanging command, and `skip_impl=True` breakpoint resume."""
+    # Subcase A: Timeout -> Work Agent returns `updated_full_verify_commands` -> Gate PASSES without hanging again
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        tid = "20261223-v203-selfheal"
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "Self heal timeout cmd",
+                "requirement": "Update greet",
+                "tier": "M",
+                "profile": "balanced",
+                "status": "READY_FOR_IMPL",
+                "plan_contract": {
+                    "ac_ids": ["AC-1"],
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 -c 'print(\"fast ok\")'"],
+                    "full_verify_commands": ["python3 -c 'import time, sys; print(\"COMPILE_OK_BEFORE_HANG\", flush=True); time.sleep(5)'"],
+                    "parallel_groups": [],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- [ ] AC-1: ok\n", encoding="utf-8")
+        (ws / ".handoff" / ".active-workflow.json").write_text(
+            json.dumps({"task_id": tid, "state_path": str(tdir / "state.json")}),
+            encoding="utf-8",
+        )
+        work_turns = [0]
+
+        class SelfHealAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.type_name = type_name
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    assert self.type_name == "self"
+                    if "Work Agent" in self.role:
+                        work_turns[0] += 1
+                        if work_turns[0] == 1:
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'healed'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "done"}
+                        assert "COMPILE_OK_BEFORE_HANG" in prompt, "Timeout partial stdout should be surfaced to Work Agent!"
+                        return {
+                            "round": 1,
+                            "tests_passed": True,
+                            "impl_markdown": "fixed verify cmd",
+                            "summary": "updated verify command",
+                            "updated_full_verify_commands": ["python3 -c 'print(\"FAST_CLEAN_EXIT\")'"],
+                        }
+                    axis = "standards" if "评审任务指令（Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "local_gate_timeout_seconds": 1, "run_local_gate": True},
+            ws,
+            SelfHealAgent,
+        )
+        assert any("TIMEOUT (>1s)" in l for l in logs), f"Expected timeout log: {logs}"
+        assert any("adopted 1 updated full_verify_commands from Work Agent" in l for l in logs), f"Expected adopted cmd log: {logs}"
+        assert any("[Local Gate R1] PASS" in l for l in logs), f"Expected gate pass after self-heal: {logs}"
+        saved = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert saved["plan_contract"]["full_verify_commands"] == ["python3 -c 'print(\"FAST_CLEAN_EXIT\")'"]
+
+    # Subcase B: Timeout -> Work Agent changes neither code nor command -> Anti-deadlock stops immediately!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        tid = "20261223-v203-deadlock"
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "Deadlock guard",
+                "requirement": "Update greet",
+                "tier": "M",
+                "profile": "balanced",
+                "status": "READY_FOR_IMPL",
+                "plan_contract": {
+                    "ac_ids": ["AC-1"],
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": ["python3 -c 'import time; time.sleep(5)'"],
+                    "parallel_groups": [],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- [ ] AC-1: ok\n", encoding="utf-8")
+
+        class NoChangeAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "cannot fix env hang", "summary": "diagnosed"}
+                    axis = "standards" if "评审任务指令（Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "local_gate_timeout_seconds": 1, "run_local_gate": True},
+            ws,
+            NoChangeAgent,
+        )
+        assert sum(1 for l in logs if "TIMEOUT (>1s)" in l) == 1, f"Must not hang a second time on unchanged cmd: {logs}"
+        assert any("ANTI-DEADLOCK STOP" in l for l in logs), f"Expected anti-deadlock log: {logs}"
+
+    # Subcase C: `skip_impl=True` jumps straight to Phase 3.5 + Review with 0 Work Agent turns!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'already implemented'\n", encoding="utf-8")
+        tid = "20261223-v203-skipimpl"
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "Skip impl resume",
+                "requirement": "Update greet",
+                "tier": "M",
+                "profile": "balanced",
+                "status": "READY_FOR_IMPL",
+                "plan_contract": {
+                    "ac_ids": ["AC-1"],
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": ["python3 -c 'import app; assert app.greet() == \"already implemented\"'"],
+                    "parallel_groups": [],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- [ ] AC-1: ok\n", encoding="utf-8")
+        spawned: list[str] = []
+
+        class ResumeAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                spawned.append(role)
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    axis = "standards" if "评审任务指令（Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs = _exec_workflow({"task_id": tid, "skip_impl": True, "run_local_gate": True}, ws, ResumeAgent)
+        assert not any("Work Agent" in r or "Planner" in r for r in spawned), f"skip_impl=True should not spawn Planner/Work Agent: {spawned}"
+        assert any("[Impl Skipped]" in l for l in logs)
+        assert any("[Local Gate R1] PASS" in l for l in logs)
+        assert any("verdict=APPROVED" in l for l in logs)
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -979,6 +1150,9 @@ def main() -> None:
 
     run_workflow_p1_p2_regression_tests()
     print("8. Workflow E2E (P1/P2: prod-first diff inlining, long-PRD Tier M, env probe, gate dedup, sessions/metrics): PASS")
+
+    run_workflow_v203_resilience_tests()
+    print("9. Workflow E2E (v2.0.3: true self model routing, gate timeout self-heal, anti-deadlock & skip_impl resume): PASS")
 
 
 if __name__ == "__main__":

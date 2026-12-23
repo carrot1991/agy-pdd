@@ -6,7 +6,7 @@ description: >-
   runs tiered fast/full verification, and resolves bounced-back P0/P1 findings via append-only deltas.
 mainAgent: true
 subagent: true
-model: inherit
+model: flash
 commandExecutionPolicy: sandbox
 inheritMcp: true
 inheritCustomizations: true

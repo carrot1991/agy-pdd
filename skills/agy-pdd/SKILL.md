@@ -8,7 +8,7 @@ description: >-
   planning, implementation, independent dual-axis review, and P0/P1-gated fix loops.
 ---
 
-# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.0.2）
+# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.0.3）
 
 当用户触发 `/agy-pdd <需求描述>` 时，按「**省（分级模型路由 + 前缀缓存最大化 + 实测水位熔断）> 好（规范前置 + 0-Token 本地门禁 + 证据驱动双轴评审）> 快（0-Token Gatekeeper + 生产优先分层 Diff + 动态单/双会话 + 增量复审）**」架构执行全自动闭环。
 
@@ -27,7 +27,7 @@ description: >-
 
 > **关键缓存纪律**：持久 Work Agent 与持久独立 Reviewer **严禁中途切模型/思考强度**；当 `idle_seconds >= 240s` 或由 `tokens_used()` 实测的上下文水位 `>= 100k` 时自动执行 **Checkpoint Clean Reboot**，避免缓存过期全价重算大历史或触及长上下文悬崖。
 >
-> **通道模型路由映射**：通道 A（`run_workflow`）会自动将上表映射为运行时原生 4 档（`Helium Low -> flash_lite`、`Helium Medium/High -> flash`、`Neon/Carbon -> pro`）以确保真实生效降档；通道 B（原生 `invoke_subagent` / `agy` CLI）则直接使用精确模型与思考强度名称。
+> **通道模型路由生效机制**：通道 A（`run_workflow`）使用 `type_name="self"` 直接传入精确模型与思考强度（如 `Gemini Helium (Low/Medium/High)`、`Gemini Neon (Medium/High)`），避免自定义 Agent frontmatter 中的 `model: inherit` 覆盖降档配置；若模型不可用则自动降级至 `flash_lite` / `flash` / `pro`。通道 B（原生 `invoke_subagent` / `agy` CLI）同样按上表精确路由。
 
 ## 执行步骤
 
@@ -55,11 +55,13 @@ description: >-
 通过 `run_workflow` 执行本插件脚本 `scripts/agy_pdd_workflow.py`：
 - 从头规划：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3}`
 - 已有计划直达闭环：`Args = {"task_id": "<task-id>", "skip_plan": True, "max_rounds": 3}`
+- 已有代码断点续跑（跳过规划与首轮实施，直达 Phase 3.5 本地门禁 + 双轴评审）：`Args = {"task_id": "<task-id>", "skip_impl": True, "max_rounds": 3}`
 - 常用可调参数：
   - `tier`: `"auto"` / `"S"` / `"M"` / `"L"`
   - `profile`: `"balanced"` / `"economy"` / `"quality"`
   - `blocking_policy`: `"P0+P1"`（默认）/ `"P0"`
   - `run_local_gate`: `True`（默认开启 Phase 3.5 本地确定性门禁；开启时 Work Agent 仅跑 `fast_verify_commands`，由 Phase 3.5 统一执行一次 `full_verify_commands` 避免重复编译测试）
+  - `local_gate_timeout_seconds`: `90`（单条本地门禁命令超时秒数，支持实时进度日志、超时防死锁以及 Work Agent 通过 `updated_full_verify_commands` 自愈修复挂起命令）
   - `inline_diff_max_bytes`: `45000`（默认 45KB，超限时优先内联生产代码 Diff，大体积单测按路径索引）
   - `force_dual_session_review`: `False`（默认按载荷 ≤35k / >35k 自动分流）
 

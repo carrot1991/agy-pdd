@@ -1,4 +1,4 @@
-"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.0.2).
+"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.0.3).
 
 Cache-First, Tier-Routed, Context-Budgeted Architecture:
   0. Deterministic Pre-Flight (0 Token):
@@ -75,9 +75,12 @@ DISPLAY_TO_CLI_MODEL = {
 
 WORKFLOW_MODEL_TIERS = ("inherit", "flash_lite", "flash", "pro")
 
-# Antigravity `run_workflow` `agent(..., model=...)` only accepts the 4 canonical
-# model tiers (`inherit` / `flash_lite` / `flash` / `pro`). Passing display names
-# like "Gemini Helium (High)" is silently ignored and falls back to `inherit`.
+# Antigravity `run_workflow` `agent(..., type_name="self", model=...)` honors exact
+# display model names (e.g. "Gemini Helium (High)" -> gemini-helium-high,
+# "Gemini Neon (Medium)" -> gemini-4-neon-medium, "Gemini Helium (Low)" -> gemini-helium-low).
+# IMPORTANT: Custom agents with `model: inherit` in frontmatter OVERRIDE `agent(..., model=...)`
+# back to the parent model, so `run_workflow` MUST invoke `type_name="self"` with explicit model.
+# `MODEL_TO_WORKFLOW_TIER` is retained for fallback downgrade & state observability.
 MODEL_TO_WORKFLOW_TIER = {
     "Gemini Neon (XHigh)": "pro",
     "Gemini Neon (High)": "pro",
@@ -285,6 +288,13 @@ def _resolve_workflow_model_tier(model_spec: str) -> str:
     if any(k in lowered for k in ("neon", "carbon", "orchestrator", "pro")):
         return "pro"
     return "inherit"
+
+
+def _resolve_model_fallback(current_model: str) -> str | None:
+    """Resolve next fallback model: exact display name -> canonical tier -> downgraded tier."""
+    if current_model in MODEL_TO_WORKFLOW_TIER:
+        return MODEL_TO_WORKFLOW_TIER[current_model]
+    return TIER_DOWNGRADE_MAP.get(current_model.strip().lower())
 
 
 def _resolve_workflow_models(display_models: dict[str, str]) -> dict[str, str]:
@@ -726,11 +736,13 @@ def _run_local_quality_gate(
     diff_bundle: dict,
     planned_files: list[str],
     execute_commands: bool = True,
+    cmd_timeout: int = 90,
 ) -> dict:
     """Phase 3.5: 0-Token deterministic local gate before ANY LLM Review."""
     failures: list[str] = []
     warnings: list[str] = []
     cmd_results: list[dict] = []
+    timed_out_commands: list[str] = []
 
     if not impl_tests_passed:
         failures.append("Work Agent reported `tests_passed=False`. All tests/checks must pass before Review.")
@@ -757,11 +769,16 @@ def _run_local_quality_gate(
     if out_of_plan:
         warnings.append(f"Modified files outside Plan file list: {', '.join(out_of_plan)}")
 
-    # 4. Run declared verification commands with compressed output
+    # 4. Run declared verification commands with live progress logs & compressed output
     if execute_commands and verify_commands:
         logs_dir = tdir / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
+        total_cmds = len(verify_commands)
         for idx, cmd in enumerate(verify_commands, start=1):
+            cmd_preview = cmd if len(cmd) <= 140 else (cmd[:137] + "...")
+            log(f"[Local Gate R{round_num} Try {attempt}] running cmd {idx}/{total_cmds} (timeout={cmd_timeout}s): {cmd_preview}")
+            t_cmd = time.monotonic()
+            log_file = logs_dir / f"gate-r{round_num}-try{attempt}-cmd{idx}.log"
             try:
                 proc = subprocess.run(
                     cmd,
@@ -769,26 +786,49 @@ def _run_local_quality_gate(
                     cwd=str(ws),
                     capture_output=True,
                     text=True,
-                    timeout=180,
+                    timeout=cmd_timeout,
                 )
+                elapsed = time.monotonic() - t_cmd
                 rc = proc.returncode
                 raw_log = (proc.stdout or "") + ("\n--- STDERR ---\n" + proc.stderr if proc.stderr else "")
-                log_file = logs_dir / f"gate-r{round_num}-try{attempt}-cmd{idx}.log"
                 log_file.write_text(raw_log, encoding="utf-8")
                 summary = _compress_cmd_output(proc.stdout, proc.stderr, rc)
                 cmd_results.append({
                     "command": cmd,
                     "exit_code": rc,
+                    "elapsed_seconds": round(elapsed, 2),
                     "summary": summary,
                     "log_path": str(log_file.relative_to(ws)),
                 })
+                log(f"[Local Gate R{round_num} Try {attempt}] cmd {idx}/{total_cmds} -> {'PASS' if rc == 0 else f'FAIL(exit={rc})'} ({elapsed:.1f}s)")
                 if rc != 0:
                     failures.append(
                         f"Verification command failed (exit={rc}): `{cmd}`\n"
                         f"Log: `{log_file.relative_to(ws)}`\n{summary}"
                     )
-            except subprocess.TimeoutExpired:
-                failures.append(f"Verification command timed out (>180s): `{cmd}`")
+            except subprocess.TimeoutExpired as exc:
+                elapsed = time.monotonic() - t_cmd
+                timed_out_commands.append(cmd)
+                partial_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                partial_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                raw_log = partial_out + ("\n--- STDERR ---\n" + partial_err if partial_err else "")
+                log_file.write_text(raw_log + f"\n--- TIMEOUT after {cmd_timeout}s ---\n", encoding="utf-8")
+                partial_tail = _compress_cmd_output(partial_out, partial_err, 124, max_err_chars=1500)
+                cmd_results.append({
+                    "command": cmd,
+                    "exit_code": 124,
+                    "elapsed_seconds": round(elapsed, 2),
+                    "summary": f"TIMEOUT (>{cmd_timeout}s)\n{partial_tail}",
+                    "log_path": str(log_file.relative_to(ws)),
+                })
+                log(f"[Local Gate R{round_num} Try {attempt}] cmd {idx}/{total_cmds} -> TIMEOUT (>{cmd_timeout}s)")
+                failures.append(
+                    f"Verification command timed out (>{cmd_timeout}s): `{cmd}`\n"
+                    f"Log: `{log_file.relative_to(ws)}`\n"
+                    f"Partial output before timeout:\n{partial_tail}\n"
+                    f"(Hint: 若命令已输出成功但进程因残留句柄/MessageChannel/定时器不退出，可在返回 JSON 的 "
+                    f"`updated_full_verify_commands` 中为该命令补全显式退出如 `process.exit(0)`)"
+                )
             except Exception as exc:
                 failures.append(f"Verification command error `{cmd}`: {exc}")
 
@@ -798,6 +838,7 @@ def _run_local_quality_gate(
         "warnings": warnings,
         "out_of_plan_files": out_of_plan,
         "cmd_results": cmd_results,
+        "timed_out_commands": timed_out_commands,
     }
 
 
@@ -1113,7 +1154,8 @@ class ManagedSession:
         self.role_base = role_base
         self.type_name = type_name
         self.display_model = display_model or model
-        self.model = _resolve_workflow_model_tier(model)
+        # Pass exact display model (or canonical tier) directly when using `type_name="self"`.
+        self.model = (model or "inherit").strip()
         self.ttl_seconds = ttl_seconds
         self.watermark_tokens = watermark_tokens
         self.handle = None
@@ -1187,8 +1229,8 @@ class ManagedSession:
             res = await self.handle(prompt_to_send, schema=schema)
         except Exception as exc:
             err_lower = str(exc).lower()
-            fallback = TIER_DOWNGRADE_MAP.get(self.model)
-            if fallback and any(k in err_lower for k in ("model", "invalid", "unsupported", "entitlement", "quota")):
+            fallback = _resolve_model_fallback(self.model)
+            if fallback and fallback != self.model and any(k in err_lower for k in ("model", "invalid", "unsupported", "entitlement", "quota")):
                 log(f"[Model Fallback] {self.role_base}: {self.model} -> {fallback} ({exc})")
                 self._capture_conversation_id()
                 self._retire_current_usage()
@@ -1241,10 +1283,12 @@ class ManagedSession:
 requirement = str(args.get("requirement") or "").strip()
 task_id = str(args.get("task_id") or "").strip()
 plan_path = str(args.get("plan_handoff_path") or args.get("plan_path") or "").strip()
-skip_plan = bool(args.get("skip_plan", False))
+skip_impl = bool(args.get("skip_impl", False))
+skip_plan = bool(args.get("skip_plan", False)) or skip_impl
 max_rounds = int(args.get("max_rounds", 3))
 max_gate_retries = int(args.get("max_gate_retries", 2))
 run_local_gate = bool(args.get("run_local_gate", True))
+local_gate_timeout_seconds = int(args.get("local_gate_timeout_seconds", 90))
 requested_tier = str(args.get("tier") or "auto").strip()
 profile = str(args.get("profile") or "balanced").strip().lower()
 blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
@@ -1364,21 +1408,21 @@ state["git_baseline"] = git_baseline
 state["model_display_names"] = models
 state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
 state["workflow_model_tiers"] = wf_models
+state["workflow_agent_type"] = "self"
 state.setdefault("sessions", {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []})
 state["context_policy"] = {
     "cache_ttl_seconds": cache_ttl_seconds,
     "context_watermark_tokens": context_watermark_tokens,
     "single_session_review_max_tokens": single_session_review_max_tokens,
     "inline_diff_max_bytes": inline_diff_max_bytes,
+    "local_gate_timeout_seconds": local_gate_timeout_seconds,
 }
 _persist_state(workspace_root, task_id, state)
 
 log(
     f"[Pre-Flight] task_id={task_id} tier={tier} profile={profile} policy={blocking_policy} "
-    f"models(plan={models['planner']}->{wf_models['planner']}, "
-    f"work={models['implementer']}->{wf_models['implementer']}, "
-    f"rev={models['reviewer']}->{wf_models['reviewer']}) "
-    f"standards={standards_files}"
+    f"models(plan={models['planner']}, work={models['implementer']}, rev={models['reviewer']}) "
+    f"agent_type=self skip_plan={skip_plan} skip_impl={skip_impl} standards={standards_files}"
     + (f" build_env=detected" if build_env_hint else "")
 )
 
@@ -1439,6 +1483,10 @@ IMPL_SCHEMA = {
         "tests_passed": {"type": "boolean"},
         "impl_markdown": {"type": "string"},
         "summary": {"type": "string"},
+        "updated_full_verify_commands": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
     },
 }
 
@@ -1535,10 +1583,10 @@ else:
             agent(
                 item[1],
                 schema=SCOUT_SCHEMA,
-                role=f"{item[0]} ({wf_models['scout']})",
-                type_name="planner-reviewer",
+                role=f"{item[0]} ({models['scout']})",
+                type_name="self",
                 workspace="inherit",
-                model=wf_models["scout"],
+                model=models["scout"],
             )
             for item in scout_tasks
         ]
@@ -1586,10 +1634,10 @@ else:
     plan_handle = agent(
         plan_prompt,
         schema=PLAN_SCHEMA,
-        role=f"Planner ({wf_models['planner']})",
-        type_name="planner-reviewer",
+        role=f"Planner ({models['planner']})",
+        type_name="self",
         workspace="inherit",
-        model=wf_models["planner"],
+        model=models["planner"],
     )
     plan_res = await plan_handle
     _record_session_id(state["sessions"], "planner_session_id", plan_handle, multi=False)
@@ -1626,10 +1674,10 @@ else:
         critique_handle = agent(
             critique_prompt,
             schema=PLAN_CRITIQUE_SCHEMA,
-            role=f"Plan Critic ({wf_models['plan_critic']})",
-            type_name="planner-reviewer",
+            role=f"Plan Critic ({models['plan_critic']})",
+            type_name="self",
             workspace="inherit",
-            model=wf_models["plan_critic"],
+            model=models["plan_critic"],
         )
         critique_res = await critique_handle
         _record_session_id(state["sessions"], "plan_critic_session_id", critique_handle, multi=False)
@@ -1675,16 +1723,16 @@ parallel_groups = plan_contract.get("parallel_groups") or []
 # 4. Phase 2-3: Cache-Locked Work Agent Implementation (+ Optional L-tier Parallel Groups)
 # ---------------------------------------------------------------------------
 work_session = ManagedSession(
-    role_base=f"Work Agent ({wf_models['implementer']})",
-    type_name="code-implementer",
-    model=wf_models["implementer"],
+    role_base=f"Work Agent ({models['implementer']})",
+    type_name="self",
+    model=models["implementer"],
     ttl_seconds=cache_ttl_seconds,
     watermark_tokens=context_watermark_tokens,
     display_model=models["implementer"],
 )
 
 parallel_notes = ""
-if tier == "L" and len(parallel_groups) >= 2:
+if not skip_impl and tier == "L" and len(parallel_groups) >= 2:
     phase(f"2a. Disjoint Sub-Module Parallel Implementation ({models['implementer']} x{len(parallel_groups)})")
 
     def _build_group_prompt(grp: dict) -> str:
@@ -1702,17 +1750,17 @@ if tier == "L" and len(parallel_groups) >= 2:
 
 要求：
 1. 只读必要上下游接口，精准实施本分组代码与单测。
-2. 运行本分组快速验证命令（如有：{fast_verify_cmds}）。
+2. 运行本分组快速验证命令（如有：{fast_verify_cmds}），结束前用 `manage_task(Action="kill")` 清理所有残留后台任务。
 3. 返回精简实施摘要（无需手动调用 MCP 落盘）。"""
 
     grp_handles = [
         agent(
             _build_group_prompt(g),
             schema=IMPL_SCHEMA,
-            role=f"Parallel Worker:{g['name']} ({wf_models['implementer']})",
-            type_name="code-implementer",
+            role=f"Parallel Worker:{g['name']} ({models['implementer']})",
+            type_name="self",
             workspace="inherit",
-            model=wf_models["implementer"],
+            model=models["implementer"],
         )
         for g in parallel_groups
     ]
@@ -1729,7 +1777,6 @@ if tier == "L" and len(parallel_groups) >= 2:
     parallel_notes = "\n".join(f"- `{g['name']}`: {r['summary']} (tests_passed={r['tests_passed']})" for g, r in zip(parallel_groups, grp_results))
     log(f"[Parallel Impl] completed {len(grp_results)} disjoint sub-module groups")
 
-phase(f"2-3. Work Agent Implement & Local Verify ({models['implementer']} · Round 1)")
 work_build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
 work_static_prefix = f"""## 仓库既有编码与工程规范（静态基线，编码必须严格遵循）
 {standards_excerpt}{work_build_env_block}
@@ -1754,7 +1801,22 @@ else:
         f"先跑快速定向校验 `{fast_verify_cmds or ['(受影响单测)']}`，确认通过后再跑全量校验 `{full_verify_cmds or ['(全量校验)']}`。"
     )
 
-impl_r1_prompt = f"""{work_static_prefix}
+if skip_impl:
+    phase("2-3. Skip Initial Work Agent Implementation (Resume at Phase 3.5 Local Gate)")
+    existing_impl_r1 = task_dir / "02-impl-handoff-r1.md"
+    reused_md = existing_impl_r1.read_text(encoding="utf-8").strip() if existing_impl_r1.exists() else (
+        "断点续跑（`skip_impl=True`）：直接沿用当前工作区已完成的业务代码与单测改动，进入 Phase 3.5 本地确定性门禁与双轴评审。"
+    )
+    impl_res = {
+        "round": 1,
+        "tests_passed": True,
+        "impl_markdown": reused_md,
+        "summary": "Resumed at Phase 3.5 with existing workspace implementation (skip_impl=True).",
+    }
+    log(f"[Impl Skipped] task_id={task_id} -> jumping directly to Phase 3.5 Local Gate & Review")
+else:
+    phase(f"2-3. Work Agent Implement & Local Verify ({models['implementer']} · Round 1)")
+    impl_r1_prompt = f"""{work_static_prefix}
 {f'''
 ## 并行子模块已完成进展（请完成集成联调与全量验证）
 {parallel_notes}''' if parallel_notes else ''}
@@ -1763,18 +1825,59 @@ impl_r1_prompt = f"""{work_static_prefix}
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：
 1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，**禁止随意扩大改动范围**。
 2. {verify_instruction_r1}
-3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
+3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（`round=1`、`tests_passed`、`impl_markdown`、`summary`）。"""
 
-impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, IMPL_SCHEMA, "Implement R1")
+    impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, IMPL_SCHEMA, "Implement R1")
 
 
 async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict) -> tuple[dict, dict, dict, str]:
     """Run Phase 3.5 0-Token local gate; bounce back at 0 Review cost on failure; persist impl handoff."""
     consecutive_gate_fails = 0
     latest_impl = current_impl_res
+    prev_timeout_sig: tuple[str, tuple[str, ...]] | None = None
     while True:
+        # Support self-healing verify commands returned by Work Agent OR hot-edited in state.json
+        updated_cmds = [str(c).strip() for c in (latest_impl.get("updated_full_verify_commands") or []) if str(c).strip()]
+        if updated_cmds and updated_cmds != full_verify_cmds:
+            full_verify_cmds[:] = updated_cmds
+            state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
+            _persist_state(workspace_root, task_id, state)
+            log(f"[Local Gate R{round_num}] adopted {len(full_verify_cmds)} updated full_verify_commands from Work Agent")
+        elif state_path.exists():
+            try:
+                disk_state = json.loads(state_path.read_text(encoding="utf-8"))
+                disk_cmds = (disk_state.get("plan_contract") or {}).get("full_verify_commands") or []
+                if disk_cmds and disk_cmds != full_verify_cmds:
+                    full_verify_cmds[:] = list(disk_cmds)
+                    state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
+                    log(f"[Local Gate R{round_num}] hot-reloaded {len(full_verify_cmds)} full_verify_commands from state.json")
+            except Exception:
+                pass
+
         diff_bundle = _capture_task_diff_bundle(workspace_root, git_baseline.get("initial_dirty_files") or [])
+
+        # Anti-deadlock guard: never blindly re-run the exact same hanging command(s) when neither
+        # code diff nor verify commands changed since the previous timeout.
+        curr_sig = (diff_bundle.get("full_patch") or "", tuple(full_verify_cmds))
+        if prev_timeout_sig is not None and curr_sig == prev_timeout_sig:
+            deadlock_gate = {
+                "passed": False,
+                "failures": [
+                    "Local Gate anti-deadlock stop: previous timed-out verify command(s) and workspace diff "
+                    "are both unchanged. Skipped redundant timeout cycle; inspect diagnostic in impl handoff."
+                ],
+                "warnings": ["Skipped duplicate hanging verify command (anti-deadlock)."],
+                "out_of_plan_files": sorted(
+                    f for f in (diff_bundle.get("changed_files") or []) if planned_files and f not in set(planned_files)
+                ),
+                "cmd_results": [],
+                "timed_out_commands": [],
+            }
+            impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, deadlock_gate)
+            log(f"[Local Gate R{round_num}] ANTI-DEADLOCK STOP -> unchanged diff & hanging command; skipping redundant retry -> {impl_rel}")
+            return latest_impl, diff_bundle, deadlock_gate, impl_rel
+
         gate_res = _run_local_quality_gate(
             ws=workspace_root,
             tdir=task_dir,
@@ -1785,12 +1888,14 @@ async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict)
             diff_bundle=diff_bundle,
             planned_files=planned_files,
             execute_commands=run_local_gate,
+            cmd_timeout=local_gate_timeout_seconds,
         )
         if gate_res["passed"]:
             impl_rel = _write_impl_handoff(workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res)
             log(f"[Local Gate R{round_num}] PASS -> {impl_rel} (changed={len(diff_bundle['changed_files'])}, patch={diff_bundle['patch_bytes']}B)")
             return latest_impl, diff_bundle, gate_res, impl_rel
 
+        prev_timeout_sig = curr_sig if gate_res.get("timed_out_commands") else None
         consecutive_gate_fails += 1
         log(f"[Local Gate R{round_num}] FAIL (attempt {consecutive_gate_fails}/{max_gate_retries}): {len(gate_res['failures'])} failure(s)")
         if consecutive_gate_fails > max_gate_retries:
@@ -1802,7 +1907,7 @@ async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict)
         surgeon_advice = ""
         if consecutive_gate_fails >= 2:
             phase(f"3.5b. Surgeon Escalation on Local Gate Stall ({models['surgeon']})")
-            surgeon_prompt = f"""你是短上下文外科手术诊断专家（严禁直接大改代码，仅定位根因与最小补丁方案）。
+            surgeon_prompt = f"""你是短上下文外科手术诊断专家（严禁直接大改代码，仅定位根因与最小补丁方案；结束前清理所有残留后台任务）。
 
 ## 核心规划摘要
 {static_plan_text[:6000]}
@@ -1818,10 +1923,10 @@ async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict)
             surgeon_handle = agent(
                 surgeon_prompt,
                 schema=SURGEON_SCHEMA,
-                role=f"Surgeon ({wf_models['surgeon']})",
-                type_name="planner-reviewer",
+                role=f"Surgeon ({models['surgeon']})",
+                type_name="self",
                 workspace="inherit",
-                model=wf_models["surgeon"],
+                model=models["surgeon"],
             )
             surgeon_res = await surgeon_handle
             _record_session_id(state["sessions"], "surgeon_session_ids", surgeon_handle, multi=True)
@@ -1840,7 +1945,10 @@ async def _ensure_local_gate_and_handoff(round_num: int, current_impl_res: dict)
 
 {failure_text}{surgeon_advice}
 
-要求：仅修复上述失败项并重新执行校验命令，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`）。"""
+要求：
+1. 若为业务代码或测试缺陷，仅修复失败项并重新跑通校验；
+2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；
+3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`）。"""
 
         cold_gate_fix = f"""{work_static_prefix}
 
@@ -2022,36 +2130,33 @@ for round_num in range(1, max_rounds + 1):
         if use_dual_sessions:
             review_mode = "dual-session-parallel"
             standards_reviewer = ManagedSession(
-                role_base=f"Standards Reviewer ({wf_models['standards_reviewer']})",
-                type_name="planner-reviewer",
-                model=wf_models["standards_reviewer"],
+                role_base=f"Standards Reviewer ({models['standards_reviewer']})",
+                type_name="self",
+                model=models["standards_reviewer"],
                 ttl_seconds=cache_ttl_seconds,
                 watermark_tokens=context_watermark_tokens,
                 display_model=models["standards_reviewer"],
             )
             spec_reviewer = ManagedSession(
-                role_base=f"Spec Reviewer ({wf_models['spec_reviewer']})",
-                type_name="planner-reviewer",
-                model=wf_models["spec_reviewer"],
+                role_base=f"Spec Reviewer ({models['spec_reviewer']})",
+                type_name="self",
+                model=models["spec_reviewer"],
                 ttl_seconds=cache_ttl_seconds,
                 watermark_tokens=context_watermark_tokens,
                 display_model=models["spec_reviewer"],
             )
-            reviewer_label = (
-                f"Standards={models['standards_reviewer']} ({wf_models['standards_reviewer']}), "
-                f"Spec={models['spec_reviewer']} ({wf_models['spec_reviewer']})"
-            )
+            reviewer_label = f"Standards={models['standards_reviewer']}, Spec={models['spec_reviewer']}"
         else:
             review_mode = "single-session-two-turn"
             single_reviewer = ManagedSession(
-                role_base=f"Dual-Axis Reviewer ({wf_models['reviewer']})",
-                type_name="planner-reviewer",
-                model=wf_models["reviewer"],
+                role_base=f"Dual-Axis Reviewer ({models['reviewer']})",
+                type_name="self",
+                model=models["reviewer"],
                 ttl_seconds=cache_ttl_seconds,
                 watermark_tokens=context_watermark_tokens,
                 display_model=models["reviewer"],
             )
-            reviewer_label = f"{models['reviewer']} ({wf_models['reviewer']})"
+            reviewer_label = models["reviewer"]
         log(f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) tier={tier} -> mode={review_mode}")
 
     phase(f"4. Independent Dual-Axis Review ({review_mode} · Round {round_num})")
@@ -2210,10 +2315,10 @@ for round_num in range(1, max_rounds + 1):
         s_handle = agent(
             surgeon_prompt,
             schema=SURGEON_SCHEMA,
-            role=f"Surgeon ({wf_models['surgeon']})",
-            type_name="planner-reviewer",
+            role=f"Surgeon ({models['surgeon']})",
+            type_name="self",
             workspace="inherit",
-            model=wf_models["surgeon"],
+            model=models["surgeon"],
         )
         s_res = await s_handle
         _record_session_id(state["sessions"], "surgeon_session_ids", s_handle, multi=True)

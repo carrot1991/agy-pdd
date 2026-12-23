@@ -1,4 +1,4 @@
-# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.0.2）
+# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.0.3）
 
 **AGY PDD（反重力拼多多）** 是一款面向 **Antigravity Desktop App / CLI** 的零外部依赖自动化研发闭环插件，核心理念就是 **「快、好、省」**：
 
@@ -58,8 +58,8 @@
 | **Gatekeeper 汇总** | **0 Token Python** | **0 Token Python** | **0 Token Python** | 0 Token |
 
 > 同时支持 `profile="economy"`（更激进省额度）与 `profile="quality"`（极致质量），以及 `blocking_policy="P0+P1"`（默认）或 `"P0"`。
-> - **通道 A（`run_workflow`）**：自动将模型矩阵归一化为运行时原生 4 档（`flash_lite` / `flash` / `pro` / `inherit`），确保真实降档生效，并基于 `tokens_used()` 实测上下文水位触发 Checkpoint Clean Reboot。
-> - **通道 B（原生 `invoke_subagent` / `agy` CLI）**：直接使用精确模型与思考强度名称。
+> - **通道 A（`run_workflow`）**：使用 `type_name="self"` 直接传入精确模型与思考强度（避开自定义 Agent `model: inherit` 覆盖陷阱，失败自动降级至 `flash_lite`/`flash`/`pro`），并基于 `tokens_used()` 实测上下文水位触发 Checkpoint Clean Reboot。
+> - **通道 B（原生 `invoke_subagent` / `agy` CLI）**：直接使用精确模型与思考强度名称（`code-implementer` 默认锁定 `flash`）。
 
 ---
 
@@ -67,7 +67,7 @@
 
 | 组件 | 路径 | 职责 |
 |---|---|---|
-| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.0.2`） |
+| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.0.3`） |
 | 主编排技能 | `skills/agy-pdd/SKILL.md` | `/agy-pdd` 全自动闭环入口与防重复调研路由指引 |
 | 分阶段技能 | `skills/{plan,impl,review}-handoff/SKILL.md` | `/plan-handoff`、`/impl-handoff`、`/review-handoff` 独立阶段入口 |
 | 自定义 Agent | `agents/code-implementer.md`、`agents/planner-reviewer.md` | 锁模 Work Agent 与只读 Scout/Planner/Critic/Surgeon/Dual-Axis Reviewer |
@@ -102,7 +102,10 @@ cd agy-pdd
   - `tier`: `"auto"`（默认）/ `"S"` / `"M"` / `"L"`
   - `profile`: `"balanced"`（默认）/ `"economy"` / `"quality"`
   - `blocking_policy`: `"P0+P1"`（默认）/ `"P0"`
+  - `skip_plan`: `False`（已有计划时跳过 Phase 1）
+  - `skip_impl`: `False`（已有代码改动断点续跑时同时跳过 Phase 1 与首轮 Work Agent，直达 Phase 3.5 本地门禁 + 双轴评审）
   - `run_local_gate`: `True`（默认开启 Phase 3.5 本地确定性门禁）
+  - `local_gate_timeout_seconds`: `90`（单条门禁命令超时秒数，含实时进度日志、超时防死锁与校验命令自愈）
   - `inline_diff_max_bytes`: `45000`（默认 45KB，超限时优先内联生产代码 Diff）
   - `max_rounds`: `3`（默认最大评审返工轮次）
 
@@ -117,6 +120,11 @@ python3 scripts/validate_plugin.py
 ---
 
 ## 版本记录
+
+### v2.0.3
+- **根治 `run_workflow` 模型降档被 `model: inherit` 覆盖问题**：经实测定位，自定义 Agent frontmatter 中的 `model: inherit` 会强行覆盖 `run_workflow` 的 `agent(..., model=...)` 参数；现统一在工作流引擎内使用 `type_name="self"` 直接传入精确模型名（实测精准命中 `gemini-helium-low`、`gemini-helium-high`、`gemini-4-neon-medium`、`gemini-4-neon-high`），并将 `agents/code-implementer.md` 默认模型调整为 `flash`。
+- **Phase 3.5 本地门禁进度可见 + 防死锁 + 命令自愈**：新增逐条命令执行前/后实时进度日志、单条超时收紧至可配 90s 并保留超时前部分输出；支持 Work Agent 通过 `updated_full_verify_commands` 修正环境挂起命令并热重载 `state.json`；若同一挂起命令在代码与命令均未变更时触发二次重试，自动防死锁止损不再空等。
+- **新增 `skip_impl=True` 断点续跑能力**：工作区代码已完成但中途在 Phase 3.5 被取消时，支持直接跳过 Phase 1 与首轮 Work Agent，直通本地门禁与双轴评审，避免重复冷启动实施。
 
 ### v2.0.2
 - **防子代理残留后台任务阻塞工作流回收**：为只读 `planner-reviewer` 补齐 `manage_task` 工具权限；在 `planner-reviewer`、`code-implementer` 与工作流 Scout/Planner 提示词中增加命令自终止约束（临时 `node -e` 须显式 `process.exit(0)`）、禁止将超时转后台命令记为已通过校验，并要求结束回合前清理所有残留后台任务。

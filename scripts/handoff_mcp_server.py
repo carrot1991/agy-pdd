@@ -28,7 +28,7 @@ from typing import Any
 
 SERVER_INFO = {
     "name": "agy-pdd-handoff-orchestrator",
-    "version": "2.1.1",
+    "version": "2.1.2",
 }
 PROTOCOL_VERSION = "2024-11-05"
 

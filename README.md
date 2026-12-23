@@ -1,4 +1,4 @@
-# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.1.1）
+# AGY PDD（反重力拼多多）— 快、好、省的 Antigravity 研发闭环插件（v2.1.2）
 
 **AGY PDD（反重力拼多多）** 是一款面向 **Antigravity Desktop App / CLI** 的零外部依赖自动化研发闭环插件，核心理念就是 **「快、好、省」**：
 
@@ -74,7 +74,7 @@
 
 | 组件 | 路径 | 职责 |
 |---|---|---|
-| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.1.1`） |
+| 插件清单 | `plugin.json` | Antigravity v1 规范清单（`v2.1.2`） |
 | 主编排技能 | `skills/agy-pdd/SKILL.md` | `/agy-pdd` 全自动闭环入口与防重复调研路由指引 |
 | 分阶段技能 | `skills/{plan,impl,review}-handoff/SKILL.md` | `/plan-handoff`、`/impl-handoff`、`/review-handoff` 独立阶段入口 |
 | 自定义 Agent | `agents/code-implementer.md`、`agents/planner-reviewer.md` | 锁模 Work Agent 与只读 Scout/Planner/Critic/Surgeon/Dual-Axis Reviewer |
@@ -134,6 +134,10 @@ python3 scripts/validate_plugin.py
 ---
 
 ## 版本记录
+
+### v2.1.2
+- **[P2] 本地门禁详情注入与 Reviewer 双重降噪约束**：Phase 4 `shared_static_prefix` 注入 `_format_local_gate_summary` 输出（已执行命令、状态、耗时与 log 路径，双轴前缀保持字节一致）；`_build_standards_tail` / `_build_spec_tail`（R1、R2 Scope Lock、P2 复审全路径）与 `agents/planner-reviewer.md` 同步约束定向读取受影响函数上下文（严禁对 >800 行大文件逐段通读）及复用已通过的本地门禁结果。
+- **[P2] 分模型 Token 指标与 `FINAL_SUMMARY` 可观测性增强**：`state["metrics"]["by_model"]` 各模型桶补齐 `cache_hit_rate`（与 `phases`/`workflow_total` 口径一致）；新增 `_format_by_model_summary` 并在 `FINAL_SUMMARY:` 日志末尾确定性追加 `by_model(...)`（支持多模型混合与 `0-token-template`，兼容既有 `tokens(...)` 断言）。
 
 ### v2.1.1
 - **[P0] Stop Hook 托管态保护**：动态工作流通过前置校验后写入 `engine_active=True` 与 `engine_pid=os.getpid()`（退出含异常通过 `try ... finally` 在 `state_path.exists()` 时复位），Phase 4/5 分别切换 `REVIEWING`/`FIXING`；`handoff_stop_guard.py` 通过 `os.kill(pid, 0)` 检测托管引擎存活，存活时放行子代理、异常崩溃残留仍严格拦截。

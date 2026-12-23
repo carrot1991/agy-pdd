@@ -4,7 +4,7 @@ globs: ".handoff/**/*.md"
 description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, and Evidence-Backed P0/P1/P2 Review protocol
 ---
 
-# Handoff & Review 文档规范（v2.1.1）
+# Handoff & Review 文档规范（v2.1.2）
 
 所有位于 `.handoff/<task-id>/` 目录下的交接、补丁、日志与评审文档必须严格遵循以下约定：
 

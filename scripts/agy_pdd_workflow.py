@@ -1,4 +1,4 @@
-"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.1.1).
+"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.1.2).
 
 Cache-First, Tier-Routed, Context-Budgeted Architecture:
   0. Deterministic Pre-Flight (0 Token):
@@ -359,6 +359,28 @@ def _format_usage_metrics(usage: dict[str, int] | None, duration_seconds: float 
     if duration_seconds is not None:
         result["duration_seconds"] = round(max(0.0, duration_seconds), 2)
     return result
+
+
+def _format_by_model_summary(by_model: dict) -> str:
+    """Format deterministic per-model token & cache hit summary for FINAL_SUMMARY."""
+    if not isinstance(by_model, dict) or not by_model:
+        return ""
+    parts: list[str] = []
+    for model in sorted(by_model.keys()):
+        bucket = by_model.get(model)
+        if not isinstance(bucket, dict):
+            continue
+        inp = int(bucket.get("input_tokens") or 0)
+        cache = int(bucket.get("cache_read_tokens") or 0)
+        out = int(bucket.get("output_tokens") or 0)
+        tot = int(bucket.get("total_tokens") or (inp + cache + out))
+        if tot > 0:
+            tot_in = inp + cache
+            hit_pct = (cache / tot_in * 100.0) if tot_in > 0 else 0.0
+            parts.append(f"{model}: new={inp}, cache={cache} [{hit_pct:.1f}%], out={out}")
+        elif model == "0-token-template":
+            parts.append("0-token-template: 0tok")
+    return ", by_model(" + "; ".join(parts) + ")" if parts else ""
 
 
 def _record_session_id(sessions: dict, key: str, handle, multi: bool = False) -> None:
@@ -1058,6 +1080,36 @@ def _run_local_quality_gate(
         "cmd_results": cmd_results,
         "timed_out_commands": timed_out_commands,
     }
+
+
+def _format_local_gate_summary(gate_res: dict) -> str:
+    """Format compact, deterministic Phase 3.5 local gate summary for shared static prefix."""
+    passed = bool(gate_res.get("passed"))
+    warnings = gate_res.get("warnings") or ["无"]
+    lines = [f"Local Gate Passed: {passed} | Warnings: {warnings}"]
+    cmd_results = gate_res.get("cmd_results") or []
+    has_passed_cmd = False
+    for cr in cmd_results:
+        if not isinstance(cr, dict):
+            continue
+        raw_cmd = str(cr.get("command") or "")
+        cmd_disp = (raw_cmd[:117] + "...") if len(raw_cmd) > 120 else raw_cmd
+        raw_rc = cr.get("exit_code")
+        rc = int(raw_rc) if raw_rc is not None else -1
+        if rc == 0:
+            has_passed_cmd = True
+            status_str = "PASS"
+        else:
+            status_str = f"FAIL(exit={rc})"
+        elapsed = float(cr.get("elapsed_seconds") or 0.0)
+        log_path = str(cr.get("log_path") or "")
+        lines.append(f"- 已执行校验命令: `{cmd_disp}` -> {status_str} ({elapsed:.1f}s, log: `{log_path}`)")
+    if has_passed_cmd:
+        lines.append(
+            "（以上标注 PASS 的本地门禁命令已基于本轮最新代码快照真实执行通过，非有充分怀疑或最小定向复现需要，"
+            "严禁重复运行上述全量校验命令；如需查看输出请直接按需读取对应 log 文件）"
+        )
+    return "\n".join(lines)
 
 
 def _strip_volatile_plan_headers(plan_text: str) -> str:
@@ -2693,13 +2745,22 @@ try:
 ```"""
 
 
+    _reviewer_noise_guard = (
+        "- **定向读取防窗口膨胀**：优先基于内联 Diff 配合 `quick_outline` / `read_slices` / 有界 `read_file(StartLine, EndLine)` "
+        "仅读取变更涉及的函数或类完整上下文，**严禁对大文件（>800 行）逐段整文件通读**；\n"
+        "- **复用本地门禁结果**：上方已提供 Phase 3.5 本地门禁已通过的命令、耗时与日志路径，"
+        "**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（必要时仅查日志或跑最小定向单点验证）。"
+    )
+
     def _build_standards_tail(
         round_num: int,
         is_recheck: bool,
         prev_blocking: list[str],
         inc_diff: str,
         p2_recheck_items: list[str] | None = None,
+        gate_summary: str = "",
     ) -> str:
+        gate_block = f"- **本轮本地门禁（Round {round_num}）**: {gate_summary}\n" if (is_recheck and gate_summary) else ""
         if p2_recheck_items:
             p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
             return f"""---
@@ -2707,19 +2768,21 @@ try:
 本轮为 **P2 顺手修复续跑双轴复审**，严格遵守 **P2 严格范围锁定**：
 - **本轮用户选修的 P2 项（必核验）**:
 {p2_bullets}
-- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
+{gate_block}- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
 ```diff
 {inc_diff}
 ```
 要求：
 1. 核心核验：① 上述选修 P2 项是否已彻底修复（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否引入新的 P0/P1 规范或逻辑回归（直读被修改函数完整上下文）。
 2. **严格范围锁定**：严禁对未改动的老代码或用户未选修的其余 P2 项开新 P1，严禁发散新的主观 P2 建议。
+{_reviewer_noise_guard}
 3. 返回 JSON（`axis="standards"`）。"""
         if not is_recheck:
             return f"""---
 ### 评审任务指令（Standards 轴 · 代码规范与工程质量）
 你是全新独立上下文的 **Standards 轴代码审查员**（严禁修改业务代码），负责第 {round_num} 轮评审：
-1. 基于上述静态规范与净变更 Diff 审查代码；**对存在复杂逻辑/并发/资源生命周期的改动块，务必 `read_file` 读取所在完整函数体/类上下文**，绝不仅凭孤立几行 Diff 下结论。
+1. 基于上述静态规范与净变更 Diff 审查代码；**对存在复杂逻辑/并发/资源生命周期的改动块，务必有界读取所在完整函数体/类上下文**，绝不仅凭孤立几行 Diff 下结论。
+{_reviewer_noise_guard}
 2. 重点排查：违反仓库文档规范、逻辑 Bug、安全漏洞（注入/越权/密钥泄露）、数据损坏、并发竞态、破坏性接口变更，以及下述启发式基线（跳过已由 linter/formatter 强制检查的纯格式项）：
 {STANDARDS_SMELL_BASELINE}
 3. **证据门槛（强制）**：每条 `p0_issues` / `p1_issues` 必须给出 `location`（`file:line`）、`title`、`evidence`（可复现触发场景/输入或违反的具体规范条款）与 `fix_criteria`；缺乏实证的主观风格/命名建议一律归入 `p2_issues`。
@@ -2729,13 +2792,14 @@ try:
 本轮为增量复审，严格遵守 **Scope Lock（复审范围锁定）**：
 - **上一轮未清零阻断项**:
 {chr(10).join(f'  - {x}' for x in prev_blocking) or '  - 无'}
-- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
+{gate_block}- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
 ```diff
 {inc_diff}
 ```
 要求：
 1. 逐条核验上一轮 `[Standards]` 阻断项是否彻底修复，并直读被修改函数的最新完整上下文检查是否引入新回归。
 2. **禁止对未改动的老代码新开主观 P1**；仅当上一轮问题未彻底修复或本轮修复引入新缺陷时才报 P0/P1。
+{_reviewer_noise_guard}
 3. 返回 JSON（`axis="standards"`）。"""
 
 
@@ -2746,8 +2810,10 @@ try:
         inc_diff: str,
         oop_files: list[str],
         p2_recheck_items: list[str] | None = None,
+        gate_summary: str = "",
     ) -> str:
         oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
+        gate_block = f"- **本轮本地门禁（Round {round_num}）**: {gate_summary}\n" if (is_recheck and gate_summary) else ""
         if p2_recheck_items:
             p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
             return f"""---
@@ -2756,23 +2822,25 @@ try:
 {oop_line}
 - **本轮用户选修的 P2 项（必核验）**:
 {p2_bullets}
-- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
+{gate_block}- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
 ```diff
 {inc_diff}
 ```
 要求：
 1. 核心核验：① 上述选修 P2 项是否彻底按要求落实（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否破坏既有 `AC-*` 或引入范围蔓延。
 2. **严格范围锁定**：严禁对未改动的老代码或用户未选修的其余 P2 项开新 P1，严禁发散新的主观 P2 建议。
+{_reviewer_noise_guard}
 3. 返回 JSON（`axis="spec"`）。"""
         if not is_recheck:
             return f"""---
 ### 评审任务指令（Spec 轴 · 需求与规划规格对齐）
 你是独立视角的 **Spec 轴代码审查员**（严禁修改业务代码，**绝不被 Standards 轴结论掩盖或干扰**），负责第 {round_num} 轮评审：
 {oop_line}
-1. 逐条对照上方 `01-plan-handoff.md` 与全部 `AC-*` 验收标准及实际代码改动（必要时 `read_file` 核验关键函数行为），核查：
+1. 逐条对照上方 `01-plan-handoff.md` 与全部 `AC-*` 验收标准及实际代码改动（必要时有界读取核验关键函数行为），核查：
    (a) 缺失或仅部分实现的规划需求 / AC；
    (b) 未经规划要求的范围蔓延（scope creep）；
    (c) 表面实现但行为逻辑、边界条件或接口契约与规划不符的缺陷。
+{_reviewer_noise_guard}
 2. **证据门槛（强制）**：每条 `p0_issues` / `p1_issues` 必须引用对应 `AC-*`/规划条目，给出 `location`、`title`、`evidence` 与 `fix_criteria`；说明微调类归入 `p2_issues`。
 3. 返回 JSON（`axis="spec"`），`markdown_report` 中附逐条 AC 核对表。"""
         return f"""---
@@ -2781,13 +2849,14 @@ try:
 {oop_line}
 - **上一轮未清零阻断项**:
 {chr(10).join(f'  - {x}' for x in prev_blocking) or '  - 无'}
-- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
+{gate_block}- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
 ```diff
 {inc_diff}
 ```
 要求：
 1. 逐条核验上一轮 `[Spec]` 阻断项与对应 AC 是否彻底达成，并检查本轮修复是否破坏既有 AC 或引入范围蔓延。
 2. **禁止对未改动的老代码新开主观 P1**。
+{_reviewer_noise_guard}
 3. 返回 JSON（`axis="spec"`）。"""
 
 
@@ -2803,7 +2872,7 @@ try:
             state["artifacts"]["diffs"].append(patch_rel)
 
         diff_block = _build_diff_context_block(diff_bundle, patch_rel)
-        gate_summary = f"Local Gate Passed: {gate_res['passed']} | Warnings: {gate_res.get('warnings') or ['无']}"
+        gate_summary = _format_local_gate_summary(gate_res)
 
         # Frozen Static Shared Prefix (Layer 1 + Layer 2) — byte-identical across both axes
         shared_static_prefix = f"""## [Layer 1 · Static] 仓库编码规范与工程基线
@@ -2885,7 +2954,7 @@ try:
         if review_mode == "single-session-two-turn":
             assert single_reviewer is not None
             if run_standards:
-                std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg)
+                std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg, gate_summary=gate_summary)
                 std_warm = std_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + std_tail)
                 std_cold = shared_static_prefix + "\n\n" + std_tail
                 standards_res, _ = await single_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
@@ -2902,7 +2971,7 @@ try:
                 log(f"[Axis Skip R{round_num}] Standards axis inherited PASS (0 Token)")
 
             if run_spec:
-                spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg)
+                spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg, gate_summary=gate_summary)
                 # In single-session mode, Turn 2 reuses Turn 1's warmed prefix cache (~90% hit)
                 # with a relaxed same-round watermark to avoid idle=0s cold restarts.
                 spec_warm = spec_tail
@@ -2945,7 +3014,7 @@ try:
                         "markdown_report": "上一轮已 PASS，本轮未新增文件，增量跳过（0 Token）。",
                         "summary": "Inherited PASS (axis skipped on incremental re-review).",
                     }
-                std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg)
+                std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg, gate_summary=gate_summary)
                 std_warm = std_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + std_tail)
                 std_cold = shared_static_prefix + "\n\n" + std_tail
                 res, _ = await standards_reviewer.run_turn(std_warm, std_cold, AXIS_REVIEW_SCHEMA, f"Standards R{round_num}")
@@ -2963,7 +3032,7 @@ try:
                         "markdown_report": "上一轮已 PASS，本轮无越界或新增文件，增量跳过（0 Token）。",
                         "summary": "Inherited PASS (axis skipped on incremental re-review).",
                     }
-                spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg)
+                spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg, gate_summary=gate_summary)
                 spec_warm = spec_tail if not is_first_loop_round else (shared_static_prefix + "\n\n" + spec_tail)
                 spec_cold = shared_static_prefix + "\n\n" + spec_tail
                 res, _ = await spec_reviewer.run_turn(spec_warm, spec_cold, AXIS_REVIEW_SCHEMA, f"Spec R{round_num}")
@@ -3223,6 +3292,11 @@ try:
         bucket["duration_seconds"] = round(bucket["duration_seconds"] + float(pm.get("duration_seconds") or 0.0), 2)
         bucket["phases"].append(pk)
 
+    for bucket in by_model.values():
+        tot_in = bucket["input_tokens"] + bucket["cache_read_tokens"]
+        bucket["cache_hit_rate"] = round(bucket["cache_read_tokens"] / tot_in, 4) if tot_in > 0 else 0.0
+    by_model_str = _format_by_model_summary(by_model)
+
     wf_usage_fn = globals().get("tokens_used")
     wf_usage_raw = None
     wf_usage_str = ""
@@ -3275,7 +3349,7 @@ try:
         f"work_reboots={work_session.reboots}, review_reboots={rev_reboots}, "
         f"closeout_status={closeout_result['status']}, commit_sha={closeout_result.get('commit_sha', '')}, "
         f"push_status={closeout_result.get('push_status', 'SKIPPED')}, cleaned={closeout_result.get('cleaned', False)}, "
-        f"review={final_review.get('review_path', '')}{wf_usage_str}"
+        f"review={final_review.get('review_path', '')}{wf_usage_str}{by_model_str}"
     )
     if final_p2 and not ((p2_fix_mode or closeout_only) and closeout_result.get("cleaned")):
         log("OPTIONAL_P2_ISSUES:\n" + "\n".join(f"- P2-{idx}: {item}" for idx, item in enumerate(final_p2, start=1)))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.1).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.2).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -82,8 +82,8 @@ def validate_structure() -> list[str]:
         if name.startswith(forbidden):
             errors.append(f"Plugin name must not start with {forbidden!r}")
 
-    if manifest.get("version") != "2.1.1":
-        errors.append(f"Expected plugin.json version '2.1.1', got {manifest.get('version')!r}")
+    if manifest.get("version") != "2.1.2":
+        errors.append(f"Expected plugin.json version '2.1.2', got {manifest.get('version')!r}")
 
     logo = manifest.get("logo")
     if logo and not (PLUGIN_ROOT / logo).exists():
@@ -179,6 +179,10 @@ def validate_structure() -> list[str]:
             "commit_mode",
             "0-token-template",
             "by_model",
+            "_format_local_gate_summary",
+            "_format_by_model_summary",
+            "_reviewer_noise_guard",
+            "cache_hit_rate",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -198,6 +202,17 @@ def validate_structure() -> list[str]:
         for g_tok in ("engine_active", "engine_pid", "os.kill"):
             if g_tok not in guard_src:
                 errors.append(f"handoff_stop_guard.py missing v2.1.1 token: {g_tok}")
+
+    reviewer_md = PLUGIN_ROOT / "agents" / "planner-reviewer.md"
+    if reviewer_md.exists():
+        rev_src = reviewer_md.read_text(encoding="utf-8")
+        for r_tok in (">800 行", "严禁重复执行已通过的全量测试/校验命令"):
+            if r_tok not in rev_src:
+                errors.append(f"agents/planner-reviewer.md missing v2.1.2 discipline: {r_tok}")
+
+    readme_md = PLUGIN_ROOT / "README.md"
+    if readme_md.exists() and "### v2.1.2" not in readme_md.read_text(encoding="utf-8"):
+        errors.append("README.md missing ### v2.1.2 changelog entry")
 
     return errors
 
@@ -248,7 +263,7 @@ def run_mcp_and_hook_tests() -> None:
             return json.loads(resp["result"]["content"][0]["text"])
 
         init_resp = rpc(1, "initialize", {})
-        assert init_resp["result"]["serverInfo"]["version"] == "2.1.1"
+        assert init_resp["result"]["serverInfo"]["version"] == "2.1.2"
 
         # 1. Init workflow with auto tier detection (M tier balanced) + git baseline + standards discovery
         (ws / "unrelated_staged.txt").write_text("wip before workflow\n", encoding="utf-8")
@@ -2195,6 +2210,224 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
     assert any("force_dual_session_review" in l and "patch_bytes > 80KB" in l for l in skill_lines), "SKILL.md force_dual_session_review missing patch_bytes > 80KB"
 
 
+def run_workflow_v212_prompt_and_metrics_tests() -> None:
+    """Scenario 12: v2.1.2 — _format_local_gate_summary, Reviewer prompt noise guards (R1/R2/P2),
+    by_model cache_hit_rate, FINAL_SUMMARY by_model(...) formatting & version sync."""
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+
+    # 12a. Unit tests for top-level _format_local_gate_summary & _format_by_model_summary
+    fn_ns: dict = {}
+    for fn_name in ("_format_local_gate_summary", "_format_by_model_summary"):
+        m = re.search(rf"^(def {fn_name}\b.*?\n(?:[ \t]+.*\n|\n)+?)(?=\n\S|\Z)", wf_src, re.M)
+        assert m, f"{fn_name} not found at top level of agy_pdd_workflow.py"
+        exec(m.group(1), fn_ns)
+
+    fmt_gate = fn_ns["_format_local_gate_summary"]
+    fmt_bm = fn_ns["_format_by_model_summary"]
+
+    empty_g = fmt_gate({"passed": True, "warnings": [], "cmd_results": []})
+    assert empty_g == "Local Gate Passed: True | Warnings: ['无']", empty_g
+    assert "严禁重复运行" not in empty_g
+
+    long_cmd = "python3 -c '" + ("x" * 140) + "'"
+    mixed_g = fmt_gate({
+        "passed": False,
+        "warnings": ["out-of-plan"],
+        "cmd_results": [
+            {"command": long_cmd, "exit_code": 0, "elapsed_seconds": 1.24, "log_path": ".handoff/t/logs/gate-r1-1.log"},
+            {"command": "pytest -q", "exit_code": 2, "elapsed_seconds": 3.5, "log_path": ".handoff/t/logs/gate-r1-2.log"},
+        ],
+    })
+    assert mixed_g.splitlines()[0] == "Local Gate Passed: False | Warnings: ['out-of-plan']"
+    assert "..." in mixed_g and long_cmd not in mixed_g
+    assert "-> PASS (1.2s, log: `.handoff/t/logs/gate-r1-1.log`)" in mixed_g
+    assert "-> FAIL(exit=2) (3.5s, log: `.handoff/t/logs/gate-r1-2.log`)" in mixed_g
+    assert "以上标注 PASS 的本地门禁命令" in mixed_g
+    assert "严禁重复运行上述全量校验命令" in mixed_g
+
+    fail_only_g = fmt_gate({
+        "passed": False,
+        "warnings": [],
+        "cmd_results": [{"command": "pytest", "exit_code": 1, "elapsed_seconds": 0.4, "log_path": "a.log"}],
+    })
+    assert "FAIL(exit=1)" in fail_only_g and "严禁重复运行" not in fail_only_g
+
+    assert fmt_bm({}) == ""
+    bm_str = fmt_bm({
+        "Gemini Neon (High)": {"input_tokens": 2000, "cache_read_tokens": 6000, "output_tokens": 500, "total_tokens": 8500},
+        "Gemini Helium (High)": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 100, "total_tokens": 100},
+        "0-token-template": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        "empty-unused": {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+    })
+    assert bm_str == (
+        ", by_model(0-token-template: 0tok; "
+        "Gemini Helium (High): new=0, cache=0 [0.0%], out=100; "
+        "Gemini Neon (High): new=2000, cache=6000 [75.0%], out=500)"
+    ), bm_str
+
+    # 12b. Version sync check across all doc/script entrypoints
+    for rel, expected in (
+        ("scripts/agy_pdd_workflow.py", "(v2.1.2)"),
+        ("scripts/handoff_stop_guard.py", "(v2.1.2)"),
+        ("skills/agy-pdd/SKILL.md", "（v2.1.2）"),
+        ("rules/handoff-protocol.md", "（v2.1.2）"),
+        ("README.md", "（v2.1.2）"),
+    ):
+        assert expected in (PLUGIN_ROOT / rel).read_text(encoding="utf-8"), f"{rel} missing {expected}"
+
+    # 12c. E2E: R1 dual-session identical prefix + gate details + R2 Scope Lock + metrics/FINAL_SUMMARY
+    def _setup_v212_repo(ws: Path, tid: str, rem: Path | None = None) -> Path:
+        _init_temp_git_repo(ws)
+        if rem is not None:
+            subprocess.run(["git", "init", "--bare", "-q", str(rem)], check=True)
+            subprocess.run(["git", "remote", "add", "origin", str(rem)], cwd=str(ws), check=True)
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid, "title": "v2.1.2 test", "requirement": "验证 v2.1.2 降噪与分模型统计",
+                "tier": "M", "profile": "balanced", "status": "READY_FOR_IMPL",
+                "git_baseline": {"is_git_repo": True, "base_head": base_head, "branch": branch, "initial_dirty_files": ["pre_dirty.txt"]},
+                "plan_contract": {
+                    "ac_ids": ["AC-1"], "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": ["python3 -c 'print(42)'"],
+                    "parallel_groups": [],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- [ ] AC-1: update greet.\n", encoding="utf-8")
+        (ws / ".handoff" / ".active-workflow.json").write_text(json.dumps({"task_id": tid, "state_path": str(tdir / "state.json")}), encoding="utf-8")
+        return tdir
+
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws, rem = Path(tmpdir), Path(rem_tmp)
+        tid = "20261223-v212-e2e"
+        tdir = _setup_v212_repo(ws, tid, rem=rem)
+        captured_prompts: list[tuple[str, str]] = []
+        usage_map: dict[int, dict[str, int]] = {}
+        ctr = [0]
+        std_round = [0]
+
+        class V212Agent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                ctr[0] += 1
+                self.iid = ctr[0]
+                self.conversation_id = f"v212-{self.iid}"
+                self.role = role
+                usage_map[self.iid] = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    captured_prompts.append((self.role, prompt))
+                    u = usage_map[self.iid]
+                    if "Work Agent" in self.role:
+                        u["input_tokens"] += 1000
+                        u["cache_read_tokens"] += 3000
+                        u["output_tokens"] += 200
+                        u["total_tokens"] = u["input_tokens"] + u["cache_read_tokens"] + u["output_tokens"]
+                        (ws / "app.py").write_text(f"def greet() -> str:\n    return 'v{std_round[0]}'\n", encoding="utf-8")
+                        return {"round": std_round[0] + 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    if "Standards Reviewer" in self.role:
+                        std_round[0] += 1
+                        u["input_tokens"] += 2000
+                        u["cache_read_tokens"] += 2000
+                        u["output_tokens"] += 300
+                        u["total_tokens"] = u["input_tokens"] + u["cache_read_tokens"] + u["output_tokens"]
+                        if std_round[0] == 1:
+                            return {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": [{"location": "app.py:2", "title": "fix literal", "evidence": "bad return", "fix_criteria": "return v1"}], "p2_issues": [], "markdown_report": "r1", "summary": "p1"}
+                        return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r2", "summary": "ok"}
+                    if "Spec Reviewer" in self.role:
+                        u["input_tokens"] += 2000
+                        u["cache_read_tokens"] += 6000
+                        u["output_tokens"] += 300
+                        u["total_tokens"] = u["input_tokens"] + u["cache_read_tokens"] + u["output_tokens"]
+                        return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                    raise AssertionError(f"Unexpected role: {self.role}")
+                return _turn()
+
+        def fake_tok(handle=None):
+            if handle is None:
+                return {k: sum(u[k] for u in usage_map.values()) for k in ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens")}
+            return dict(usage_map.get(getattr(handle, "iid", -1), {}))
+
+        _, logs = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "force_dual_session_review": True, "commit_mode": "template", "auto_cleanup": False},
+            ws, V212Agent, fake_tokens_used=fake_tok,
+        )
+        std_r1 = [p for r, p in captured_prompts if "Standards Reviewer" in r and "评审任务指令（Standards 轴" in p]
+        spec_r1 = [p for r, p in captured_prompts if "Spec Reviewer" in r and "评审任务指令（Spec 轴" in p]
+        std_r2 = [p for r, p in captured_prompts if "Standards Reviewer" in r and "Scope Lock" in p]
+        assert len(std_r1) == 1 and len(spec_r1) == 1 and len(std_r2) == 1
+        assert std_r1[0].split("---\n### 评审任务指令")[0] == spec_r1[0].split("---\n### 评审任务指令")[0]
+        for pr in (std_r1[0], spec_r1[0], std_r2[0]):
+            assert "严禁对大文件（>800 行）逐段整文件通读" in pr
+            assert "严禁重复执行已通过的全量测试/校验命令" in pr
+        for pr in (std_r1[0], spec_r1[0]):
+            assert "已执行校验命令:" in pr and "-> PASS (" in pr and "gate-r1-" in pr and "严禁重复运行上述全量校验命令" in pr
+        assert "本轮本地门禁（Round 2）" in std_r2[0] and "gate-r2-" in std_r2[0] and "-> PASS (" in std_r2[0]
+
+        st = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        bm = st["metrics"]["by_model"]
+        assert bm["Gemini Helium (High)"]["cache_hit_rate"] == 0.75, bm
+        assert bm["Gemini Neon (High)"]["cache_hit_rate"] == 0.5, bm
+        assert bm["Gemini Neon (Medium)"]["cache_hit_rate"] == 0.75, bm
+        assert bm["0-token-template"]["cache_hit_rate"] == 0.0, bm
+        fin_lines = [l for l in logs if l.startswith("FINAL_SUMMARY:")]
+        assert len(fin_lines) == 1, logs
+        assert (
+            "tokens(new_in=" in fin_lines[0]
+            and ", by_model(0-token-template: 0tok; "
+            "Gemini Helium (High): new=2000, cache=6000 [75.0%], out=400; "
+            "Gemini Neon (High): new=4000, cache=4000 [50.0%], out=600; "
+            "Gemini Neon (Medium): new=2000, cache=6000 [75.0%], out=300)" in fin_lines[0]
+        ), fin_lines[0]
+
+    # 12d. E2E: P2 strict recheck prompts also contain both noise guards
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws, rem = Path(tmpdir), Path(rem_tmp)
+        tid = "20261223-v212-p2"
+        _setup_v212_repo(ws, tid, rem=rem)
+        p2_prompts: list[str] = []
+
+        class P2SeedAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'p2'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": (["add docstring"] if axis == "standards" else []), "markdown_report": "ok", "summary": "ok"}
+                return _turn()
+
+        _exec_workflow({"task_id": tid, "skip_plan": True}, ws, P2SeedAgent)
+
+        class P2CheckAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Hi.\"\"\"\n    return 'p2'\n", encoding="utf-8")
+                        return {"round": 2, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    p2_prompts.append(prompt)
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                return _turn()
+
+        _exec_workflow({"task_id": tid, "p2_fix_all": True, "commit_mode": "template"}, ws, P2CheckAgent)
+        assert len(p2_prompts) == 2 and all("P2 顺手修复严格范围锁定" in p for p in p2_prompts)
+        for p in p2_prompts:
+            assert "严禁对大文件（>800 行）逐段整文件通读" in p
+            assert "严禁重复执行已通过的全量测试/校验命令" in p
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -2233,6 +2466,9 @@ def main() -> None:
 
     run_workflow_v211_p0_p1_fixes_tests()
     print("11. Workflow E2E (v2.1.1: Stop Hook guard, P2 inheritance, Turn-2 watermark/large-patch routing, Committer metrics & 0-token template): PASS")
+
+    run_workflow_v212_prompt_and_metrics_tests()
+    print("12. Workflow E2E (v2.1.2: local gate summary, Reviewer prompt guard, by_model cache_hit_rate & FINAL_SUMMARY): PASS")
 
 
 if __name__ == "__main__":

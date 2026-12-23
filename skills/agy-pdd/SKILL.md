@@ -8,7 +8,7 @@ description: >-
   planning, implementation, independent dual-axis review, and P0/P1-gated fix loops.
 ---
 
-# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.1.1）
+# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.1.2）
 
 当用户触发 `/agy-pdd <需求描述>` 时，按「**省（分级模型路由 + 前缀缓存最大化 + 实测水位熔断）> 好（规范前置 + 0-Token 本地门禁 + 证据驱动双轴评审）> 快（0-Token Gatekeeper + 生产优先分层 Diff + 动态单/双会话 + 增量复审）**」架构执行全自动闭环。
 
@@ -26,7 +26,7 @@ description: >-
 | **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<240s 且 水位<100k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
 | **Phase 6: 极省收尾 (`committer`)** | `Gemini Helium (Low)` 1-shot 无工具中文提交信息（`commit_mode="auto"` 下 `economy` 档默认 0-Token 模板，亦支持 `commit_mode="template"`）+ 0-Token 安全提交/推送/清理 | 同左 | 同左 |
 
-> **关键缓存纪律**：持久 Work Agent 与持久独立 Reviewer **严禁中途切模型/思考强度**；当 `idle_seconds >= 240s` 或由 `tokens_used()` 实测的上下文水位 `>= 100k` 时自动执行 **Checkpoint Clean Reboot**，避免缓存过期全价重算大历史或触及长上下文悬崖。
+> **关键缓存纪律**：持久 Work Agent 与持久独立 Reviewer **严禁中途切模型/思考强度**；当 `idle_seconds >= 240s` 或由 `tokens_used()` 实测的上下文水位 `>= 100k` 时自动执行 **Checkpoint Clean Reboot**，避免缓存过期全价重算大历史或触及长上下文悬崖。Phase 4 静态前缀会注入 Phase 3.5 本地门禁已执行命令、耗时与日志路径，Reviewer 须优先复用门禁结果并定向读取变更函数上下文（严禁通读 >800 行大文件或重复跑已通过的全量校验命令）。
 >
 > **通道模型路由生效机制**：通道 A（`run_workflow`）使用 `type_name="self"` 直接传入精确模型与思考强度（如 `Gemini Helium (Low/Medium/High)`、`Gemini Neon (Medium/High)`），避免自定义 Agent frontmatter 中的 `model: inherit` 覆盖降档配置；若模型不可用则自动降级至 `flash_lite` / `flash` / `pro`。通道 B（原生 `invoke_subagent` / `agy` CLI）同样按上表精确路由。
 
@@ -98,3 +98,4 @@ description: >-
   - 双轴最终结论（Standards 轴 / Spec 轴 P0 与 P1 数量）
   - Phase 6 收尾结果（`closeout_status`、`commit_sha`、`push_status`、`cleaned`；若 `PUSH_FAILED` 明确标注「已提交未推送」及错误详情；若 `COMMIT_FAILED`/`BLOCKED_SECRET_FILE` 提示现场已保留）
   - 若尚存待决 P2 建议，逐条编号列出等待用户决策。
+  - `FINAL_SUMMARY` 日志在原有 `tokens(...)` 后确定性追加 `by_model(...)` 分模型消耗与缓存命中率统计（`state["metrics"]["by_model"]` 各桶同步写入 `cache_hit_rate`）。

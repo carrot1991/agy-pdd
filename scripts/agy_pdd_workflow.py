@@ -2566,9 +2566,9 @@ class ManagedSession:
             return base_ttl
         ctx = self.est_tokens if ctx_tokens is None else int(ctx_tokens)
         tiers = self.ttl_context_tiers or (
-            (80_000, 150),
-            (120_000, 90),
-            (None, 60),
+            (80_000, 240),
+            (120_000, 210),
+            (None, 150),
         )
         cap = base_ttl
         for upper, tier_ttl in tiers:
@@ -2588,10 +2588,10 @@ class ManagedSession:
         idle = max(0.0, now_ts - self.last_active_ts)
         prefix_age = max(0.0, now_ts - self.last_turn_start_ts) if self.last_turn_start_ts > 0 else idle
         eff_ttl = self.effective_ttl_seconds()
-        if prefix_age >= eff_ttl:
+        if idle >= eff_ttl:
             return (
                 False,
-                f"ttl_expired(prefix_age={prefix_age:.0f}s>={eff_ttl}s, idle={idle:.0f}s, "
+                f"ttl_expired(idle={idle:.0f}s>={eff_ttl}s, prefix_age={prefix_age:.0f}s, "
                 f"eff_ttl={eff_ttl}s, ctx={self.est_tokens})",
             )
         effective_watermark = watermark_override if watermark_override is not None else self.watermark_tokens
@@ -2600,7 +2600,7 @@ class ManagedSession:
             return False, f"watermark_exceeded({projected}>={effective_watermark}, {self.ctx_source})"
         return (
             True,
-            f"warm_reuse(prefix_age={prefix_age:.0f}s, idle={idle:.0f}s, eff_ttl={eff_ttl}s, "
+            f"warm_reuse(idle={idle:.0f}s, prefix_age={prefix_age:.0f}s, eff_ttl={eff_ttl}s, "
             f"ctx={self.est_tokens} [{self.ctx_source}])",
         )
 
@@ -2758,6 +2758,7 @@ p2_light_work_max_items = int(args.get("p2_light_work_max_items", 2))
 p2_light_work_localized_max_items = int(args.get("p2_light_work_localized_max_items", 4))
 p2_single_turn_max_bytes = int(args.get("p2_single_turn_max_bytes", 30_000))
 p2_single_turn_prod_max_bytes = int(args.get("p2_single_turn_prod_max_bytes", 18_000))
+r2_reboot_single_turn_max_prod_bytes = int(args.get("r2_reboot_single_turn_max_prod_bytes", 15_000))
 recheck_standards_max_chars = int(args.get("recheck_standards_max_chars", 4000))
 inline_diff_max_bytes = int(args.get("inline_diff_max_bytes", 45_000))
 force_dual_session_review = bool(args.get("force_dual_session_review", False))
@@ -2831,6 +2832,15 @@ repo_layout = _collect_repo_layout(workspace_root)
 build_env_hint = _collect_build_env_hint(workspace_root)
 phase_metrics: dict[str, dict] = {}
 one_shot_counters: dict[str, int] = {"calls": 0}
+run_session_ids: list[str] = []
+
+
+def _record_run_session_id(cid) -> None:
+    if not cid:
+        return
+    cid_str = str(cid).strip()
+    if cid_str and cid_str not in run_session_ids:
+        run_session_ids.append(cid_str)
 
 if state_path.exists():
     state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -2910,6 +2920,7 @@ state["context_policy"] = {
     "p2_light_work_localized_max_items": p2_light_work_localized_max_items,
     "p2_single_turn_max_bytes": p2_single_turn_max_bytes,
     "p2_single_turn_prod_max_bytes": p2_single_turn_prod_max_bytes,
+    "r2_reboot_single_turn_max_prod_bytes": r2_reboot_single_turn_max_prod_bytes,
     "recheck_standards_max_chars": recheck_standards_max_chars,
     "inline_diff_max_bytes": inline_diff_max_bytes,
     "local_gate_timeout_seconds": local_gate_timeout_seconds,
@@ -2954,6 +2965,9 @@ if (
         and _is_localized_p2_batch(selected_p2_items)
     ):
         p2_work_downgrade_reason = "localized"
+if not str(state.get("primary_implementer_model") or "").strip():
+    if (not p2_fix_mode) or bool(p2_work_downgrade_reason):
+        state["primary_implementer_model"] = str(models.get("implementer") or "Gemini Helium (High)")
 if p2_work_downgrade_reason:
     models["implementer"] = "Gemini Helium (Medium)"
     wf_models = _resolve_workflow_models(models)
@@ -3300,6 +3314,7 @@ Diff 统计：
 
         if cm_handle is not None:
             _record_session_id(state.setdefault("sessions", {}), "committer_session_id", cm_handle, multi=False)
+            _record_run_session_id(getattr(cm_handle, "conversation_id", None))
             phase_metrics["committer"] = _format_usage_metrics(
                 _read_agent_tokens(cm_handle), time.monotonic() - t_cm, model=used_commit_model
             )
@@ -3315,7 +3330,8 @@ Diff 统计：
             )
         log("[Closeout] used 0-token Conventional Commit fallback template")
 
-    commit_msg = _assemble_commit_message(commit_data, models.get("implementer", "Gemini Helium (High)"))
+    commit_ai_model = str(state.get("primary_implementer_model") or models.get("implementer") or "Gemini Helium (High)")
+    commit_msg = _assemble_commit_message(commit_data, commit_ai_model)
 
     # Detect unrelated pre-staged files BEFORE staging task_files
     rc_cached, cached_out, _ = _run_git_raw(workspace_root, ["diff", "--cached", "--name-only"])
@@ -3518,6 +3534,7 @@ try:
             scouts_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             for sh in scout_handles:
                 _record_session_id(state["sessions"], "scout_session_ids", sh, multi=True)
+                _record_run_session_id(getattr(sh, "conversation_id", None))
                 su = _read_agent_tokens(sh)
                 if su:
                     for k in scouts_usage:
@@ -3584,6 +3601,7 @@ try:
         one_shot_counters["calls"] += 1
         plan_res = await plan_handle
         _record_session_id(state["sessions"], "planner_session_id", plan_handle, multi=False)
+        _record_run_session_id(getattr(plan_handle, "conversation_id", None))
         phase_metrics["planner"] = _format_usage_metrics(
             _read_agent_tokens(plan_handle), time.monotonic() - t_plan, model=planner_exec_model
         )
@@ -3599,6 +3617,7 @@ try:
             state["model_display_names"] = models
             state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
             state["workflow_model_tiers"] = wf_models
+            state["primary_implementer_model"] = str(models.get("implementer") or "Gemini Helium (High)")
 
         # Optional L-tier lightweight pre-implementation Plan Critique
         if tier == "L" and enable_plan_critique:
@@ -3628,6 +3647,7 @@ try:
             one_shot_counters["calls"] += 1
             critique_res = await critique_handle
             _record_session_id(state["sessions"], "plan_critic_session_id", critique_handle, multi=False)
+            _record_run_session_id(getattr(critique_handle, "conversation_id", None))
             phase_metrics["plan_critic"] = _format_usage_metrics(
                 _read_agent_tokens(critique_handle), time.monotonic() - t_crit, model=critic_exec_model
             )
@@ -3753,6 +3773,7 @@ try:
             par_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             for gh in grp_handles:
                 _record_session_id(state["sessions"], "parallel_worker_session_ids", gh, multi=True)
+                _record_run_session_id(getattr(gh, "conversation_id", None))
                 gu = _read_agent_tokens(gh)
                 if gu:
                     for k in par_usage:
@@ -4045,6 +4066,7 @@ try:
                 one_shot_counters["calls"] += 1
                 surgeon_res = await surgeon_handle
                 _record_session_id(state["sessions"], "surgeon_session_ids", surgeon_handle, multi=True)
+                _record_run_session_id(getattr(surgeon_handle, "conversation_id", None))
                 phase_metrics[f"surgeon_gate_r{round_num}_{consecutive_gate_fails}"] = _format_usage_metrics(
                     _read_agent_tokens(surgeon_handle), time.monotonic() - t_sg, model=surgeon_exec_model
                 )
@@ -4401,6 +4423,35 @@ try:
 4. 返回 JSON（顶层必填 `standards` 与 `spec` 两个独立对象，分别设 `axis="standards"` 与 `axis="spec"`）。"""
 
 
+    def _build_r2_recheck_combined_tail(
+        round_num: int,
+        prev_blocking_all: list[str],
+        inc_diff: str,
+        oop_files: list[str],
+        gate_summary: str = "",
+    ) -> str:
+        oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
+        gate_block = f"- **本轮本地门禁（Round {round_num}）**: {gate_summary}\n" if gate_summary else ""
+        prev_items = "\n".join(f"  - {item}" for item in prev_blocking_all) if prev_blocking_all else "  - （无上一轮阻断项记录）"
+        return f"""---
+### 复审任务指令（单 Turn 独立双轴合并复审 · Standards 轴 + Spec 轴 · Round {round_num} · Scope Lock）
+本轮因双轴既有 Reviewer 会话均已冷过期且本轮生产净增量较小，已自动收敛为 **单会话单 Turn 双轴合并复审**。请在本回合内分别独立完成 **Standards 轴** 与 **Spec 轴** 两份核验并写入各自顶层字段（`standards` 与 `spec`），**严禁两轴互相掩盖**，严格遵守 **Scope Lock**：
+{oop_line}
+- **上一轮待核验阻断项清单（必逐条核验）**:
+{prev_items}
+{gate_block}- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
+```diff
+{inc_diff}
+```
+要求：
+1. **Standards 轴（写入 `standards`，`axis="standards"`）**：独立核验 ① 上一轮阻断项是否已彻底修复（未修复继续打回）；② 本轮修复增量是否引入新的 P0/P1 规范或逻辑回归（直读被修改函数完整上下文）。
+2. **Spec 轴（写入 `spec`，`axis="spec"`）**：独立核验 ① 上一轮阻断项与对应 `AC-*` 是否彻底达成；② 本轮修复是否破坏既有 `AC-*` 或引入范围蔓延。
+3. **Scope Lock 约束**：禁止对未改动的老代码新开主观 P1，仅围绕上一轮阻断项闭环与本轮修复引入的新回归给出证据结论。
+4. **证据门槛与返回格式约束**：两轴各自的 {_p01_object_format_note}
+{_reviewer_noise_guard}
+5. 返回 JSON（顶层必填 `standards` 与 `spec` 两个独立对象，分别设 `axis="standards"` 与 `axis="spec"`）。"""
+
+
     for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1)):
         # Save round diff patch deterministically
         diffs_dir = task_dir / "diffs"
@@ -4619,15 +4670,68 @@ try:
                 "single-session-two-turn (reuse warm session)"
             )
 
-        phase(f"4. Independent Dual-Axis Review ({review_mode} · Round {round_num})")
-        state["status"] = "REVIEWING"
-        _persist_state(workspace_root, task_id, state)
-
         # Subsequent round Axis Skip Logic: P2 first recheck ALWAYS runs both axes; later bounce-back skips passed axes
         newly_added_files = curr_changed_files - prev_changed_files
         run_standards = is_first_loop_round or (not prev_standards_passed) or bool(newly_added_files)
         run_spec = is_first_loop_round or (not prev_spec_passed) or bool(newly_added_files) or bool(oop_files)
         p2_recheck_arg = selected_p2_items if is_p2_first_recheck else None
+
+        # Optimization 2: On R2+, when dual-session-parallel has BOTH axes expired (neither warm-reusable)
+        # and the incremental production patch is small, converge to 1 single-turn combined session
+        # to avoid paying double ~38k cold-start base tax.
+        r2_converged_combined_tail: str | None = None
+        if (
+            (not is_first_loop_round)
+            and (not p2_fix_mode)
+            and review_mode == "dual-session-parallel"
+            and tier != "L"
+            and (not force_dual_session_review)
+            and r2_reboot_single_turn_max_prod_bytes > 0
+            and run_standards
+            and run_spec
+            and standards_reviewer is not None
+            and spec_reviewer is not None
+            and has_real_inc_diff
+        ):
+            probe_now_ts = time.monotonic()
+            probe_inc_tokens = _est_tokens(inc_diff)
+            std_warm_ok, _ = standards_reviewer.can_warm_reuse(probe_now_ts, probe_inc_tokens)
+            spec_warm_ok, _ = spec_reviewer.can_warm_reuse(probe_now_ts, probe_inc_tokens)
+            if (not std_warm_ok) and (not spec_warm_ok):
+                r2_inc_prod_bytes = _compute_prod_incremental_bytes(prev_patch_text, curr_patch_text)
+                if 0 < r2_inc_prod_bytes <= r2_reboot_single_turn_max_prod_bytes:
+                    cand_r2_tail = _build_r2_recheck_combined_tail(
+                        round_num,
+                        prev_blocking_all,
+                        inc_diff,
+                        oop_files,
+                    )
+                    if _est_tokens(active_cold_prefix + "\n\n" + cand_r2_tail) <= single_session_review_max_tokens:
+                        r2_conv_model = models["standards_reviewer"]
+                        review_mode = "single-session-single-turn-combined"
+                        if single_reviewer is None:
+                            single_reviewer = ManagedSession(
+                                role_base=f"Dual-Axis Reviewer ({r2_conv_model})",
+                                type_name="self",
+                                model=r2_conv_model,
+                                ttl_seconds=cache_ttl_seconds,
+                                watermark_tokens=context_watermark_tokens,
+                                display_model=r2_conv_model,
+                                ttl_tiered=cache_ttl_tiered,
+                            )
+                        reviewer_label = r2_conv_model
+                        r2_converged_combined_tail = cand_r2_tail
+                        review_routing_metrics["r2_converged_from"] = "dual-session-parallel"
+                        review_routing_metrics["mode"] = review_mode
+                        log(
+                            f"[Review Routing] R{round_num} converge dual-session-parallel -> "
+                            f"single-session-single-turn-combined (both axes expired, "
+                            f"inc_prod_bytes={r2_inc_prod_bytes}, model={r2_conv_model})"
+                        )
+
+        phase(f"4. Independent Dual-Axis Review ({review_mode} · Round {round_num})")
+        state["status"] = "REVIEWING"
+        _persist_state(workspace_root, task_id, state)
 
         if review_mode == "single-session-single-turn-combined":
             assert single_reviewer is not None
@@ -4639,6 +4743,8 @@ try:
                     oop_files,
                     selected_p2_items,
                 )
+            elif r2_converged_combined_tail is not None:
+                combined_tail = r2_converged_combined_tail
             else:
                 combined_tail = _build_r1_combined_tail(
                     round_num,
@@ -4882,6 +4988,7 @@ try:
             one_shot_counters["calls"] += 1
             s_res = await s_handle
             _record_session_id(state["sessions"], "surgeon_session_ids", s_handle, multi=True)
+            _record_run_session_id(getattr(s_handle, "conversation_id", None))
             phase_metrics[f"surgeon_p0_r{next_round}"] = _format_usage_metrics(
                 _read_agent_tokens(s_handle), time.monotonic() - t_sg2, model=surgeon_exec_model
             )
@@ -4971,6 +5078,10 @@ try:
         + (spec_reviewer.reboots if spec_reviewer else 0)
     )
 
+    # Preserve fallback model changes on normal runs without letting p2_fix_mode downgrade overwrite primary model
+    if (not p2_fix_mode) and (not closeout_only) and work_session.turns > 0 and work_session.model:
+        state["primary_implementer_model"] = work_session.model
+
     # Execute Phase 6 closeout (or pause/skip) BEFORE sampling tokens_used() so Committer tokens are included!
     if should_auto_closeout:
         impl_sum_for_commit = str(impl_res.get("summary") or (state.get("last_impl") or {}).get("summary") or "")
@@ -5007,12 +5118,15 @@ try:
     if work_session.conversation_ids:
         sessions_map["implementer_session_id"] = work_session.conversation_ids[-1]
         sessions_map["implementer_session_ids"] = list(work_session.conversation_ids)
+        for cid in work_session.conversation_ids:
+            _record_run_session_id(cid)
     rev_cids: list[str] = []
     for r_sess in (single_reviewer, standards_reviewer, spec_reviewer):
         if r_sess is not None:
             for cid in r_sess.conversation_ids:
                 if cid not in rev_cids:
                     rev_cids.append(cid)
+                _record_run_session_id(cid)
     if rev_cids:
         sessions_map["reviewer_session_ids"] = rev_cids
 
@@ -5116,7 +5230,7 @@ try:
         if wf_usage_raw
         else sum(int(b.get("eff_in") or 0) for b in by_model.values())
     )
-    all_cids = _collect_session_ids(sessions_map)
+    all_cids = list(run_session_ids)
     tx_calls = 0
     tx_cold_start_in = 0
     tx_hits = 0

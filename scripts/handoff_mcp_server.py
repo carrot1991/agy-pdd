@@ -1212,6 +1212,7 @@ def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
             "p2_light_work_localized_max_items": 4,
             "p2_single_turn_max_bytes": 30000,
             "p2_single_turn_prod_max_bytes": 18000,
+            "r2_reboot_single_turn_max_prod_bytes": 15000,
             "recheck_standards_max_chars": 4000,
             "inline_diff_max_bytes": 25000,
         },
@@ -1861,7 +1862,12 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
 
     if not commit_message:
         req_text = str(state.get("requirement") or state.get("title") or tid)
-        ai_model = (state.get("model_display_names") or {}).get("implementer") or "Gemini Helium (High)"
+        ai_model = (
+            str(state.get("primary_implementer_model") or "").strip()
+            or (state.get("model_display_names") or {}).get("implementer")
+            or (state.get("models") or {}).get("implementer")
+            or "Gemini Helium (High)"
+        )
         fb_data = _build_commit_message_fallback(req_text, task_files, tid)
         commit_message = _assemble_commit_message(fb_data, ai_model)
 

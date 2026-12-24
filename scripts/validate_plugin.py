@@ -236,6 +236,11 @@ def validate_structure() -> list[str]:
             "_dedup_p2_line_shifted",
             "_scan_diff_for_secrets",
             "严禁执行无界整文件",
+            "r2_reboot_single_turn_max_prod_bytes",
+            "_build_r2_recheck_combined_tail",
+            "primary_implementer_model",
+            "run_session_ids",
+            "_record_run_session_id",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -270,6 +275,8 @@ def validate_structure() -> list[str]:
             "p2_light_work_localized_max_items",
             "cache_ttl_tiered",
             "dual_session_raw_min_prod_patch_bytes",
+            "r2_reboot_single_turn_max_prod_bytes",
+            "primary_implementer_model",
         ):
             if mcp_tok not in mcp_src:
                 errors.append(f"handoff_mcp_server.py missing v2.1.3 token: {mcp_tok}")
@@ -5766,13 +5773,13 @@ def run_workflow_v218_cache_routing_dedup_secret_tests() -> None:
     _deterministic_gatekeeper_merge = ns["_deterministic_gatekeeper_merge"]
     _dedup_p2_line_shifted = ns["_dedup_p2_line_shifted"]
 
-    # 20a (AC-1 & AC-2): ManagedSession turn_t0 prefix_age + tiered TTL + overrides + fallback refresh
+    # 20a (AC-1 & AC-2): ManagedSession idle TTL + tiered TTL + overrides + fallback refresh
     sess = ManagedSession("Work Agent", "self", "Gemini Helium (High)", ttl_seconds=270, watermark_tokens=140_000)
     sess.handle = object()
-    assert sess.effective_ttl_seconds(79_999) == 150
-    assert sess.effective_ttl_seconds(80_000) == 90
-    assert sess.effective_ttl_seconds(119_999) == 90
-    assert sess.effective_ttl_seconds(120_000) == 60
+    assert sess.effective_ttl_seconds(79_999) == 240
+    assert sess.effective_ttl_seconds(80_000) == 210
+    assert sess.effective_ttl_seconds(119_999) == 210
+    assert sess.effective_ttl_seconds(120_000) == 150
     sess_low = ManagedSession("W", "self", "Gemini Helium (High)", ttl_seconds=40, watermark_tokens=140_000)
     assert sess_low.effective_ttl_seconds(10_000) == 40
     assert sess_low.effective_ttl_seconds(150_000) == 40
@@ -5785,26 +5792,27 @@ def run_workflow_v218_cache_routing_dedup_secret_tests() -> None:
     assert sess_custom.effective_ttl_seconds(49_999) == 180
     assert sess_custom.effective_ttl_seconds(50_000) == 75
 
-    # Previous turn took 95s, idle only 5s -> prefix_age=100s >= eff_ttl=90s (ctx=90k)
+    # Previous turn took 216s, idle only 62s -> prefix_age=278s >= 210s, BUT idle=62s < eff_ttl=210s -> warm_reuse!
     sess.est_tokens = 90_000
     sess.last_turn_start_ts = 100.0
-    sess.last_active_ts = 195.0
-    ok, reason = sess.can_warm_reuse(200.0, 1_000)
-    assert ok is False and reason.startswith("ttl_expired("), reason
-    assert "prefix_age=100s" in reason and "idle=5s" in reason and "eff_ttl=90s" in reason, reason
+    sess.last_active_ts = 316.0
+    ok_long_turn, reason_long = sess.can_warm_reuse(378.0, 1_000)
+    assert ok_long_turn is True and reason_long.startswith("warm_reuse("), reason_long
+    assert "idle=62s" in reason_long and "prefix_age=278s" in reason_long and "eff_ttl=210s" in reason_long, reason_long
 
-    # Warm reuse includes prefix_age / idle / eff_ttl
-    sess.est_tokens = 50_000
-    ok_warm, reason_warm = sess.can_warm_reuse(200.0, 1_000)
-    assert ok_warm is True and reason_warm.startswith("warm_reuse("), reason_warm
-    assert "prefix_age=100s" in reason_warm and "idle=5s" in reason_warm and "eff_ttl=150s" in reason_warm, reason_warm
+    # Idle reaches eff_ttl=210s -> triggers ttl_expired
+    sess.last_turn_start_ts = 100.0
+    sess.last_active_ts = 168.0
+    ok_exp, reason_exp = sess.can_warm_reuse(378.0, 1_000)
+    assert ok_exp is False and reason_exp.startswith("ttl_expired("), reason_exp
+    assert "idle=210s>=210s" in reason_exp and "prefix_age=278s" in reason_exp and "eff_ttl=210s" in reason_exp, reason_exp
 
     # Smooth fallback to idle when last_turn_start_ts == 0.0
     sess.last_turn_start_ts = 0.0
     sess.last_active_ts = 195.0
     sess.est_tokens = 90_000
     ok_fb, reason_fb = sess.can_warm_reuse(200.0, 1_000)
-    assert ok_fb is True and "prefix_age=5s" in reason_fb and "idle=5s" in reason_fb and "eff_ttl=90s" in reason_fb, reason_fb
+    assert ok_fb is True and "idle=5s" in reason_fb and "prefix_age=5s" in reason_fb and "eff_ttl=210s" in reason_fb, reason_fb
 
     # Verify run_turn records turn_t0 before handle() and refreshes turn_t0 on fallback retry
     fake_clock = [10.0]
@@ -6136,6 +6144,295 @@ def run_workflow_v218_cache_routing_dedup_secret_tests() -> None:
         assert tok in proto_md, ("handoff-protocol.md", tok)
 
 
+def run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests() -> None:
+    """Scenario 21: AC-1~AC-5 covering idle TTL sliding window, R2+ dual-session expired small-inc convergence,
+    primary_implementer_model AI-Model trailer preservation across P2 downgrade, and run_session_ids obs isolation."""
+    import os
+    import time as _time
+
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_v219_s21", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    def _setup_s21_repo(ws: Path, tid: str, tier: str = "M", extra_files: dict[str, str] | None = None) -> Path:
+        _init_temp_git_repo(ws)
+        for rel, content in (extra_files or {}).items():
+            fp = ws / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        if extra_files:
+            subprocess.run(["git", "add", "."], cwd=ws, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "seed"], cwd=ws, check=True, capture_output=True)
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "S21 test",
+                "requirement": "S21 task",
+                "tier": tier,
+                "profile": "balanced",
+                "status": "READY_FOR_IMPL",
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: ok\n", encoding="utf-8")
+        (ws / ".handoff" / ".active-workflow.json").write_text(
+            json.dumps({"task_id": tid, "state_path": str(tdir / "state.json")}),
+            encoding="utf-8",
+        )
+        return tdir
+
+    def _write_tx(app_dir: Path, cid: str, rows: list[tuple[int, int]]) -> None:
+        p = app_dir / "brain" / cid / ".system_generated" / "logs"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "transcript.jsonl").write_text(
+            "\n".join(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": i, "cache_read_tokens": c}) for i, c in rows) + "\n",
+            encoding="utf-8",
+        )
+
+    big_prod_lines = ["BIG = [\n" + ("    's21_big_prod_row_padding_value_over_45kb',\n" * 1100) + "]\n"]
+
+    # 21a (AC-2): R2 dual-session-parallel both axes expired + small prod incremental diff -> converge to 1 combined session;
+    # R3 bounce-back smoothly transitions to single-session-two-turn reusing warm single_reviewer.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261224-s21-r2-converge"
+        tdir = _setup_s21_repo(ws, tid, tier="M", extra_files={"big_prod.py": "SEED = 0\n"})
+
+        fake_now = [1000.0]
+        orig_mono = _time.monotonic
+        _time.monotonic = lambda: fake_now[0]
+        rev_spawns: list[tuple[str, str]] = []
+        combined_prompts: list[str] = []
+        seq = [0]
+        work_turns = [0]
+
+        class ConvergeAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                seq[0] += 1
+                self.role = role
+                self.model = model
+                self.conversation_id = f"s21c-{seq[0]}"
+                if "Reviewer" in role:
+                    rev_spawns.append((role, str(model)))
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        work_turns[0] += 1
+                        if work_turns[0] == 2:
+                            # Small incremental prod fix (~40B) + jump clock > 240s so BOTH R1 dual reviewers expire
+                            (ws / "big_prod.py").write_text(big_prod_lines[0] + "PATCH_R2 = 1\n", encoding="utf-8")
+                            fake_now[0] += 300.0
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "r2", "summary": "r2 small fix"}
+                        if work_turns[0] == 3:
+                            (ws / "big_prod.py").write_text(big_prod_lines[0] + "PATCH_R2 = 1\nPATCH_R3 = 2\n", encoding="utf-8")
+                            return {"round": 3, "tests_passed": True, "impl_markdown": "r3", "summary": "r3 fix"}
+                        (ws / "big_prod.py").write_text(big_prod_lines[0], encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1 impl"}
+                    if "单 Turn 独立双轴合并复审" in prompt:
+                        combined_prompts.append(prompt)
+                        assert "Scope Lock" in prompt and "上一轮待核验阻断项清单" in prompt
+                        return {
+                            "standards": {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": [{"location": "big_prod.py:1103", "title": "s21 r2 std", "evidence": "e", "fix_criteria": "f"}], "p2_issues": [], "markdown_report": "r2 std", "summary": "p1"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r2 spec", "summary": "ok"},
+                        }
+                    if "Standards" in self.role or ("Standards" in prompt and "Spec" not in self.role):
+                        if "第 1 轮" in prompt:
+                            return {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": [{"location": "big_prod.py:1", "title": "r1 std", "evidence": "e", "fix_criteria": "f"}], "p2_issues": [], "markdown_report": "r1 std", "summary": "p1"}
+                        return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r3 std", "summary": "ok"}
+                    if "第 1 轮" in prompt:
+                        return {"axis": "spec", "passed": False, "p0_issues": [], "p1_issues": [{"location": "big_prod.py:2", "title": "r1 spec", "evidence": "e", "fix_criteria": "f"}], "p2_issues": [], "markdown_report": "r1 spec", "summary": "p1"}
+                    return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r3 spec", "summary": "ok"}
+
+                return _turn()
+
+        try:
+            _, logs_conv = _exec_workflow(
+                {"task_id": tid, "skip_plan": True, "max_rounds": 3, "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                ws, ConvergeAgent,
+            )
+        finally:
+            _time.monotonic = orig_mono
+        st_conv = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert any("R2 converge dual-session-parallel -> single-session-single-turn-combined" in l for l in logs_conv), logs_conv
+        assert any("R3 transition single-session-single-turn-combined -> single-session-two-turn" in l for l in logs_conv), logs_conv
+        assert len(combined_prompts) == 1
+        assert len(rev_spawns) == 3, rev_spawns  # R1 std + R1 spec + R2 single combined (reused in R3!)
+        assert rev_spawns[2][1] == "Gemini Neon (High)"
+        assert st_conv["metrics"]["review_routing"]["r2_converged_from"] == "dual-session-parallel"
+        for pk in ("standards_reviewer", "spec_reviewer", "reviewer"):
+            assert pk in st_conv["metrics"]["phases"], st_conv["metrics"]["phases"]
+        assert len(st_conv["sessions"]["reviewer_session_ids"]) == 3
+
+    # 21b (AC-2 negative): no convergence when (i) one axis warm, (ii) single axis skip, (iii) large inc_prod_bytes, (iv) Tier L, (v) force_dual
+    for neg_case in ("one_warm", "one_axis_pass", "large_inc", "tier_l", "force_dual"):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            tid = f"20261224-s21-neg-{neg_case}"
+            tdir = _setup_s21_repo(ws, tid, tier=("L" if neg_case == "tier_l" else "M"), extra_files={"big_prod.py": "SEED = 0\n"})
+            fake_now = [1000.0]
+            orig_mono = _time.monotonic
+            _time.monotonic = lambda: fake_now[0]
+            neg_work_turns = [0]
+
+            class NegAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            neg_work_turns[0] += 1
+                            if neg_work_turns[0] == 2:
+                                extra = ("BIG_INC = [\n" + ("    'x' * 40,\n" * 1200) + "]\n") if neg_case == "large_inc" else "SMALL = 1\n"
+                                (ws / "big_prod.py").write_text(big_prod_lines[0] + extra, encoding="utf-8")
+                                if neg_case != "one_warm":
+                                    fake_now[0] += 300.0
+                                return {"round": 2, "tests_passed": True, "impl_markdown": "r2", "summary": "r2"}
+                            (ws / "big_prod.py").write_text(big_prod_lines[0], encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1"}
+                        if "Standards" in self.role:
+                            if "第 1 轮" in prompt:
+                                return {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": [{"location": "big_prod.py:1", "title": "std p1", "evidence": "e", "fix_criteria": "f"}], "p2_issues": [], "markdown_report": "r1", "summary": "p1"}
+                            return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r2", "summary": "ok"}
+                        if "第 1 轮" in prompt:
+                            if neg_case == "one_axis_pass":
+                                return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r1", "summary": "ok"}
+                            if neg_case == "one_warm":
+                                # Stagger completion so Standards (finished earlier at 1000.0) expires while Spec stays warm
+                                fake_now[0] += 260.0
+                            return {"axis": "spec", "passed": False, "p0_issues": [], "p1_issues": [{"location": "big_prod.py:2", "title": "spec p1", "evidence": "e", "fix_criteria": "f"}], "p2_issues": [], "markdown_report": "r1", "summary": "p1"}
+                        return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r2", "summary": "ok"}
+
+                    return _turn()
+
+            try:
+                _, logs_neg = _exec_workflow(
+                    {
+                        "task_id": tid,
+                        "skip_plan": True,
+                        "max_rounds": 2,
+                        "run_local_gate": False,
+                        "force_dual_session_review": (neg_case == "force_dual"),
+                        "auto_commit": False,
+                        "auto_push": False,
+                        "auto_cleanup": False,
+                    },
+                    ws, NegAgent,
+                )
+            finally:
+                _time.monotonic = orig_mono
+            assert not any("R2 converge dual-session-parallel ->" in l for l in logs_neg), (neg_case, logs_neg)
+            if neg_case == "one_warm":
+                assert any("Standards Reviewer" in l and "ttl_expired(" in l for l in logs_neg), logs_neg
+                assert any("Spec Reviewer" in l and "warm_reuse(" in l for l in logs_neg), logs_neg
+
+    # 21c & 21d (AC-3 & AC-4): AI-Model preserves primary_implementer_model across P2 downgrade + run_session_ids obs isolation
+    with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as app_tmp:
+        ws, app_dir = Path(ws_tmp), Path(app_tmp)
+        tid = "20261224-s21-p2-bugs"
+        tdir = _setup_s21_repo(ws, tid, tier="M", extra_files={"app.py": "x = 0\n"})
+        old_env = os.environ.get("AGY_APP_DATA_DIR")
+        os.environ["AGY_APP_DATA_DIR"] = str(app_dir)
+        try:
+            # Seed R1 history transcripts with huge counts to prove obs isolation
+            _write_tx(app_dir, "hist-plan", [(90000, 0)] * 20)
+            _write_tx(app_dir, "hist-w1", [(40000, 0)] * 10)
+            _write_tx(app_dir, "hist-r1", [(30000, 0)] * 10)
+            _write_tx(app_dir, "p2-w1", [(4000, 0), (1000, 4000)])
+            _write_tx(app_dir, "p2-r1", [(3000, 0)])
+
+            class R1PauseAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = "hist-w1" if "Work" in role else "hist-r1"
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            assert self.model == "Gemini Helium (High)"
+                            (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1", "suggested_commit": {"commit_type": "feat", "scope": "核心", "subject": "完成主功能"}}
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["app.py:1 — 补充注释"], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    return _turn()
+
+            _exec_workflow({"task_id": tid, "skip_plan": True, "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, R1PauseAgent)
+            st_r1 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            assert st_r1["primary_implementer_model"] == "Gemini Helium (High)"
+            # Inject historical planner_session_id as if Phase 1 had run in an earlier execution
+            st_r1["sessions"]["planner_session_id"] = "hist-plan"
+            (tdir / "state.json").write_text(json.dumps(st_r1, ensure_ascii=False), encoding="utf-8")
+
+            p2_work_models: list[str] = []
+
+            class P2FixBugsAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = "p2-w1" if "Work" in role else "p2-r1"
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            p2_work_models.append(str(self.model))
+                            (ws / "app.py").write_text("# comment\nx = 1\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "p2", "summary": "p2"}
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    return _turn()
+
+            _, logs_p2 = _exec_workflow(
+                {"task_id": tid, "p2_fix_all": True, "run_local_gate": False, "auto_commit": True, "auto_push": False, "auto_cleanup": False},
+                ws, P2FixBugsAgent,
+            )
+            st_p2 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            assert p2_work_models == ["Gemini Helium (Medium)"], p2_work_models
+            assert st_p2["p2_work_downgraded"] is True
+            assert st_p2["primary_implementer_model"] == "Gemini Helium (High)"
+            # Commit message AI-Model must preserve primary_implementer_model (High), NOT Medium!
+            commit_msg = subprocess.run(["git", "log", "-1", "--format=%B"], cwd=ws, check=True, capture_output=True, text=True).stdout
+            assert "AI-Model: Gemini Helium (High)" in commit_msg, commit_msg
+            assert "AI-Model: Gemini Helium (Medium)" not in commit_msg, commit_msg
+            # obs must ONLY count p2-w1 (2 calls, cold=4000) + p2-r1 (1 call, cold=3000) = 3 calls, 7000 cold_start_in!
+            assert st_p2["metrics"]["calls"] == 3 and st_p2["metrics"]["calls_source"] == "transcript", st_p2["metrics"]
+            assert st_p2["metrics"]["cold_start_in"] == 7000, st_p2["metrics"]
+            fin_p2 = [l for l in logs_p2 if l.startswith("FINAL_SUMMARY:")][0]
+            assert "obs(calls=3, cold_start_in=7000," in fin_p2, fin_p2
+
+            # Direct MCP tool_finalize_workflow also prioritizes primary_implementer_model
+            (ws / "app.py").write_text("# comment 2\nx = 2\n", encoding="utf-8")
+            st_p2["status"] = "APPROVED"
+            st_p2["model_display_names"]["implementer"] = "Gemini Helium (Medium)"
+            st_p2["primary_implementer_model"] = "Gemini Helium (High)"
+            (tdir / "state.json").write_text(json.dumps(st_p2, ensure_ascii=False), encoding="utf-8")
+            fin_res = mcp_mod.tool_finalize_workflow({"workspace_path": str(ws), "task_id": tid, "auto_commit": True, "auto_push": False, "auto_cleanup": False})
+            assert fin_res["committed"] is True
+            assert "AI-Model: Gemini Helium (High)" in fin_res["commit_message"], fin_res["commit_message"]
+        finally:
+            if old_env is None:
+                os.environ.pop("AGY_APP_DATA_DIR", None)
+            else:
+                os.environ["AGY_APP_DATA_DIR"] = old_env
+
+    # 21e (AC-5): Doc parity check for new TTL tiers, R2 convergence, primary_implementer_model & run_session_ids
+    skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
+    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md)):
+        for tok in ("240s", "210s", "150s", "r2_reboot_single_turn_max_prod_bytes", "primary_implementer_model", "run_session_ids"):
+            assert tok in txt, (label, tok)
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -6201,6 +6498,9 @@ def main() -> None:
 
     run_workflow_v218_cache_routing_dedup_secret_tests()
     print("20. Workflow E2E (turn_t0 tiered TTL, Tier M 45KB/120KB/15KB routing & inline read guard, cross-round P2 line-shift dedup, per-file secret test fixture downgrade): PASS")
+
+    run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests()
+    print("21. Workflow E2E (idle TTL 240/210/150, R2+ dual-session expired small-inc convergence, primary_implementer_model AI-Model preservation, run_session_ids obs isolation): PASS")
 
 
 if __name__ == "__main__":

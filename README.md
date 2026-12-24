@@ -175,12 +175,16 @@ python3 scripts/release.py check
 | | `context_watermark_tokens` | `140000` | 持久会话常规活跃上下文水位阈值（优先读取本地 `transcript.jsonl`） |
 | | `local_gate_fix_watermark_tokens` | `135000` | Phase 3.5 `LocalGateFix` 水位阈值（避开 `>150k` 缓存驱逐悬崖，不被 `140k` 覆盖） |
 | | `same_round_turn2_watermark_tokens` | `180000` | 单会话同轮 Turn 2 水位豁免阈值（跨轮仍按 `140000` 约束） |
-| | `dual_session_patch_bytes` | `35000` | 原始 `patch_bytes` 超阈值时 R1 自动分流双会话并行评审 |
+| | `dual_session_patch_bytes` | `35000` | **生产代码补丁** `prod_patch_bytes` 超阈值时自动分流双会话并行评审（排除测试与纯文档） |
+| | `dual_session_raw_patch_bytes` | `80000` | 总原始补丁 `patch_bytes`（含测试与文档）的高水位兜底分流阈值（`<= 0` 关闭） |
 | | `dual_session_min_files` | `6` | 非 `p2_fix_mode` 首轮**生产文件**数达阈值且生产补丁 `>= dual_session_min_files_prod_patch_bytes` 时自动分流双会话（排除测试与纯文档） |
 | | `dual_session_min_files_prod_patch_bytes` | `20000` | 非 `p2_fix_mode` 首轮多生产文件分流的生产补丁字节阈值 |
 | | `r1_single_turn_max_bytes` | `15000` | Tier S 首轮 `0 < patch <= 15KB` 且 `prod_files <= r1_single_turn_max_prod_files` 时走单 Turn 独立双轴合并（`<= 0` 关闭） |
-| | `r1_single_turn_max_prod_files` | `3` | Tier S R1 单 Turn 合并的最大生产文件数阈值 |
-| | `p2_light_work_max_items` | `2` | 轻量 `p2_fix_mode` 续跑（选修 `<= 2` 项、非 `quality`、无显式覆盖）自动降档 `Helium Medium` 锁模（`<= 0` 关闭） |
+| | `r1_single_turn_max_prod_files` | `3` | Tier S / Tier M 轻生产改动 R1 单 Turn 合并的最大生产文件数阈值 |
+| | `r1_tier_m_single_turn_max_prod_bytes` | `20000` | Tier M（非 `quality`）首轮 `prod_patch_bytes <= 20KB`、`prod_files <= 3` 且载荷 `<= 25k` 时走单 Turn 独立双轴合并（R2+ 平滑回退双 Turn，`<= 0` 关闭） |
+| | `r1_tier_m_single_turn_max_payload_tokens` | `25000` | Tier M R1 单 Turn 合并的最大载荷估算 token 阈值 |
+| | `p2_light_work_max_items` | `2` | 轻量 `p2_fix_mode` 续跑（选修 `<= 2` 项、非 `quality`、无显式覆盖）自动降档 `Helium Medium` 锁模（`<= 0` 关闭全部 P2 降档） |
+| | `p2_light_work_localized_max_items` | `4` | `3–4` 项单点微调 P2（精确行号、`<=30` 行跨度、生产文件 `<=3`、无重构/并发高危词）自动降档 `Helium Medium` 上限 |
 | | `recheck_standards_max_chars` | `4000` | 复审轻量化与 `p2_fix_mode` 冷启动前缀的紧凑规范摘要字符预算（低预算按文件配额裁剪，低优文档单行索引） |
 | **P2 与收尾** | `p2_fix_all` / `p2_fix_items` | `False` / `[]` | P2 顺手修复续跑闭环（支持 1-based 序号、`P2-N` 与文本匹配） |
 | | `p2_reviewer_model` | `""` | 可选覆盖 P2 复审 `p2_reviewer` 独立降档模型（默认按矩阵路由） |

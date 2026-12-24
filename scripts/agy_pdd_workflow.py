@@ -1921,6 +1921,41 @@ def _parse_issue_location(text: str) -> tuple[str, int, int] | None:
     return None
 
 
+_P2_HEAVY_KEYWORDS_RE = re.compile(
+    r"(?:重构|refactor(?:ing)?|架构|architecture|拆分模块|跨模块|重写|rewrite|"
+    r"并发|concurren(?:cy|t)|死锁|竞态|race\s*condition|分布式锁|迁移|migration|"
+    r"schema\s*变更|数据库变更|事务|transaction|状态机|state\s*machine)",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_localized_p2_batch(
+    items: list[str],
+    max_span_lines: int = 30,
+    max_distinct_files: int = 4,
+    max_prod_files: int = 3,
+) -> bool:
+    """Return True when all P2 items are tight, localized, single-point edits without heavy refactors."""
+    if not items:
+        return False
+    files: set[str] = set()
+    prod_files: set[str] = set()
+    for raw in items:
+        text = str(raw or "").strip()
+        if not text or _P2_HEAVY_KEYWORDS_RE.search(text):
+            return False
+        loc = _parse_issue_location(text)
+        if not loc:
+            return False
+        norm_p, start_l, end_l = loc
+        if (end_l - start_l) > max_span_lines:
+            return False
+        files.add(norm_p)
+        if _is_prod_code_path(norm_p):
+            prod_files.add(norm_p)
+    return len(files) <= max_distinct_files and len(prod_files) <= max_prod_files
+
+
 def _extract_issue_tokens(text: str, norm_path: str = "") -> tuple[set[str], set[str]]:
     body = _strip_issue_axis_prefix(text)
     # Remove matched location token so matching ignores identical filenames/line numbers
@@ -2525,11 +2560,15 @@ local_gate_fix_watermark_tokens = int(args.get("local_gate_fix_watermark_tokens"
 same_round_turn2_watermark_tokens = int(args.get("same_round_turn2_watermark_tokens", 180_000))
 single_session_review_max_tokens = int(args.get("single_session_review_max_tokens", 35_000))
 dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 35_000))
+dual_session_raw_patch_bytes = int(args.get("dual_session_raw_patch_bytes", 80_000))
 dual_session_min_files = int(args.get("dual_session_min_files", 6))
 dual_session_min_files_prod_patch_bytes = int(args.get("dual_session_min_files_prod_patch_bytes", 20_000))
 r1_single_turn_max_bytes = int(args.get("r1_single_turn_max_bytes", 15_000))
 r1_single_turn_max_prod_files = int(args.get("r1_single_turn_max_prod_files", 3))
+r1_tier_m_single_turn_max_prod_bytes = int(args.get("r1_tier_m_single_turn_max_prod_bytes", 20_000))
+r1_tier_m_single_turn_max_payload_tokens = int(args.get("r1_tier_m_single_turn_max_payload_tokens", 25_000))
 p2_light_work_max_items = int(args.get("p2_light_work_max_items", 2))
+p2_light_work_localized_max_items = int(args.get("p2_light_work_localized_max_items", 4))
 p2_single_turn_max_bytes = int(args.get("p2_single_turn_max_bytes", 30_000))
 p2_single_turn_prod_max_bytes = int(args.get("p2_single_turn_prod_max_bytes", 18_000))
 recheck_standards_max_chars = int(args.get("recheck_standards_max_chars", 4000))
@@ -2671,11 +2710,15 @@ state["context_policy"] = {
     "same_round_turn2_watermark_tokens": same_round_turn2_watermark_tokens,
     "single_session_review_max_tokens": single_session_review_max_tokens,
     "dual_session_patch_bytes": dual_session_patch_bytes,
+    "dual_session_raw_patch_bytes": dual_session_raw_patch_bytes,
     "dual_session_min_files": dual_session_min_files,
     "dual_session_min_files_prod_patch_bytes": dual_session_min_files_prod_patch_bytes,
     "r1_single_turn_max_bytes": r1_single_turn_max_bytes,
     "r1_single_turn_max_prod_files": r1_single_turn_max_prod_files,
+    "r1_tier_m_single_turn_max_prod_bytes": r1_tier_m_single_turn_max_prod_bytes,
+    "r1_tier_m_single_turn_max_payload_tokens": r1_tier_m_single_turn_max_payload_tokens,
     "p2_light_work_max_items": p2_light_work_max_items,
+    "p2_light_work_localized_max_items": p2_light_work_localized_max_items,
     "p2_single_turn_max_bytes": p2_single_turn_max_bytes,
     "p2_single_turn_prod_max_bytes": p2_single_turn_prod_max_bytes,
     "recheck_standards_max_chars": recheck_standards_max_chars,
@@ -2706,14 +2749,23 @@ if p2_fix_mode:
     selected_p2_items = _resolve_selected_p2_issues(avail_p2, p2_fix_all, p2_fix_items)
 
 p2_work_downgraded = False
+p2_work_downgrade_reason = ""
 if (
     p2_fix_mode
     and p2_light_work_max_items > 0
-    and len(selected_p2_items) <= p2_light_work_max_items
     and profile != "quality"
     and (not bool(_extract_model_overrides(args).get("implementer")))
     and models.get("implementer") == "Gemini Helium (High)"
 ):
+    if len(selected_p2_items) <= p2_light_work_max_items:
+        p2_work_downgrade_reason = "count"
+    elif (
+        p2_light_work_localized_max_items > p2_light_work_max_items
+        and len(selected_p2_items) <= p2_light_work_localized_max_items
+        and _is_localized_p2_batch(selected_p2_items)
+    ):
+        p2_work_downgrade_reason = "localized"
+if p2_work_downgrade_reason:
     models["implementer"] = "Gemini Helium (Medium)"
     wf_models = _resolve_workflow_models(models)
     state["model_display_names"] = models
@@ -2721,11 +2773,13 @@ if (
     state["workflow_model_tiers"] = wf_models
     p2_work_downgraded = True
     log(
-        f"[P2 Work Downgrade] p2_work_downgraded=True selected_count={len(selected_p2_items)} "
-        f"(max={p2_light_work_max_items}) profile={profile} "
+        f"[P2 Work Downgrade] p2_work_downgraded=True reason={p2_work_downgrade_reason} "
+        f"selected_count={len(selected_p2_items)} "
+        f"(max={p2_light_work_max_items}, localized_max={p2_light_work_localized_max_items}) profile={profile} "
         f"implementer: Gemini Helium (High) -> Gemini Helium (Medium)"
     )
 state["p2_work_downgraded"] = p2_work_downgraded
+state["p2_work_downgrade_reason"] = p2_work_downgrade_reason
 
 log(
     f"[Pre-Flight] task_id={task_id} tier={tier} profile={profile} policy={blocking_policy} "
@@ -2837,7 +2891,10 @@ AXIS_REVIEW_SCHEMA = {
         "p0_issues": {"type": "array", "items": ISSUE_ITEM_SCHEMA},
         "p1_issues": {"type": "array", "items": ISSUE_ITEM_SCHEMA},
         "p2_issues": {"type": "array", "items": {"type": "string"}},
-        "markdown_report": {"type": "string"},
+        "markdown_report": {
+            "type": "string",
+            "description": "Concise, high-signal Markdown review summary; do not quote long diffs, narrate passing files line-by-line, or duplicate p0/p1/p2 arrays verbatim.",
+        },
         "summary": {"type": "string"},
     },
 }
@@ -3913,7 +3970,10 @@ try:
         "请将所有必需的只读源码核验（`read_file`/`read_slices`/`quick_outline`）**合并在单轮内并行批量发出，严禁多轮单工具串行**，"
         "将 R1 评审耗时压至 `<200s` 以保全 Work Agent `270s` TTL；\n"
         "- **复用本地门禁结果**：上方已提供 Phase 3.5 本地门禁已通过的命令、耗时与日志路径，"
-        "**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（必要时仅查日志或跑最小定向单点验证）。"
+        "**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（必要时仅查日志或跑最小定向单点验证）；\n"
+        "- **高信噪比输出收敛（压降高价输出 Token）**：`markdown_report` 保持紧凑结论导向"
+        "（无阻断通过项仅用 1 行摘要或简表收口），**严禁逐文件/逐行复述已通过代码、严禁大段抄录原 Diff/源码块**，"
+        "也勿将 `p0_issues`/`p1_issues`/`p2_issues` 全文在 `markdown_report` 中重复展开两遍。"
     )
 
     _p2_string_format_note = (
@@ -4139,7 +4199,7 @@ try:
         oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
         return f"""---
 ### 评审任务指令（单 Turn 独立双轴合并评审 · Standards 轴 + Spec 轴 · Round {round_num}）
-本轮为 **Tier S 轻载荷首轮单 Turn 双轴合并评审**，请在本回合内分别独立完成 **Standards 轴** 与 **Spec 轴** 两份核验并写入各自顶层字段（`standards` 与 `spec`），**严禁两轴互相掩盖**：
+本轮为 **Tier {tier} 轻载荷首轮单 Turn 双轴合并评审**，请在本回合内分别独立完成 **Standards 轴** 与 **Spec 轴** 两份核验并写入各自顶层字段（`standards` 与 `spec`），**严禁两轴互相掩盖**：
 {oop_line}
 要求：
 1. **Standards 轴（写入 `standards`，`axis="standards"`）**：重点排查违反仓库文档规范、逻辑 Bug、安全漏洞、数据损坏、并发竞态、破坏性接口变更及下述启发式基线（跳过已由 linter/formatter 强制检查的纯格式项）：
@@ -4247,16 +4307,37 @@ try:
                 and has_real_inc_diff
                 and p2_combined_size_ok
             )
-            use_r1_single_turn_combined = (
-                (not p2_fix_mode)
-                and is_first_loop_round
-                and (not force_dual_session_review)
-                and tier == "S"
+            raw_patch_exceeds_cap = (
+                dual_session_raw_patch_bytes > 0
+                and routing_patch_bytes > dual_session_raw_patch_bytes
+            )
+            prod_patch_exceeds_dual = (
+                dual_session_patch_bytes > 0
+                and prod_patch_bytes > dual_session_patch_bytes
+            )
+            use_r1_tier_s_single_turn_combined = (
+                tier == "S"
                 and r1_single_turn_max_bytes > 0
                 and 0 < routing_patch_bytes <= r1_single_turn_max_bytes
                 and prod_changed_file_count <= r1_single_turn_max_prod_files
                 and payload_tokens <= single_session_review_max_tokens
+            )
+            use_r1_tier_m_single_turn_combined = (
+                tier == "M"
+                and profile != "quality"
+                and r1_tier_m_single_turn_max_prod_bytes > 0
+                and routing_patch_bytes > 0
+                and (not raw_patch_exceeds_cap)
+                and prod_patch_bytes <= r1_tier_m_single_turn_max_prod_bytes
+                and prod_changed_file_count <= r1_single_turn_max_prod_files
+                and payload_tokens <= min(r1_tier_m_single_turn_max_payload_tokens, single_session_review_max_tokens)
+            )
+            use_r1_single_turn_combined = (
+                (not p2_fix_mode)
+                and is_first_loop_round
+                and (not force_dual_session_review)
                 and (not multi_file_dual)
+                and (use_r1_tier_s_single_turn_combined or use_r1_tier_m_single_turn_combined)
             )
             use_single_turn_combined = use_p2_single_turn_combined or use_r1_single_turn_combined
             use_dual_sessions = (
@@ -4265,7 +4346,8 @@ try:
                     force_dual_session_review
                     or tier == "L"
                     or payload_tokens > single_session_review_max_tokens
-                    or routing_patch_bytes > dual_session_patch_bytes
+                    or prod_patch_exceeds_dual
+                    or raw_patch_exceeds_cap
                     or multi_file_dual
                 )
             )
@@ -4319,11 +4401,13 @@ try:
             }
             log(
                 f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) "
-                f"patch_bytes={routing_patch_bytes} (threshold={dual_session_patch_bytes}) "
+                f"patch_bytes={routing_patch_bytes} (raw_threshold={dual_session_raw_patch_bytes}) "
                 f"files={changed_file_count} (min_files={dual_session_min_files}) "
                 f"prod_files={prod_changed_file_count} prod_patch_bytes={prod_patch_bytes} "
-                f"(min_prod_patch={dual_session_min_files_prod_patch_bytes}) "
+                f"(threshold={dual_session_patch_bytes}, min_prod_patch={dual_session_min_files_prod_patch_bytes}) "
                 f"r1_single_turn_max_bytes={r1_single_turn_max_bytes} "
+                f"r1_tier_m_single_turn_max_prod_bytes={r1_tier_m_single_turn_max_prod_bytes} "
+                f"r1_tier_m_single_turn_max_payload_tokens={r1_tier_m_single_turn_max_payload_tokens} "
                 f"p2_single_turn_max_bytes={p2_single_turn_max_bytes} "
                 f"p2_single_turn_prod_max_bytes={p2_single_turn_prod_max_bytes} "
                 f"inc_prod_bytes={inc_prod_bytes} "

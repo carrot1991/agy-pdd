@@ -40,7 +40,7 @@ inheritCustomizations: true
    - **定向读取防窗口膨胀**：优先基于内联 Diff；探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再执行有界 `read_file(StartLine, EndLine)` 仅读取变更涉及的完整函数体/类上下文，**严禁对大文件（>800 行）逐段整文件通读**；
    - **复用 Phase 3.5 本地门禁结果**：Prompt 已提供 Phase 3.5 本地门禁已通过的命令、耗时与日志路径，**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（必要时仅查对应 log 文件或跑最小定向单点验证）。
 3. **双轴独立、互不掩盖**：
-   - **Standards 轴（代码规范与工程质量）**：对照仓库规范文档、正确性/安全/并发底线及 Fowler Code Smells 启发式基线（跳过已由工具强制检查的纯格式问题）；**严禁重复执行 `git status`、`git branch`、`git log`、`ls` 或已通过门禁命令**，将所有必需的只读源码核验**合并在单轮内并行批量发出**，目标耗时 `<200s` 以保全 Work Agent `270s` TTL。
+   - **Standards 轴（代码规范与工程质量）**：对照仓库规范文档、正确性/安全/并发底线及 Fowler Code Smells 启发式基线（跳过已由工具强制检查的纯格式问题）；**严禁重复执行 `git status`、`git branch`、`git log`、`ls` 或已通过门禁命令**，将所有必需的只读源码核验**合并在单轮内并行批量发出**，目标耗时 `<200s` 以保全 Work Agent `270s` TTL；**高信噪比输出收敛**：`markdown_report` 保持紧凑结论导向（无阻断项仅 1 行摘要或简表），严禁逐文件复述已通过代码、大段抄录原 Diff 或将 `p0_issues`/`p1_issues`/`p2_issues` 重复展开两遍。
    - **Spec 轴（需求与规划规格对齐）**：逐条核对 `01-plan-handoff.md` 与 `AC-*`（查缺失/部分实现、越界范围蔓延、行为/边界偏差及复审修复验证）。
 4. **证据门槛（强制）**：
    - 每条 **P0 / P1** 必须提供精确 `location`（`file:line`）、`title`、**`evidence`（可复现触发场景/输入或违反的具体规范/AC 条款）**与可验收 `fix_criteria`；

@@ -19,9 +19,9 @@ description: >-
 | 阶段 / 策略 | **Tier S（轻量改动）** | **Tier M（标准功能，默认）** | **Tier L（复杂/高危）** |
 |---|---|---|---|
 | **Phase 1: 规划** | `Gemini Helium (High)` | `Gemini Neon (Medium)` | 并行 `Helium (Low)` Scout → `Neon (High)` 规划 + `Neon (Medium)` 轻量挑刺 |
-| **Phase 2-3: Work Agent** | `Gemini Helium (Medium)` **全程锁模** | `Gemini Helium (High)` **全程锁模**（轻量 P2 续跑 `<= 2` 项、非 `quality` 且无显式覆盖时自动降档至 `Helium Medium` 锁模） | `Gemini Helium (High)` **全程锁模**（可选非重叠 `parallel_groups` 并行；轻量 P2 续跑同左） |
+| **Phase 2-3: Work Agent** | `Gemini Helium (Medium)` **全程锁模** | `Gemini Helium (High)` **全程锁模**（轻量 P2 续跑 `<= 2` 项或 `<= 4` 项单点微调、非 `quality` 且无显式覆盖时自动降档至 `Helium Medium` 锁模） | `Gemini Helium (High)` **全程锁模**（可选非重叠 `parallel_groups` 并行；轻量 P2 续跑同左） |
 | **Phase 3.5: 本地门禁** | **0-Token Python**（测试/Lint/diff-check/密钥/越界文件；`unittest -k` 非法布尔式静态拦截 + R1 自愈回传 + `failed_verify_cmd_sigs` 黑名单） | **0-Token Python** | **0-Token Python** |
-| **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k 且 `0 < patch_bytes <= 15KB && prod_files <= 3`：单 Turn 独立双轴合并（`single-session-single-turn-combined`，`Neon Medium`，R2+ 平滑回退双 Turn 暖复用）；其余 ≤35k：单会话两轮（`Neon Medium`；禁重复 git/ls/已通过门禁，单轮并行批量读取 `<200s` 保 `270s` TTL） | 载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；>35k、原始 `patch_bytes > 35KB` 或首轮 `prod_files >= 6 && prod_patch_bytes >= 20KB`（排除测试与纯文档）时自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
+| **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k 且 `0 < patch_bytes <= 15KB && prod_files <= 3`：单 Turn 独立双轴合并（`single-session-single-turn-combined`，`Neon Medium`，R2+ 平滑回退双 Turn 暖复用）；其余 ≤35k：单会话两轮（`Neon Medium`；禁重复 git/ls/已通过门禁，单轮并行批量读取 `<200s` 保 `270s` TTL） | 非 `quality` 且载荷 ≤25k、`prod_files <= 3`、`prod_patch_bytes <= 20KB`、`patch_bytes <= 80KB`：首轮单 Turn 独立双轴合并（`single-session-single-turn-combined`，R2+ 平滑回退双 Turn 暖复用）；其余载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；载荷 >35k、**生产补丁** `prod_patch_bytes > 35KB`、总补丁 `patch_bytes > 80KB` 或首轮 `prod_files >= 6 && prod_patch_bytes >= 20KB`（排除测试与纯文档）时自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
 | **Phase 4: Gatekeeper 汇总** | **0-Token Python 确定性合并与落盘**（跨轴同位置 `<=5` 行 `[Standards+Spec]` 去重合并，严重度取高者） | **0-Token Python** | **0-Token Python** |
 | **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<270s 且 水位<140k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启并预注入 ±40 行源码摘录） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
 | **Phase 4 P2 复审 (`p2_reviewer`)** | `Gemini Helium (High)`（`economy`：`Helium Medium`；`quality`：`Neon Medium`） | `Gemini Neon (Medium)`（`economy`：`Helium High`；`quality`：`Neon High`） | `Gemini Neon (Medium)`（`quality`：`Neon High`） |
@@ -46,7 +46,9 @@ description: >-
     2. 预计改动文件 `≤ 10` 个；
     3. 无需大规模全仓未知探索。
     同时满足时直接转入下方「情况 B2」由主会话合成 `01-plan-handoff.md` 并以 `skip_plan=True` 启动通道 A，禁止再冷启完整 Planner 重复读同一批文件。
-  - **>150k 高水位提醒**：若主会话上下文已 `> 150k` 且仍需从头规划（未满足上述 B2 条件），请提示在合适时机执行 `/compact` 或仅向 `requirement` 传递紧凑事实摘要，避免高水位空转。
+  - **>150k 高水位提醒与 B2 止损纪律**：若主会话上下文已 `> 150k`：
+    - **命中 B2 复用时**：至多允许 **≤ 1 轮** 极简补读后立即落盘 `01-plan-handoff.md`（正文务必一次写齐 `AC-1, AC-2...` 编号验收标准，避免契约打回在高水位白烧整轮）；若仍需 `> 1 轮` 源码调研，禁止在高水位父会话继续空转，应提示先 `/compact` 或仅传紧凑事实摘要交给独立低水位 `Neon Medium` Planner。
+    - **未命中 B2、需从头规划时**：请提示在合适时机执行 `/compact` 或仅向 `requirement` 传递紧凑事实摘要，避免高水位空转。
   - **无需自读工作流脚本或大范围通读 `agent-rules/`**：Phase 0 会自动完成 `state.json` 初始化、`git_baseline` 采集（自动隔离工作区既有脏文件，不触碰无关改动）、仓库规范扫描（含安全展开 `AGENTS.md` / `CLAUDE.md` 引用的 `agent-rules/*.md` 相对规范）与构建环境探测（如 JDK/Maven/Node/Python 版本提示），主会话**勿提前大范围通读 `agent-rules/`**，直接传 `Args` 启动即可。
   - 明确为标准改动时可直接指定 `tier="M"`；常用参数：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3}`。
 - **起点 B（已有执行计划，跳过规划直达实施 + 本地门禁 + 双轴评审闭环）**：
@@ -54,7 +56,7 @@ description: >-
     直接以 `Args = {}`（自动匹配活跃未完结任务）或 `Args = {"task_id": "<task-id>", "skip_plan": True, "max_rounds": 3}` 启动通道 A。
   - **情况 B2：已有对话中的执行计划（如刚通过内置 `/plan` 生成）、满足上述 B2 三条硬判定清单（① 主会话已读核心目标文件并定位根因与方案；② 预计改动文件 `≤ 10` 个；③ 无需大规模全仓未知探索）或外部 Markdown 计划文件**：
     1. 调用 `init_workflow(workspace_path=<仓库根目录>, requirement=<一句话需求摘要>, tier="auto", profile="balanced", max_rounds=3)` 获取 `task_id`。
-    2. 调用 `save_plan_handoff(workspace_path=<仓库根目录>, task_id=task_id, content=<完整既有执行计划>, planned_files=[...], fast_verify_commands=[...], full_verify_commands=[...])` 落盘为 `01-plan-handoff.md`。
+    2. 调用 `save_plan_handoff(workspace_path=<仓库根目录>, task_id=task_id, content=<完整既有执行计划，必须含 AC-1, AC-2... 编号验收标准>, planned_files=[...], fast_verify_commands=[...], full_verify_commands=[...])` 落盘为 `01-plan-handoff.md`（新建文件标 `new:`，验证命令必须可执行且无占位符，确保一次通过契约校验）。
     3. 以 `Args = {"task_id": task_id, "skip_plan": True, "max_rounds": 3}` 启动通道 A。
 
 ### 1. 选择执行通道
@@ -75,7 +77,7 @@ description: >-
   - `run_local_gate`: `True`（默认开启 Phase 3.5 本地确定性门禁；开启时 Work Agent 仅跑 `fast_verify_commands`，由 Phase 3.5 统一执行一次 `full_verify_commands` 避免重复编译测试）
   - `local_gate_timeout_seconds`: `90`（单条本地门禁命令超时秒数，支持实时进度日志、超时防死锁以及 Work Agent 通过 `updated_full_verify_commands` 自愈修复挂起命令）
   - `inline_diff_max_bytes`: `45000`（默认 45KB，超限时优先内联生产代码 Diff，大体积单测按路径索引）
-  - `force_dual_session_review`: `False`（默认按载荷 ≤35k / >35k、原始 `patch_bytes > 35KB` 或非 `p2_fix_mode` 首轮 `prod_files >= 6 && prod_patch_bytes >= 20KB` 时自动拆双并行）
+  - `force_dual_session_review`: `False`（默认按载荷 ≤35k / >35k、**生产补丁** `prod_patch_bytes > 35KB`、总补丁 `patch_bytes > 80KB` 或非 `p2_fix_mode` 首轮 `prod_files >= 6 && prod_patch_bytes >= 20KB` 时自动拆双并行）
   - `auto_commit`: `True`（常规 `P0=P1=P2=0`、P2 续跑 `APPROVED` 或 `closeout_only=True` 时自动安全提交）
   - `auto_push`: `True`（`git commit` 成功后自动 `git push`，无 upstream 自动 `-u`）
   - `auto_cleanup`: `True`（`git commit` 成功后自动清理 `.handoff/<task-id>/` 及匹配的 `.active-workflow.json`，空 `.handoff/` 一并删除）
@@ -87,12 +89,16 @@ description: >-
   - `context_watermark_tokens`: `140000`（持久会话常规活跃上下文水位阈值，优先取本地 `transcript.jsonl` 最后一条有效 `PLANNER_RESPONSE`）
   - `local_gate_fix_watermark_tokens`: `135000`（Phase 3.5 `LocalGateFix` 水位阈值，避开 `>150k` 长上下文缓存驱逐悬崖，且直接生效不被 `140k` 覆盖）
   - `same_round_turn2_watermark_tokens`: `180000`（`single-session-two-turn` 同轮 Turn 2 Spec 轴水位豁免阈值；跨轮 R2+ 仍受 `context_watermark_tokens=140000` 约束）
-  - `dual_session_patch_bytes`: `35000`（原始 `patch_bytes` 超阈值时 R1 自动分流至 `dual-session-parallel` 双会话并行）
+  - `dual_session_patch_bytes`: `35000`（**生产代码补丁** `prod_patch_bytes` 超阈值时自动分流至 `dual-session-parallel` 双会话并行，排除测试与纯文档文件；`<= 0` 关闭）
+  - `dual_session_raw_patch_bytes`: `80000`（总原始补丁 `patch_bytes`（含测试与文档）的高水位兜底阈值，超限时分流至 `dual-session-parallel`；`<= 0` 关闭）
   - `dual_session_min_files`: `6`（非 `p2_fix_mode` 首轮**生产文件**数达阈值且生产补丁 `>= dual_session_min_files_prod_patch_bytes` 时自动分流至 `dual-session-parallel`，排除测试与纯文档文件）
   - `dual_session_min_files_prod_patch_bytes`: `20000`（非 `p2_fix_mode` 首轮多生产文件分流的生产补丁字节阈值，避免文档/单测附件误拆双并行）
   - `r1_single_turn_max_bytes`: `15000`（Tier S 非 `p2_fix_mode` 首轮 `0 < routing_patch_bytes <= 15KB` 且 `prod_files <= r1_single_turn_max_prod_files` 时启用 `single-session-single-turn-combined`，R2+ 自动回退双 Turn 暖复用；`<= 0` 关闭）
-  - `r1_single_turn_max_prod_files`: `3`（Tier S R1 单 Turn 合并的最大生产文件数阈值）
-  - `p2_light_work_max_items`: `2`（轻量 `p2_fix_mode` 续跑选修项 `<= 2`、非 `quality`、无显式 `implementer_model`/`work_model`/`impl_model` 覆盖且原模型为 `Gemini Helium (High)` 时自动降档至 `Gemini Helium (Medium)` 全程锁模；`<= 0` 关闭）
+  - `r1_single_turn_max_prod_files`: `3`（Tier S / Tier M 轻生产改动 R1 单 Turn 合并的最大生产文件数阈值）
+  - `r1_tier_m_single_turn_max_prod_bytes`: `20000`（Tier M 非 `quality`、非 `p2_fix_mode` 首轮轻生产改动 `prod_patch_bytes <= 20KB`、`prod_files <= r1_single_turn_max_prod_files`、总补丁未超 `dual_session_raw_patch_bytes` 且载荷 `<= r1_tier_m_single_turn_max_payload_tokens` 时启用 `single-session-single-turn-combined`，R2+ 自动回退双 Turn 暖复用；`<= 0` 关闭）
+  - `r1_tier_m_single_turn_max_payload_tokens`: `25000`（Tier M R1 单 Turn 合并的最大静态载荷估算 token 阈值）
+  - `p2_light_work_max_items`: `2`（轻量 `p2_fix_mode` 续跑选修项 `<= 2`、非 `quality`、无显式 `implementer_model`/`work_model`/`impl_model` 覆盖且原模型为 `Gemini Helium (High)` 时自动降档至 `Gemini Helium (Medium)` 全程锁模；`<= 0` 关闭全部 P2 降档）
+  - `p2_light_work_localized_max_items`: `4`（`p2_light_work_max_items > 0` 时，对 `3–4` 项具备精确 `file:line` 锚点、单处行跨度 `<= 30` 行、受影响生产文件 `<= 3` 且不含重构/架构/并发/迁移等高危关键词的单点微调 P2 同样自动降档至 `Gemini Helium (Medium)` 锁模；`<= p2_light_work_max_items` 关闭扩展）
   - `recheck_standards_max_chars`: `4000`（复审轻量化与 `p2_fix_mode` 冷启动前缀的紧凑规范摘要字符预算；低预算下高优先级规范按文件动态配额裁剪，低优先级业务/领域文档仅输出紧凑单行路径索引）
 
 #### 通道 B（原生 `invoke_subagent` 或 `agy` CLI 桥接）

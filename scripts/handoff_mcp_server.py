@@ -1199,11 +1199,15 @@ def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
             "local_gate_fix_watermark_tokens": 135000,
             "single_session_review_max_tokens": 35000,
             "dual_session_patch_bytes": 35000,
+            "dual_session_raw_patch_bytes": 80000,
             "dual_session_min_files": 6,
             "dual_session_min_files_prod_patch_bytes": 20000,
             "r1_single_turn_max_bytes": 15000,
             "r1_single_turn_max_prod_files": 3,
+            "r1_tier_m_single_turn_max_prod_bytes": 20000,
+            "r1_tier_m_single_turn_max_payload_tokens": 25000,
             "p2_light_work_max_items": 2,
+            "p2_light_work_localized_max_items": 4,
             "p2_single_turn_max_bytes": 30000,
             "p2_single_turn_prod_max_bytes": 18000,
             "recheck_standards_max_chars": 4000,
@@ -1988,19 +1992,43 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "save_plan_handoff",
-        "description": "Save Stage 1 Plan Handoff markdown to 01-plan-handoff.md with deterministic contract validation and advance state to READY_FOR_IMPL.",
+        "description": (
+            "Save Stage 1 Plan Handoff markdown to 01-plan-handoff.md with deterministic contract validation "
+            "and advance state to READY_FOR_IMPL. Contract requirements to pass on the first call: "
+            "(1) content MUST include numbered acceptance criteria formatted as AC-1, AC-2, ...; "
+            "(2) planned_files must list existing workspace-relative paths or prefix newly created files with 'new:'; "
+            "(3) verify commands must be real executable commands (no placeholders, no pytest boolean operators 'not'/'and'/'or' inside unittest -k)."
+        ),
         "inputSchema": {
             "type": "object",
             "required": ["content"],
             "properties": {
                 "workspace_path": {"type": "string"},
                 "task_id": {"type": "string"},
-                "content": {"type": "string", "description": "Full Markdown content of 01-plan-handoff.md."},
+                "content": {
+                    "type": "string",
+                    "description": "Full Markdown content of 01-plan-handoff.md. MUST include numbered acceptance criteria (AC-1, AC-2, ...) to pass deterministic contract validation on the first call.",
+                },
                 "tier": {"type": "string", "enum": ["S", "M", "L"], "description": "Optional tier refinement after exploring repo."},
-                "planned_files": {"type": "array", "items": {"type": "string"}, "default": []},
+                "planned_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "Workspace-relative target files; prefix newly created files with 'new:' (e.g. 'new:src/foo.py').",
+                },
                 "verify_commands": {"type": "array", "items": {"type": "string"}, "default": []},
-                "fast_verify_commands": {"type": "array", "items": {"type": "string"}, "default": []},
-                "full_verify_commands": {"type": "array", "items": {"type": "string"}, "default": []},
+                "fast_verify_commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "Real executable targeted test/lint commands (no placeholders; avoid pytest booleans inside unittest -k).",
+                },
+                "full_verify_commands": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "Real executable full-suite verification commands run by Phase 3.5 Local Gate (no placeholders).",
+                },
                 "parallel_groups": {"type": "array", "items": {"type": "object"}, "default": []},
                 "planner_session_id": {"type": "string"},
             },

@@ -211,9 +211,15 @@ def validate_structure() -> list[str]:
             "_is_doc_path",
             "_is_prod_code_path",
             "dual_session_min_files_prod_patch_bytes",
+            "dual_session_raw_patch_bytes",
             "r1_single_turn_max_bytes",
             "r1_single_turn_max_prod_files",
+            "r1_tier_m_single_turn_max_prod_bytes",
+            "r1_tier_m_single_turn_max_payload_tokens",
             "p2_light_work_max_items",
+            "p2_light_work_localized_max_items",
+            "_is_localized_p2_batch",
+            "高信噪比输出收敛",
             "_read_transcript_call_stats",
             "_calc_eff_in",
             "_collect_session_ids",
@@ -246,9 +252,13 @@ def validate_structure() -> list[str]:
             "recheck_standards_max_chars",
             "_is_doc_path",
             "dual_session_min_files_prod_patch_bytes",
+            "dual_session_raw_patch_bytes",
             "r1_single_turn_max_bytes",
             "r1_single_turn_max_prod_files",
+            "r1_tier_m_single_turn_max_prod_bytes",
+            "r1_tier_m_single_turn_max_payload_tokens",
             "p2_light_work_max_items",
+            "p2_light_work_localized_max_items",
         ):
             if mcp_tok not in mcp_src:
                 errors.append(f"handoff_mcp_server.py missing v2.1.3 token: {mcp_tok}")
@@ -714,7 +724,7 @@ def run_workflow_m_tier_cache_tests() -> None:
 
                 return _turn()
 
-        _, logs = _exec_workflow({"skip_plan": True, "max_rounds": 3}, ws, FakeAgent)
+        _, logs = _exec_workflow({"skip_plan": True, "max_rounds": 3, "r1_tier_m_single_turn_max_prod_bytes": 0}, ws, FakeAgent)
 
         # Assertions:
         # 1. No LLM Gatekeeper ever spawned; all workflow agents use type_name="self" + exact model routing
@@ -1114,7 +1124,7 @@ def run_workflow_p1_p2_regression_tests() -> None:
         assert len(long_req) > 450
 
         _, logs = _exec_workflow(
-            {"requirement": long_req, "tier": "auto", "inline_diff_max_bytes": 1200, "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"requirement": long_req, "tier": "auto", "inline_diff_max_bytes": 1200, "run_local_gate": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             FakeAgent,
         )
@@ -1204,7 +1214,7 @@ def run_workflow_v203_resilience_tests() -> None:
                 return _turn()
 
         _, logs = _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "local_gate_timeout_seconds": 1, "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "local_gate_timeout_seconds": 1, "run_local_gate": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             SelfHealAgent,
         )
@@ -1405,7 +1415,7 @@ def run_workflow_v210_closeout_and_p2_tests() -> None:
 
                 return _turn()
 
-        _, logs = _exec_workflow({"task_id": tid, "skip_plan": True}, ws, CleanAutoCloseAgent)
+        _, logs = _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0}, ws, CleanAutoCloseAgent)
         assert len(commit_calls) == 1 and commit_calls[0][0] == "Gemini Helium (Low)", f"commit_calls={commit_calls}"
         assert any("closeout_status=COMPLETED" in l and "push_status=PUSHED" in l and "cleaned=True" in l for l in logs), logs
         assert not (ws / ".handoff").exists(), ".handoff/ should be completely removed when empty"
@@ -1443,7 +1453,7 @@ def run_workflow_v210_closeout_and_p2_tests() -> None:
 
                 return _turn()
 
-        _, logs_b = _exec_workflow({"task_id": tid, "skip_plan": True}, ws, PauseOnP2Agent)
+        _, logs_b = _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0}, ws, PauseOnP2Agent)
         assert not any("Committer" in r for r in spawned_b), f"Must pause closeout when P2>0: {spawned_b}"
         assert (tdir / "state.json").exists() and (ws / ".handoff" / ".active-workflow.json").exists()
         st_b = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
@@ -1976,7 +1986,7 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
 
                 return _turn()
 
-        _, logs_inh = _exec_workflow({"task_id": tid, "skip_plan": True}, ws, P2InheritAgent)
+        _, logs_inh = _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0}, ws, P2InheritAgent)
         assert any(kind == "review" and st == "REVIEWING" and active for kind, st, active in observed_states), observed_states
         assert any(kind == "work" and st == "FIXING" and active for kind, st, active in observed_states), observed_states
         st_inh = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
@@ -2111,6 +2121,7 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
                 "skip_plan": True,
                 "context_watermark_tokens": 100_000,
                 "same_round_turn2_watermark_tokens": 180_000,
+                "r1_tier_m_single_turn_max_prod_bytes": 0,
                 "auto_commit": False,
                 "auto_push": False,
                 "auto_cleanup": False,
@@ -2211,7 +2222,7 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
             return dict(usage_m.get(getattr(handle, "iid", -1), {}))
 
         _, logs_m = _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "commit_mode": "llm", "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "commit_mode": "llm", "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_cleanup": False},
             ws,
             MetricsOrderAgent,
             fake_tokens_used=fake_tok_m,
@@ -2251,7 +2262,7 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
                     return _turn()
 
             _, logs_tpl = _exec_workflow(
-                {"task_id": tid, "skip_plan": True, "profile": prof, "commit_mode": cm_arg},
+                {"task_id": tid, "skip_plan": True, "profile": prof, "commit_mode": cm_arg, "r1_tier_m_single_turn_max_prod_bytes": 0},
                 ws,
                 NoCommitterAgent,
             )
@@ -2765,7 +2776,7 @@ def run_workflow_v213_fixes_and_savings_tests() -> None:
             return dict(usage_map.get(getattr(handle, "iid", -1), {}))
 
         _, logs = _exec_workflow(
-            {"requirement": "核心安全鉴权架构重构", "tier": "auto", "auto_cleanup": False},
+            {"requirement": "核心安全鉴权架构重构", "tier": "auto", "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_cleanup": False},
             ws, TierRefineAgent, fake_tokens_used=fake_tok,
         )
         tdirs = [p for p in (ws / ".handoff").iterdir() if p.is_dir()]
@@ -3104,7 +3115,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
             return dict(usage_map.get(getattr(handle, "iid", -1), {}))
 
         _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             RecheckDedupAgent,
             fake_tokens_used=_tok_fn,
@@ -3168,7 +3179,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
                 return _turn()
 
         _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             ColdRebootAgent,
             fake_tokens_used=lambda h: dict(usage_cold.get(getattr(h, "iid", -1), {})),
@@ -3222,7 +3233,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
                 return _turn()
 
         _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             AxisSkipAgent,
         )
@@ -3252,7 +3263,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
 
                 return _turn()
 
-        _exec_workflow({"task_id": tid, "skip_plan": True}, ws, P2SeedEmp)
+        _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0}, ws, P2SeedEmp)
 
         class P2EmptyIncAgent:
             def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
@@ -3393,7 +3404,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
 
                     return _turn()
 
-            _exec_workflow({"task_id": tid, "skip_plan": True}, ws, SeedP2Agent)
+            _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0}, ws, SeedP2Agent)
             if mode_case == "legacy-fallback":
                 st_leg = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
                 st_leg.get("model_display_names", {}).pop("p2_reviewer", None)
@@ -4042,7 +4053,7 @@ def run_workflow_p0_p1_cache_governance_tests() -> None:
                 return _turn()
 
         _, logs_t2 = _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             Turn2ReuseAgent,
         )
@@ -4122,7 +4133,7 @@ def run_workflow_p2_delivery_opt_tests() -> None:
 
                 return _turn()
 
-        _exec_workflow({"task_id": tid, "skip_plan": True}, ws, SeedR1Agent)
+        _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0}, ws, SeedR1Agent)
         st = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
         assert st["last_impl"].get("summary") == seed_summary, st["last_impl"]
         if seed_sc is not None:
@@ -5047,7 +5058,7 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
 
                 return _turn()
 
-        _, logs_7 = _exec_workflow({"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, SevenMixedAgent)
+        _, logs_7 = _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, SevenMixedAgent)
         st_7 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
         assert any("mode=single-session-two-turn" in l and "files=7 (min_files=6)" in l and "prod_files=3" in l for l in logs_7), logs_7
         assert st_7["metrics"]["review_routing"]["mode"] == "single-session-two-turn"
@@ -5125,7 +5136,7 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
         ("disabled", "S", 1, {"r1_single_turn_max_bytes": 0}, "single-session-two-turn"),
         ("gt_3_prod", "S", 4, {}, "single-session-two-turn"),
         ("force_dual", "S", 1, {"force_dual_session_review": True}, "dual-session-parallel"),
-        ("tier_m", "M", 1, {}, "single-session-two-turn"),
+        ("tier_m_disabled", "M", 1, {"r1_tier_m_single_turn_max_prod_bytes": 0}, "single-session-two-turn"),
     ):
         with tempfile.TemporaryDirectory() as ws_tmp:
             ws = Path(ws_tmp)
@@ -5212,7 +5223,7 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
                 i, c, o = usage_map.get(getattr(handle, "conversation_id", ""), (0, 0, 0))
                 return {"input_tokens": i, "cache_read_tokens": c, "output_tokens": o, "total_tokens": i + c + o}
 
-            _, logs_tx = _exec_workflow({"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, ObsTxAgent, fake_tokens_used=_fake_tok)
+            _, logs_tx = _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, ObsTxAgent, fake_tokens_used=_fake_tok)
             st_tx = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
             fin_tx = [l for l in logs_tx if l.startswith("FINAL_SUMMARY:")][0]
             assert st_tx["metrics"]["calls"] == 4 and st_tx["metrics"]["calls_source"] == "transcript"
@@ -5272,7 +5283,7 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
 
                     return _turn()
 
-            _exec_workflow({"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, ObsFbAgent)
+            _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, ObsFbAgent)
             st_fb = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
             assert st_fb["metrics"]["calls_source"] == "fallback" and st_fb["metrics"]["calls"] == 3 and st_fb["metrics"]["cold_start_in"] == 0
         finally:
@@ -5284,7 +5295,7 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
     # 18f (AC-6): Lightweight P2 Work Agent auto-downgrade & guards
     for cname, p2_list, prof, extra_args, expect_down, expect_model in (
         ("downgrade_2", ["app.py:1 — a", "app.py:2 — b"], "balanced", {}, True, "Gemini Helium (Medium)"),
-        ("skip_3", ["app.py:1 — a", "app.py:2 — b", "app.py:3 — c"], "balanced", {}, False, "Gemini Helium (High)"),
+        ("skip_3", ["app.py:1 — a", "app.py:2 — b", "app.py:3 — c"], "balanced", {"p2_light_work_localized_max_items": 0}, False, "Gemini Helium (High)"),
         ("skip_disabled", ["app.py:1 — a"], "balanced", {"p2_light_work_max_items": 0}, False, "Gemini Helium (High)"),
         ("skip_quality", ["app.py:1 — a"], "quality", {}, False, "Gemini Helium (High)"),
         ("skip_override", ["app.py:1 — a"], "balanced", {"implementer_model": "Gemini Helium (High)"}, False, "Gemini Helium (High)"),
@@ -5317,6 +5328,408 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
             st_p2 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
             assert st_p2["p2_work_downgraded"] is expect_down, (cname, st_p2.get("p2_work_downgraded"))
             assert seen_work_models == [expect_model], (cname, seen_work_models)
+
+
+def run_workflow_v217_prod_patch_tier_m_and_contract_tests() -> None:
+    """Scenario 19: P0 prod-patch dual routing + raw safety cap, P1 Tier M light-prod R1 single-turn combined & MCP save_plan_handoff contract hints."""
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_v217_s19", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    def _setup_s19_repo(
+        ws: Path,
+        tid: str,
+        tier: str = "M",
+        profile: str = "balanced",
+        extra_files: dict[str, str] | None = None,
+    ) -> Path:
+        _init_temp_git_repo(ws)
+        for rel, content in (extra_files or {}).items():
+            fp = ws / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        if extra_files:
+            subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add s19 baseline files"], cwd=str(ws), check=True)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        models = dict(mcp_mod.TIER_MODEL_MATRIX[profile][tier])
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "s19 test",
+                "requirement": "验证 P0 生产补丁双会话分流、Tier M R1 单 Turn 合并与契约提示",
+                "tier": tier,
+                "profile": profile,
+                "status": "READY_FOR_IMPL",
+                "model_display_names": models,
+                "models": models,
+                "git_baseline": {"is_git_repo": True, "base_head": base_head, "branch": branch, "initial_dirty_files": ["pre_dirty.txt"]},
+                "plan_contract": {
+                    "planned_files": ["app.py", *(extra_files or {}).keys()],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": ["python3 -c 'print(1)'"],
+                    "ac_ids": ["AC-1"],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+                "last_review": None,
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: ok.\n", encoding="utf-8")
+        return tdir
+
+    class AdaptiveMockAgent:
+        """Handles both single-axis and combined schemas while recording spawned reviewer roles."""
+        spawned: list[str] = []
+
+        def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+            self.role = role
+            self.__class__.spawned.append(role)
+
+        def __call__(self, prompt, schema=None):
+            async def _turn():
+                if "Work Agent" in self.role:
+                    return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                if isinstance(schema, dict) and "standards" in (schema.get("properties") or {}):
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+                axis = "standards" if ("Standards Reviewer" in self.role or "Standards" in prompt) else "spec"
+                return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+            return _turn()
+
+    # 19a-1 & 19a-2 (P0 + P1): 2 prod (~19KB) + 3 test + 4 doc -> total ~53KB (>35KB, <=80KB)
+    # Must NEVER mis-split to dual-session-parallel; with default Tier M light-prod it routes to single-session-single-turn-combined,
+    # and with Tier M combined disabled it stays single-session-two-turn.
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s19-53kb-mixed"
+        extras = {
+            "prod_a.py": "# a\n",
+            "prod_b.py": "# b\n",
+            "tests/test_a.py": "# ta\n",
+            "tests/test_b.py": "# tb\n",
+            "tests/test_c.py": "# tc\n",
+            "docs/d1.md": "# d1\n",
+            "docs/d2.md": "# d2\n",
+            "docs/d3.md": "# d3\n",
+            "docs/d4.md": "# d4\n",
+        }
+        tdir = _setup_s19_repo(ws, tid, tier="M", extra_files=extras)
+        (ws / "prod_a.py").write_text("A = [\n" + ("    'prod_a_line_padding_19kb',\n" * 290) + "]\n", encoding="utf-8")
+        (ws / "prod_b.py").write_text("B = [\n" + ("    'prod_b_line_padding_19kb',\n" * 290) + "]\n", encoding="utf-8")
+        for t in ("tests/test_a.py", "tests/test_b.py", "tests/test_c.py"):
+            (ws / t).write_text("T = [\n" + ("    'test_case_padding_line_extra',\n" * 240) + "]\n", encoding="utf-8")
+        for d in ("docs/d1.md", "docs/d2.md", "docs/d3.md", "docs/d4.md"):
+            (ws / d).write_text("# Doc\n" + ("documentation line content\n" * 100), encoding="utf-8")
+
+        AdaptiveMockAgent.spawned = []
+        _, logs_comb = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            AdaptiveMockAgent,
+        )
+        st_comb = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        rr = st_comb["metrics"]["review_routing"]
+        assert rr["total_files"] == 9 and rr["prod_files"] == 2, rr
+        assert rr["routing_patch_bytes"] > 35_000 and rr["routing_patch_bytes"] < 80_000, rr
+        assert rr["prod_patch_bytes"] <= 20_000, rr
+        assert rr["mode"] == "single-session-single-turn-combined", (rr, logs_comb)
+        assert any("mode=single-session-single-turn-combined" in l and "raw_threshold=80000" in l for l in logs_comb), logs_comb
+        assert len([r for r in AdaptiveMockAgent.spawned if "Reviewer" in r]) == 1, AdaptiveMockAgent.spawned
+
+        # Re-run with Tier M combined disabled -> must stay single-session-two-turn (NOT dual-session-parallel!)
+        st_comb["status"] = "READY_FOR_IMPL"
+        (tdir / "state.json").write_text(json.dumps(st_comb, ensure_ascii=False), encoding="utf-8")
+        AdaptiveMockAgent.spawned = []
+        _, logs_2t = _exec_workflow(
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "r1_tier_m_single_turn_max_prod_bytes": 0,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            AdaptiveMockAgent,
+        )
+        assert any("mode=single-session-two-turn" in l for l in logs_2t), logs_2t
+        assert len([r for r in AdaptiveMockAgent.spawned if "Reviewer" in r]) == 1, AdaptiveMockAgent.spawned
+
+    # 19a-3 (P0): prod_patch_bytes > 35KB -> dual-session-parallel; raw_patch > 80KB (test-only) -> dual-session-parallel
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s19-prod-40kb"
+        _setup_s19_repo(ws, tid, tier="M")
+        (ws / "app.py").write_text("DATA = [\n" + ("    'prod_over_35kb_line_for_dual_split',\n" * 1050) + "]\n", encoding="utf-8")
+        AdaptiveMockAgent.spawned = []
+        _, logs_p40 = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            AdaptiveMockAgent,
+        )
+        assert any("mode=dual-session-parallel" in l and "threshold=35000" in l for l in logs_p40), logs_p40
+
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s19-raw-85kb"
+        _setup_s19_repo(ws, tid, tier="M", extra_files={"tests/test_huge.py": "# h\n"})
+        (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (ws / "tests/test_huge.py").write_text("T = [\n" + ("    'huge_test_line_exceeding_80kb_raw_safety_cap_padding',\n" * 1500) + "]\n", encoding="utf-8")
+        AdaptiveMockAgent.spawned = []
+        _, logs_r85 = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            AdaptiveMockAgent,
+        )
+        assert any("mode=dual-session-parallel" in l and "raw_threshold=80000" in l for l in logs_r85), logs_r85
+
+    # 19b (P1): Tier M R1 single-turn combined R2 bounce transition + boundary guards
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s19-tierm-r2-trans"
+        tdir = _setup_s19_repo(ws, tid, tier="M")
+        (ws / "app.py").write_text("val = 1\n", encoding="utf-8")
+        rc = [0]
+
+        class TierMBounceAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.conversation_id = f"s19-m-{'w' if 'Work' in role else 'r'}"
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        if "P1" in prompt or "打回" in prompt or "Fix" in prompt:
+                            (ws / "app.py").write_text("val = 2\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "fixed", "summary": "fixed"}
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    rc[0] += 1
+                    if rc[0] == 1:
+                        assert isinstance(schema, dict) and "standards" in (schema.get("properties") or {})
+                        return {
+                            "standards": {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": [{"location": "app.py:1", "title": "fix val", "evidence": "ev", "fix_criteria": "fc"}], "p2_issues": [], "markdown_report": "r1", "summary": "r1"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    axis = "standards" if "Standards" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs_mb = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            TierMBounceAgent,
+        )
+        st_mb = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert any("mode=single-session-single-turn-combined" in l for l in logs_mb), logs_mb
+        assert any("transition single-session-single-turn-combined -> single-session-two-turn" in l for l in logs_mb), logs_mb
+        assert st_mb["status"] == "APPROVED" and st_mb["metrics"]["review_reboots"] == 0
+
+    for cname, prof, n_prod, prod_lines, extra_args, expect_mode in (
+        ("quality_guard", "quality", 1, 5, {}, "single-session-two-turn"),
+        ("gt_3_prod", "balanced", 4, 5, {}, "single-session-two-turn"),
+        ("prod_gt_20kb", "balanced", 1, 680, {}, "single-session-two-turn"),
+        ("payload_cap", "balanced", 1, 5, {"r1_tier_m_single_turn_max_payload_tokens": 50}, "single-session-two-turn"),
+        ("disabled", "balanced", 1, 5, {"r1_tier_m_single_turn_max_prod_bytes": 0}, "single-session-two-turn"),
+    ):
+        with tempfile.TemporaryDirectory() as ws_tmp:
+            ws = Path(ws_tmp)
+            tid = f"20261224-s19-g-{cname}"
+            extras = {f"pm{i}.py": "# init\n" for i in range(n_prod)}
+            _setup_s19_repo(ws, tid, tier="M", profile=prof, extra_files=extras)
+            for i in range(n_prod):
+                (ws / f"pm{i}.py").write_text("X = [\n" + ("    'tier_m_boundary_check_line_pad',\n" * prod_lines) + "]\n", encoding="utf-8")
+            AdaptiveMockAgent.spawned = []
+            _, logs_g = _exec_workflow(
+                {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False, **extra_args},
+                ws,
+                AdaptiveMockAgent,
+            )
+            assert any(f"mode={expect_mode}" in l for l in logs_g), (cname, logs_g)
+
+    # 19c (P1): MCP save_plan_handoff schema contract hints, init_workflow context_policy & docs sync
+    save_plan_tool = next(t for t in mcp_mod.TOOLS if t["name"] == "save_plan_handoff")
+    assert "AC-1, AC-2" in save_plan_tool["description"], save_plan_tool["description"]
+    assert "new:" in save_plan_tool["description"], save_plan_tool["description"]
+    assert "AC-1, AC-2" in save_plan_tool["inputSchema"]["properties"]["content"]["description"]
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        _init_temp_git_repo(ws)
+        init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "check s19 context_policy"})
+        cp = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))["context_policy"]
+        assert cp["dual_session_raw_patch_bytes"] == 80000, cp
+        assert cp["r1_tier_m_single_turn_max_prod_bytes"] == 20000, cp
+        assert cp["r1_tier_m_single_turn_max_payload_tokens"] == 25000, cp
+
+    skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
+    readme_md = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "命中 B2 复用时" in skill_md and "≤ 1 轮" in skill_md and "AC-1, AC-2" in skill_md
+    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README.md", readme_md)):
+        for tok in ("dual_session_raw_patch_bytes", "r1_tier_m_single_turn_max_prod_bytes", "r1_tier_m_single_turn_max_payload_tokens", "p2_light_work_localized_max_items"):
+            assert tok in txt, (label, tok)
+    assert cp["p2_light_work_localized_max_items"] == 4, cp
+
+    # 19d (P2): Localized <=4 P2 Work downgrade + guards & Reviewer concise output guard
+    wf_src_s19 = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    rev_md_s19 = (PLUGIN_ROOT / "agents" / "planner-reviewer.md").read_text(encoding="utf-8")
+    assert "高信噪比输出收敛" in wf_src_s19 and "严禁逐文件/逐行复述已通过代码" in wf_src_s19
+    assert "高信噪比输出收敛" in rev_md_s19 and "严禁逐文件复述已通过代码" in rev_md_s19
+    assert "Tier {tier} 轻载荷首轮单 Turn 双轴合并评审" in wf_src_s19
+
+    for cname, p2_list, prof, extra_args, expect_down, expect_reason, expect_model in (
+        (
+            "localized_4_mixed",
+            [
+                "[Standards] skills/example-logs/SKILL.md:87 — 改用双反引号包裹内联代码",
+                "[Standards] skills/ops-mcp/scripts/ops_mcp.py:884-888 — 清理未使用集合赋值",
+                "[Standards] skills/ops-mcp/scripts/ops_mcp.py:817 — 先经 redact_string 脱敏后再分类",
+                "[Standards] skills/release-agent/references/platform-layout.md:62-67 — 补充 else 兜底输出",
+            ],
+            "balanced",
+            {},
+            True,
+            "localized",
+            "Gemini Helium (Medium)",
+        ),
+        (
+            "skip_heavy_keyword",
+            [
+                "app.py:10 — 命名优化",
+                "app.py:20 — 注释补充",
+                "app.py:30 — 建议重构并发锁状态机",
+            ],
+            "balanced",
+            {},
+            False,
+            "",
+            "Gemini Helium (High)",
+        ),
+        (
+            "skip_wide_span",
+            [
+                "app.py:10 — 命名优化",
+                "app.py:20 — 注释补充",
+                "app.py:100-160 — 整段大范围调整",
+            ],
+            "balanced",
+            {},
+            False,
+            "",
+            "Gemini Helium (High)",
+        ),
+        (
+            "skip_missing_loc",
+            [
+                "app.py:10 — 命名优化",
+                "app.py:20 — 注释补充",
+                "全局日志格式建议统一调整",
+            ],
+            "balanced",
+            {},
+            False,
+            "",
+            "Gemini Helium (High)",
+        ),
+        (
+            "skip_4_prod_files",
+            [
+                "a.py:1 — a",
+                "b.py:2 — b",
+                "c.py:3 — c",
+                "d.py:4 — d",
+            ],
+            "balanced",
+            {},
+            False,
+            "",
+            "Gemini Helium (High)",
+        ),
+        (
+            "skip_5_items",
+            [
+                "app.py:1 — a",
+                "app.py:2 — b",
+                "app.py:3 — c",
+                "app.py:4 — d",
+                "app.py:5 — e",
+            ],
+            "balanced",
+            {},
+            False,
+            "",
+            "Gemini Helium (High)",
+        ),
+        (
+            "skip_master_disable",
+            [
+                "app.py:1 — a",
+                "app.py:2 — b",
+                "app.py:3 — c",
+            ],
+            "balanced",
+            {"p2_light_work_max_items": 0},
+            False,
+            "",
+            "Gemini Helium (High)",
+        ),
+    ):
+        with tempfile.TemporaryDirectory() as ws_tmp:
+            ws = Path(ws_tmp)
+            tid = f"20261224-s19-p2loc-{cname}"
+            tdir = _setup_s19_repo(ws, tid, tier="M", profile=prof)
+            st0 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            st0["status"] = "APPROVED"
+            st0["last_review"] = {
+                "round": 1,
+                "verdict": "APPROVED",
+                "p0_count": 0,
+                "p1_count": 0,
+                "p2_count": len(p2_list),
+                "p2_issues": list(p2_list),
+            }
+            (tdir / "state.json").write_text(json.dumps(st0, ensure_ascii=False), encoding="utf-8")
+            seen_models: list[str] = []
+            seen_rev_prompts: list[str] = []
+
+            class P2LocAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    if "Work Agent" in role:
+                        seen_models.append(str(model))
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text(f"# {cname}\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        seen_rev_prompts.append(prompt)
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+
+                    return _turn()
+
+            _exec_workflow(
+                {"task_id": tid, "p2_fix_all": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False, **extra_args},
+                ws,
+                P2LocAgent,
+            )
+            st_after = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            assert st_after["p2_work_downgraded"] is expect_down, (cname, st_after.get("p2_work_downgraded"))
+            assert st_after.get("p2_work_downgrade_reason") == expect_reason, (cname, st_after.get("p2_work_downgrade_reason"))
+            assert seen_models == [expect_model], (cname, seen_models)
+            assert any("高信噪比输出收敛" in p for p in seen_rev_prompts), cname
 
 
 def main() -> None:
@@ -5378,6 +5791,9 @@ def main() -> None:
 
     run_workflow_v216_routing_obs_p2_opt_tests()
     print("18. Workflow E2E (4 P0/P1 opts: R1 prod-file dual routing, Tier S single-turn combined & R2 transition, B2/Phase 6 docs, obs calls/cold_start_in/eff_in & change_summary, lightweight P2 Work downgrade): PASS")
+
+    run_workflow_v217_prod_patch_tier_m_and_contract_tests()
+    print("19. Workflow E2E (P0 prod-patch dual routing & 80KB raw cap, P1 Tier M light-prod R1 single-turn combined & guards, B2 >150k discipline & save_plan_handoff AC contract hints): PASS")
 
 
 if __name__ == "__main__":

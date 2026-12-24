@@ -22,7 +22,7 @@ Cache-First, Tier-Routed, Context-Budgeted Architecture:
        dual Reviewers with byte-for-byte identical static prefix (Layer 1 + Layer 2) and axis role at tail
      - Zero LLM Gatekeeper: deterministic Python merges axes, deduplicates, enforces P0/P1 gate, renders
        `03-review-r<N>.md`, and updates `state.json`
-     - Round >= 2 / P2 Fix: TTL (<270s) + Watermark (<100k tokens) guard decides Warm Reuse vs Checkpoint Clean Reboot;
+     - Round >= 2 / P2 Fix: TTL (<270s) + Watermark (<140k tokens) guard decides Warm Reuse vs Checkpoint Clean Reboot;
        already-PASS axes without touched scope are skipped; Scope Lock forbids new subjective P1s on untouched code
   5. Phase 5 — Bounce-Back Fix with TTL+Watermark Guard & Compact Surgeon Escalation:
      - Warm reuse appends ONLY blocking P0/P1 delta (never re-dumps full plan/impl docs)
@@ -376,6 +376,55 @@ def _read_agent_tokens(handle) -> dict[str, int] | None:
         "cache_read_tokens": cache,
         "total_tokens": tot,
     }
+
+
+def _resolve_antigravity_app_data_dir() -> Path:
+    for env_key in ("AGY_APP_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR"):
+        val = str(os.environ.get(env_key) or "").strip()
+        if val:
+            return Path(val).expanduser()
+    return Path.home() / ".gemini" / "antigravity"
+
+
+def _read_transcript_active_context_tokens(conversation_id: str | None) -> int | None:
+    """Read last valid PLANNER_RESPONSE active context (input_tokens + cache_read_tokens) from local transcript.jsonl."""
+    cid = str(conversation_id or "").strip()
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return None
+    transcript_path = (
+        _resolve_antigravity_app_data_dir()
+        / "brain"
+        / cid
+        / ".system_generated"
+        / "logs"
+        / "transcript.jsonl"
+    )
+    try:
+        if not transcript_path.is_file():
+            return None
+        last_active: int | None = None
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
+                    continue
+                try:
+                    inp = int(obj.get("input_tokens") or 0)
+                    cache = int(obj.get("cache_read_tokens") or 0)
+                except (TypeError, ValueError):
+                    continue
+                total_active = inp + cache
+                if total_active > 0:
+                    last_active = total_active
+        return last_active
+    except Exception:
+        return None
 
 
 def _format_usage_metrics(
@@ -736,9 +785,52 @@ def _capture_git_baseline(ws: Path) -> dict:
 
 
 ROUTED_STANDARDS_SOURCES = {"AGENTS.md", "CLAUDE.md"}
-_CORE_STD_NAMES = {"core.md", "rules.md", "coding.md", "standards.md"}
+_CORE_STD_NAMES = {"core.md", "rules.md", "coding.md", "standards.md", "security.md"}
+_HIGH_PRIORITY_STD_NAMES = {
+    "agents.md", "claude.md", "coding_standards.md", "contributing.md", "style_guide.md",
+}
+_HIGH_PRIORITY_STD_PREFIXES = (".claude/rules/", "agent-rules/", ".cursor/rules/", ".github/")
+_HIGH_PRIORITY_STD_TOKENS = {
+    "security", "coding", "style", "guardrail", "rule", "rules",
+    "standard", "standards", "convention", "conventions", "lint", "testing", "quality",
+}
+_HIGH_PRIORITY_STD_SUBSTRS = (
+    "security", "coding", "guardrail", "standard", "convention", "testing", "quality",
+)
+_LOW_PRIORITY_STD_PREFIXES = ("knowledge/", "docs/", "templates/", "wiki/")
+_LOW_PRIORITY_STD_NAMES = {
+    "glossary.md", "domain.md", "identity.md", "business.md",
+    "persona.md", "product.md", "prd.md", "faq.md", "onboarding.md",
+}
 _ROUTED_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)#\s]+\.md)(?:#[^)]*)?\)", re.IGNORECASE)
 _ROUTED_MD_TICK_RE = re.compile(r"`([^`\r\n]+?\.md)`", re.IGNORECASE)
+
+
+def _classify_standards_priority(rel_path: str) -> int:
+    """Classify standards markdown priority: 0=coding/engineering/security, 1=neutral, 2=business/domain docs."""
+    norm = rel_path.replace("\\", "/").strip("/")
+    low = norm.lower()
+    name = Path(norm).name.lower()
+    # Priority 0 MUST be evaluated before Priority 2 so e.g. docs/CODING_STANDARDS.md stays Priority 0.
+    if norm in STANDARDS_CANDIDATES or name in _HIGH_PRIORITY_STD_NAMES:
+        return 0
+    if low.startswith(_HIGH_PRIORITY_STD_PREFIXES):
+        return 0
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", low) if tok}
+    if low.startswith("knowledge/"):
+        # Under knowledge/, avoid elevating business docs via generic words (rule/rules/style/standard).
+        if tokens & {"security", "coding", "guardrail"}:
+            return 0
+        return 2
+    if name in _CORE_STD_NAMES:
+        return 0
+    if tokens & _HIGH_PRIORITY_STD_TOKENS:
+        return 0
+    if any(sub in name for sub in _HIGH_PRIORITY_STD_SUBSTRS):
+        return 0
+    if low.startswith(_LOW_PRIORITY_STD_PREFIXES) or name in _LOW_PRIORITY_STD_NAMES:
+        return 2
+    return 1
 
 
 def _extract_routed_markdown_paths(ws: Path, source_file: Path, content: str) -> list[str]:
@@ -761,8 +853,7 @@ def _extract_routed_markdown_paths(ws: Path, source_file: Path, content: str) ->
         source_rel = source_file.name
 
     seen: set[str] = set()
-    core_first: list[str] = []
-    rest: list[str] = []
+    extracted: list[str] = []
     for raw in raw_candidates:
         low = raw.lower()
         if low.startswith(("http://", "https://", "mailto:", "file://")):
@@ -791,11 +882,18 @@ def _extract_routed_markdown_paths(ws: Path, source_file: Path, content: str) ->
         if rel_posix == source_rel or rel_posix in seen:
             continue
         seen.add(rel_posix)
-        if Path(rel_posix).name.lower() in _CORE_STD_NAMES:
-            core_first.append(rel_posix)
-        else:
-            rest.append(rel_posix)
-    return [*core_first, *rest]
+        extracted.append(rel_posix)
+    return [
+        rel
+        for _, rel in sorted(
+            enumerate(extracted),
+            key=lambda item: (
+                _classify_standards_priority(item[1]),
+                0 if Path(item[1]).name.lower() in _CORE_STD_NAMES else 1,
+                item[0],
+            ),
+        )
+    ]
 
 
 def _extract_markdown_toc_after(
@@ -832,7 +930,8 @@ def _extract_markdown_toc_after(
 def _collect_standards_excerpt(ws: Path, max_total_chars: int = 18000) -> tuple[list[str], str]:
     ordered_entries: list[tuple[str, str]] = []
     seen_files: set[str] = set()
-    routed_rest: list[str] = []
+    routed_candidates: list[str] = []
+    routed_seen: set[str] = set()
 
     for rel in STANDARDS_CANDIDATES:
         p = ws / rel
@@ -846,22 +945,22 @@ def _collect_standards_excerpt(ws: Path, max_total_chars: int = 18000) -> tuple[
         ordered_entries.append((rel, body))
         if p.name in ROUTED_STANDARDS_SOURCES and body.strip():
             for r_rel in _extract_routed_markdown_paths(ws, p, body):
-                if r_rel in seen_files:
-                    continue
-                if Path(r_rel).name.lower() in _CORE_STD_NAMES:
-                    rp = ws / r_rel
-                    if not rp.is_file():
-                        continue
-                    try:
-                        r_body = rp.read_text(encoding="utf-8", errors="replace").rstrip()
-                    except Exception:
-                        r_body = ""
-                    seen_files.add(r_rel)
-                    ordered_entries.append((r_rel, r_body))
-                elif r_rel not in routed_rest:
-                    routed_rest.append(r_rel)
+                if r_rel not in seen_files and r_rel not in routed_seen:
+                    routed_seen.add(r_rel)
+                    routed_candidates.append(r_rel)
 
-    for r_rel in routed_rest:
+    routed_sorted = [
+        rel
+        for _, rel in sorted(
+            enumerate(routed_candidates),
+            key=lambda item: (
+                _classify_standards_priority(item[1]),
+                0 if Path(item[1]).name.lower() in _CORE_STD_NAMES else 1,
+                item[0],
+            ),
+        )
+    ]
+    for r_rel in routed_sorted:
         if r_rel in seen_files:
             continue
         rp = ws / r_rel
@@ -882,17 +981,28 @@ def _collect_standards_excerpt(ws: Path, max_total_chars: int = 18000) -> tuple[
         if not body.strip():
             continue
         remaining = max_total_chars - used
+        prio = _classify_standards_priority(rel)
+        if prio == 2 and (max_total_chars <= 6000 or remaining <= 200 or len(body) > remaining):
+            toc = _extract_markdown_toc_after(body, 0)
+            toc_block = ("\n章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
+            chunk = f"### `{rel}` (业务/领域知识文档，按需定向 `read_file`){toc_block}"
+            chunks.append(chunk)
+            used += len(chunk)
+            continue
         if remaining <= 200:
             toc = _extract_markdown_toc_after(body, 0)
             toc_block = ("\n剩余章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
-            chunks.append(f"### `{rel}` (路径已发现，超内联预算，请仅按需定向 `read_file`){toc_block}")
+            chunk = f"### `{rel}` (路径已发现，超内联预算，请仅按需定向 `read_file`){toc_block}"
+            chunks.append(chunk)
+            used += len(chunk)
             continue
         clipped = body[:remaining]
         if len(body) > remaining:
             toc = _extract_markdown_toc_after(body, remaining)
             toc_block = ("\n剩余章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
             clipped += f"\n... [truncated; full file at `{rel}`, 请仅按需定向 `read_file`]{toc_block}"
-        chunks.append(f"### `{rel}`\n{clipped}")
+        chunk = f"### `{rel}`\n{clipped}"
+        chunks.append(chunk)
         used += len(clipped)
     if not chunks:
         return found, "（仓库未发现显式规范文档，遵循既有代码风格与工程安全/正确性底线。）"
@@ -1648,11 +1758,12 @@ def _deterministic_gatekeeper_merge(
 
 
 class ManagedSession:
-    """Cache-Aware Persistent Agent Session enforcing TTL (<270s) + Context Watermark (<100k) guard.
+    """Cache-Aware Persistent Agent Session enforcing TTL (<270s) + Context Watermark (<140k) guard.
 
     Never switches model tier on a live session (which would invalidate 100% of prefix cache).
-    Measures real context growth via `tokens_used(handle)` (falling back to heuristic estimation
-    when unavailable) and performs a Checkpoint Clean Reboot when TTL expires or watermark is reached.
+    Measures active context via local `transcript.jsonl` (`input_tokens + cache_read_tokens` of the
+    last valid PLANNER_RESPONSE), falling back to `tokens_used(handle)` and then heuristic estimation,
+    and performs a Checkpoint Clean Reboot when TTL expires or watermark is reached.
     """
 
     def __init__(
@@ -1786,20 +1897,32 @@ class ManagedSession:
         self.turns += 1
         res_est = _est_tokens(json.dumps(res, ensure_ascii=False))
         usage = _read_agent_tokens(self.handle)
-        if usage and usage["input_tokens"] > 0:
+        if usage and (
+            usage["input_tokens"] > 0
+            or usage["cache_read_tokens"] > 0
+            or usage["output_tokens"] > 0
+            or usage["total_tokens"] > 0
+        ):
             self.last_usage = usage
-            # Cumulative uncached `input_tokens` across a single handle equals the active
-            # context length prior to the final assistant reply (within ~1% when cache is warm,
-            # and safely conservative if a mid-turn cache miss occurs).
+        transcript_active = _read_transcript_active_context_tokens(
+            getattr(self.handle, "conversation_id", None)
+        )
+        usage_note = ""
+        if usage and (usage["input_tokens"] + usage["cache_read_tokens"]) > 0:
+            tot_in = usage["input_tokens"] + usage["cache_read_tokens"]
+            hit_pct = usage["cache_read_tokens"] / tot_in * 100.0
+            usage_note = f", cache_hit={hit_pct:.1f}%, out={usage['output_tokens']}"
+        elif usage and usage["output_tokens"] > 0:
+            usage_note = f", out={usage['output_tokens']}"
+        if transcript_active is not None and transcript_active > 0:
+            self.est_tokens = transcript_active + res_est
+            self.ctx_source = "measured_transcript"
+        elif usage and usage["input_tokens"] > 0:
             self.est_tokens = usage["input_tokens"] + res_est
             self.ctx_source = "measured"
-            tot_in = usage["input_tokens"] + usage["cache_read_tokens"]
-            hit_pct = (usage["cache_read_tokens"] / tot_in * 100.0) if tot_in > 0 else 0.0
-            usage_note = f", cache_hit={hit_pct:.1f}%, out={usage['output_tokens']}"
         else:
             self.est_tokens += _est_tokens(prompt_to_send) + res_est + 2500
             self.ctx_source = "estimated"
-            usage_note = ""
         log(
             f"[Session:{self.role_base}] {turn_label} -> {reason} "
             f"(model={self.model}, ctx={self.est_tokens} [{self.ctx_source}]{usage_note})"
@@ -1843,10 +1966,14 @@ requested_tier = str(args.get("tier") or "auto").strip()
 profile = str(args.get("profile") or "balanced").strip().lower()
 blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
 cache_ttl_seconds = int(args.get("cache_ttl_seconds", 270))
-context_watermark_tokens = int(args.get("context_watermark_tokens", 100_000))
+context_watermark_tokens = int(args.get("context_watermark_tokens", 140_000))
+local_gate_fix_watermark_tokens = int(args.get("local_gate_fix_watermark_tokens", 160_000))
 same_round_turn2_watermark_tokens = int(args.get("same_round_turn2_watermark_tokens", 180_000))
 single_session_review_max_tokens = int(args.get("single_session_review_max_tokens", 35_000))
-dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 50_000))
+dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 35_000))
+dual_session_min_files = int(args.get("dual_session_min_files", 6))
+dual_session_min_files_patch_bytes = 20_000
+recheck_standards_max_chars = int(args.get("recheck_standards_max_chars", 4000))
 inline_diff_max_bytes = int(args.get("inline_diff_max_bytes", 45_000))
 force_dual_session_review = bool(args.get("force_dual_session_review", False))
 commit_mode = str(args.get("commit_mode") or "auto").strip().lower()
@@ -1914,6 +2041,7 @@ if not task_id:
 task_dir = workspace_root / ".handoff" / task_id
 state_path = task_dir / "state.json"
 standards_files, standards_excerpt = _collect_standards_excerpt(workspace_root)
+_, compact_standards_excerpt = _collect_standards_excerpt(workspace_root, max_total_chars=recheck_standards_max_chars)
 repo_layout = _collect_repo_layout(workspace_root)
 build_env_hint = _collect_build_env_hint(workspace_root)
 phase_metrics: dict[str, dict] = {}
@@ -1974,9 +2102,12 @@ state.setdefault("sessions", {"planner_session_id": None, "implementer_session_i
 state["context_policy"] = {
     "cache_ttl_seconds": cache_ttl_seconds,
     "context_watermark_tokens": context_watermark_tokens,
+    "local_gate_fix_watermark_tokens": local_gate_fix_watermark_tokens,
     "same_round_turn2_watermark_tokens": same_round_turn2_watermark_tokens,
     "single_session_review_max_tokens": single_session_review_max_tokens,
     "dual_session_patch_bytes": dual_session_patch_bytes,
+    "dual_session_min_files": dual_session_min_files,
+    "recheck_standards_max_chars": recheck_standards_max_chars,
     "inline_diff_max_bytes": inline_diff_max_bytes,
     "local_gate_timeout_seconds": local_gate_timeout_seconds,
     "commit_mode": commit_mode,
@@ -2576,7 +2707,7 @@ try:
 输出要求：
 1. `plan_markdown` 必须包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`；对每个既有目标文件与待改测试文件须提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
 2. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）。
-3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令）。
+3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令；写入 `full_verify_commands` 前应尽量做一次快速可执行性核验，若发现开发机环境依赖导致的既有失败用例，应输出当前环境可稳定通过的确定性测试命令或明确区分环境依赖项）。
 4. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。"""
 
         t_plan = time.monotonic()
@@ -2771,22 +2902,36 @@ try:
 
 ## 技术规划文档（`{plan_path}`）
 {static_plan_text}"""
+        p2_work_static_prefix = f"""## 仓库既有编码与工程规范（紧凑基线，编码必须严格遵循；完整文件按需有界 `read_file`）
+{compact_standards_excerpt}{work_build_env_block}
+
+## 技术规划文档（`{plan_path}`）
+{static_plan_text}"""
+        active_full_verify_note = (
+            f"\n- **当前最新生效全量门禁命令（`full_verify_commands`）**: {full_verify_cmds}"
+            "（禁止将其改回初始规划中的旧命令；常规修复回合无需返回 `updated_full_verify_commands`）"
+            if full_verify_cmds
+            else ""
+        )
+
+        def _render_verify_instruction_fix() -> str:
+            if run_local_gate and fast_verify_cmds:
+                return (
+                    f"仅需跑通快速定向校验 `{fast_verify_cmds}` 确认修复生效，**无需重复跑全量门禁**（Phase 3.5 会自动统一执行）。"
+                )
+            return (
+                f"先跑快速定向校验 `{fast_verify_cmds or ['(受影响单测)']}`，确认通过后再跑全量校验 `{full_verify_cmds or ['(全量校验)']}`。"
+            )
 
         if run_local_gate and fast_verify_cmds:
             verify_instruction_r1 = (
                 f"开发循环及提交前仅需跑通快速定向验证命令：`{fast_verify_cmds}`；"
                 f"**无需重复运行耗时的全量门禁命令**（Phase 3.5 本地确定性门禁将在你返回后自动统一执行一次全量校验，失败则 0 Review Token 打回）。"
             )
-            verify_instruction_fix = (
-                f"仅需跑通快速定向校验 `{fast_verify_cmds}` 确认修复生效，**无需重复跑全量门禁**（Phase 3.5 会自动统一执行）。"
-            )
         else:
             verify_instruction_r1 = (
                 f"迭代开发期优先运行快速定向命令：`{fast_verify_cmds or ['(按规划测试命令)']}`；"
                 f"准备提交前必须跑通全量校验命令：`{full_verify_cmds or ['(按规划测试命令)']}`。"
-            )
-            verify_instruction_fix = (
-                f"先跑快速定向校验 `{fast_verify_cmds or ['(受影响单测)']}`，确认通过后再跑全量校验 `{full_verify_cmds or ['(全量校验)']}`。"
             )
 
         if p2_fix_mode:
@@ -2797,10 +2942,10 @@ try:
             prev_changed_files = set((state.get("last_impl") or {}).get("changed_files") or prev_diff_bundle.get("changed_files") or [])
             selected_p2_bullets = "\n".join(f"- P2-{i}: {item}" for i, item in enumerate(selected_p2_items, start=1))
             phase(f"2-3. Work Agent P2 Fix Continuation ({models['implementer']} · Round {start_round})")
-            p2_fix_prompt = f"""{work_static_prefix}
+            p2_fix_prompt = f"""{p2_work_static_prefix}
 
 ## 当前仓库净变更概览（保留原 git_baseline）
-{prev_diff_bundle.get("diff_stat") or prev_diff_bundle.get("status") or "(clean)"}
+{prev_diff_bundle.get("diff_stat") or prev_diff_bundle.get("status") or "(clean)"}{active_full_verify_note}
 
 ---
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，**P2 顺手修复续跑 Round {start_round}**）：
@@ -2809,7 +2954,7 @@ try:
 
 要求：
 1. **严格仅修复上述选定的 P2 项**，优先按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
-2. {verify_instruction_fix}
+2. {_render_verify_instruction_fix()}
 3. 结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`。
 4. 返回 JSON 结构结果（`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
             impl_res, _ = await work_session.run_turn(p2_fix_prompt, p2_fix_prompt, IMPL_SCHEMA, f"P2 Fix R{start_round}")
@@ -2856,12 +3001,21 @@ try:
         while True:
             # Support self-healing verify commands returned by Work Agent OR hot-edited in state.json
             updated_cmds = [str(c).strip() for c in (latest_impl.get("updated_full_verify_commands") or []) if str(c).strip()]
+            allow_adopt_updated_cmds = (consecutive_gate_fails > 0) or (not full_verify_cmds)
+            adopted = False
             if updated_cmds and updated_cmds != full_verify_cmds:
-                full_verify_cmds[:] = updated_cmds
-                state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
-                _persist_state(workspace_root, task_id, state)
-                log(f"[Local Gate R{round_num}] adopted {len(full_verify_cmds)} updated full_verify_commands from Work Agent")
-            elif state_path.exists():
+                if allow_adopt_updated_cmds:
+                    full_verify_cmds[:] = updated_cmds
+                    state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
+                    _persist_state(workspace_root, task_id, state)
+                    adopted = True
+                    log(f"[Local Gate R{round_num}] adopted {len(full_verify_cmds)} updated full_verify_commands from Work Agent")
+                else:
+                    log(
+                        f"[Local Gate R{round_num}] ignored updated_full_verify_commands on non-gate-fix turn "
+                        f"(kept active {full_verify_cmds!r}; ignored {updated_cmds!r})"
+                    )
+            if not adopted and state_path.exists():
                 try:
                     disk_state = json.loads(state_path.read_text(encoding="utf-8"))
                     disk_cmds = (disk_state.get("plan_contract") or {}).get("full_verify_commands") or []
@@ -2977,7 +3131,7 @@ try:
 2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；
 3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
-            cold_gate_fix = f"""{work_static_prefix}
+            cold_gate_fix = f"""{p2_work_static_prefix if p2_fix_mode else work_static_prefix}
 
 ## 当前仓库变更概览
 {diff_bundle.get("diff_stat") or diff_bundle.get("status")}
@@ -2985,7 +3139,13 @@ try:
 ---
 {warm_gate_fix}"""
 
-            latest_impl, _ = await work_session.run_turn(warm_gate_fix, cold_gate_fix, IMPL_SCHEMA, f"LocalGateFix R{round_num}.{consecutive_gate_fails}")
+            latest_impl, _ = await work_session.run_turn(
+                warm_gate_fix,
+                cold_gate_fix,
+                IMPL_SCHEMA,
+                f"LocalGateFix R{round_num}.{consecutive_gate_fails}",
+                watermark_override=max(context_watermark_tokens, local_gate_fix_watermark_tokens),
+            )
 
 
     if not closeout_only:
@@ -3156,8 +3316,8 @@ try:
         ]
         stat_block = "\n".join(stat_parts) if stat_parts else (bundle.get("status") or "(clean)")
 
-        return f"""## [Layer 1 · Static] 仓库编码规范与工程基线（已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
-{standards_excerpt}
+        return f"""## [Layer 1 · Static] 仓库编码规范与工程基线（紧凑摘要；完整文件按需有界 `read_file`）
+{compact_standards_excerpt}
 
 ## [Layer 1 · Static] 精简规划 / AC 摘要（`{plan_path}`）
 {plan_summary}
@@ -3182,10 +3342,18 @@ try:
         p2_recheck_items: list[str] | None = None,
         gate_summary: str = "",
         dedup_from_turn1: bool = False,
+        same_session_turn2: bool = False,
     ) -> str:
         oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
         gate_block = f"- **本轮本地门禁（Round {round_num}）**: {gate_summary}\n" if (is_recheck and gate_summary) else ""
         turn1_dedup_note = "- **增量 Diff 与待核验清单（去重）**: 本轮增量 Diff 与待核验清单已在 Turn 1 上文完整提供，此处不重复注入，请直接复用上文内容执行 Spec 轴独立核验。"
+        turn2_reuse_note = (
+            "\n- **同会话 Turn 2 复用约束**: 直接复用 Turn 1 已核验的源码上下文与 Phase 3.5 门禁/git 状态，"
+            "严禁重复执行 `git status` / `git branch` 或重读 Turn 1 已完整读取的文件"
+            "（仅对 Turn 1 未读过或 Spec 轴需额外核验的特定行号范围做有界读取）。"
+            if same_session_turn2
+            else ""
+        )
         if p2_recheck_items:
             if dedup_from_turn1:
                 recheck_body = f"{gate_block}{turn1_dedup_note}"
@@ -3200,7 +3368,7 @@ try:
             return f"""---
 ### 复审任务指令（Spec 轴 · Round {round_num} · P2 顺手修复严格范围锁定）
 本轮为 **P2 顺手修复续跑双轴复审**（**严禁被 Standards 轴掩盖**），严格遵守 **P2 严格范围锁定**：
-{oop_line}
+{oop_line}{turn2_reuse_note}
 {recheck_body}
 要求：
 1. 核心核验：① 上述选修 P2 项是否彻底按要求落实（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否破坏既有 `AC-*` 或引入范围蔓延。
@@ -3212,7 +3380,7 @@ try:
             return f"""---
 ### 评审任务指令（Spec 轴 · 需求与规划规格对齐）
 你是独立视角的 **Spec 轴代码审查员**（严禁修改业务代码，**绝不被 Standards 轴结论掩盖或干扰**），负责第 {round_num} 轮评审：
-{oop_line}
+{oop_line}{turn2_reuse_note}
 1. 逐条对照上方 `01-plan-handoff.md` 与全部 `AC-*` 验收标准及实际代码改动（必要时有界读取核验关键函数行为），核查：
    (a) 缺失或仅部分实现的规划需求 / AC；
    (b) 未经规划要求的范围蔓延（scope creep）；
@@ -3232,7 +3400,7 @@ try:
         return f"""---
 ### 复审任务指令（Spec 轴 · Round {round_num} · Scope Lock）
 本轮为增量复审（**严禁被 Standards 轴掩盖**），严格遵守 **Scope Lock（复审范围锁定）**：
-{oop_line}
+{oop_line}{turn2_reuse_note}
 {recheck_body}
 要求：
 1. 逐条核验上一轮 `[Spec]` 阻断项与对应 AC 是否彻底达成，并检查本轮修复是否破坏既有 AC 或引入范围蔓延。
@@ -3303,11 +3471,19 @@ try:
             single_rev_model = p2_rev_model if p2_fix_mode else models["reviewer"]
             std_rev_model = p2_rev_model if p2_fix_mode else models["standards_reviewer"]
             spec_rev_model = p2_rev_model if p2_fix_mode else models["spec_reviewer"]
+            changed_file_count = len(curr_changed_files)
+            multi_file_dual = (
+                (not p2_fix_mode)
+                and is_first_loop_round
+                and changed_file_count >= dual_session_min_files
+                and routing_patch_bytes >= dual_session_min_files_patch_bytes
+            )
             use_dual_sessions = (
                 force_dual_session_review
                 or tier == "L"
                 or payload_tokens > single_session_review_max_tokens
                 or routing_patch_bytes > dual_session_patch_bytes
+                or multi_file_dual
             )
             if use_dual_sessions:
                 review_mode = "dual-session-parallel"
@@ -3342,6 +3518,7 @@ try:
             log(
                 f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) "
                 f"patch_bytes={routing_patch_bytes} (threshold={dual_session_patch_bytes}) "
+                f"files={changed_file_count} (min_files={dual_session_min_files}) "
                 f"tier={tier} -> mode={review_mode}"
                 + (f" p2_rev={p2_rev_model}" if p2_fix_mode else "")
                 + (f" prefix=recheck-light total_patch_bytes={cumulative_patch_bytes}" if use_recheck_cold_prefix else "")
@@ -3382,6 +3559,7 @@ try:
                     and single_reviewer.handle is not None
                     and ((not is_first_loop_round) or bool(p2_recheck_arg))
                 )
+                is_same_session_turn2 = bool(run_standards and single_reviewer.handle is not None)
                 spec_warm = _build_spec_tail(
                     round_num,
                     not is_first_loop_round,
@@ -3391,6 +3569,7 @@ try:
                     p2_recheck_items=p2_recheck_arg,
                     gate_summary=gate_summary,
                     dedup_from_turn1=can_dedup_turn2,
+                    same_session_turn2=is_same_session_turn2,
                 )
                 spec_cold = active_cold_prefix + "\n\n" + _build_spec_tail(
                     round_num,
@@ -3401,6 +3580,7 @@ try:
                     p2_recheck_items=p2_recheck_arg,
                     gate_summary=gate_summary,
                     dedup_from_turn1=False,
+                    same_session_turn2=False,
                 )
                 # In single-session mode, Turn 2 reuses Turn 1's warmed prefix cache (~90% hit)
                 # with a relaxed same-round watermark to avoid idle=0s cold restarts.
@@ -3566,21 +3746,27 @@ try:
         p0_bullets = "\n".join(f"- [P0] {item}" for item in p0_issues) or "- 无"
         p1_bullets = "\n".join(f"- [P1] {item}" for item in p1_issues) or "- 无"
 
+        active_full_verify_note = (
+            f"\n- **当前最新生效全量门禁命令（`full_verify_commands`）**: {full_verify_cmds}"
+            "（禁止将其改回初始规划中的旧命令；常规修复回合无需返回 `updated_full_verify_commands`）"
+            if full_verify_cmds
+            else ""
+        )
         # Append-Only Warm Fix Prompt (NEVER re-dump full plan/impl docs into warm Work Agent!)
         warm_fix_prompt = f"""独立双轴 Code Review（Round {round_num}）发现 {blocking_count} 项必修复阻断问题（报告：`{final_review['review_path']}`），请在本会话直接增量修复（**无需重读全量 Plan 或上一轮 Impl Handoff**）：
 
 - **P0 阻断性问题**：
 {p0_bullets}
 - **P1 重要问题**{"（门禁必修复）" if blocking_policy != "P0" else "（当前 P0-only 策略可选）"}：
-{p1_bullets}{surgeon_block}
+{p1_bullets}{surgeon_block}{active_full_verify_note}
 
 要求：
 1. 逐条彻底修复全部必修复项（P2 暂不改动，留待收尾后汇报用户）。
-2. {verify_instruction_fix}
+2. {_render_verify_instruction_fix()}
 3. 返回 JSON（`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
         # Compact Checkpoint Reboot Prompt (only used if Work Agent cache TTL expired or context > watermark)
-        cold_fix_prompt = f"""{work_static_prefix}
+        cold_fix_prompt = f"""{p2_work_static_prefix if p2_fix_mode else work_static_prefix}
 
 ## 当前仓库净变更概览（Checkpoint Clean Reboot）
 {diff_bundle.get("diff_stat") or diff_bundle.get("status")}

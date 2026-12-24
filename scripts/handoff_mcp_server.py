@@ -215,9 +215,52 @@ L_TIER_COMBO_PATTERNS = (
     re.compile(rf"{_L_EN_DOMAINS}.{{0,24}}{_L_EN_ACTIONS}", re.IGNORECASE),
 )
 ROUTED_STANDARDS_SOURCES = {"AGENTS.md", "CLAUDE.md"}
-_CORE_STD_NAMES = {"core.md", "rules.md", "coding.md", "standards.md"}
+_CORE_STD_NAMES = {"core.md", "rules.md", "coding.md", "standards.md", "security.md"}
+_HIGH_PRIORITY_STD_NAMES = {
+    "agents.md", "claude.md", "coding_standards.md", "contributing.md", "style_guide.md",
+}
+_HIGH_PRIORITY_STD_PREFIXES = (".claude/rules/", "agent-rules/", ".cursor/rules/", ".github/")
+_HIGH_PRIORITY_STD_TOKENS = {
+    "security", "coding", "style", "guardrail", "rule", "rules",
+    "standard", "standards", "convention", "conventions", "lint", "testing", "quality",
+}
+_HIGH_PRIORITY_STD_SUBSTRS = (
+    "security", "coding", "guardrail", "standard", "convention", "testing", "quality",
+)
+_LOW_PRIORITY_STD_PREFIXES = ("knowledge/", "docs/", "templates/", "wiki/")
+_LOW_PRIORITY_STD_NAMES = {
+    "glossary.md", "domain.md", "identity.md", "business.md",
+    "persona.md", "product.md", "prd.md", "faq.md", "onboarding.md",
+}
 _ROUTED_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)#\s]+\.md)(?:#[^)]*)?\)", re.IGNORECASE)
 _ROUTED_MD_TICK_RE = re.compile(r"`([^`\r\n]+?\.md)`", re.IGNORECASE)
+
+
+def _classify_standards_priority(rel_path: str) -> int:
+    """Classify standards markdown priority: 0=coding/engineering/security, 1=neutral, 2=business/domain docs."""
+    norm = rel_path.replace("\\", "/").strip("/")
+    low = norm.lower()
+    name = Path(norm).name.lower()
+    # Priority 0 MUST be evaluated before Priority 2 so e.g. docs/CODING_STANDARDS.md stays Priority 0.
+    if norm in STANDARDS_CANDIDATES or name in _HIGH_PRIORITY_STD_NAMES:
+        return 0
+    if low.startswith(_HIGH_PRIORITY_STD_PREFIXES):
+        return 0
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", low) if tok}
+    if low.startswith("knowledge/"):
+        # Under knowledge/, avoid elevating business docs via generic words (rule/rules/style/standard).
+        if tokens & {"security", "coding", "guardrail"}:
+            return 0
+        return 2
+    if name in _CORE_STD_NAMES:
+        return 0
+    if tokens & _HIGH_PRIORITY_STD_TOKENS:
+        return 0
+    if any(sub in name for sub in _HIGH_PRIORITY_STD_SUBSTRS):
+        return 0
+    if low.startswith(_LOW_PRIORITY_STD_PREFIXES) or name in _LOW_PRIORITY_STD_NAMES:
+        return 2
+    return 1
 S_TIER_KEYWORDS = (
     "typo", "文案", "注释", "单测", "日志", "配置", "小修复", "热修", "bugfix", "hotfix",
     "rename", "lint", "format", "readme", "doc", "文档",
@@ -329,8 +372,7 @@ def _extract_routed_markdown_paths(ws: Path, source_file: Path, content: str) ->
         source_rel = source_file.name
 
     seen: set[str] = set()
-    core_first: list[str] = []
-    rest: list[str] = []
+    extracted: list[str] = []
     for raw in raw_candidates:
         low = raw.lower()
         if low.startswith(("http://", "https://", "mailto:", "file://")):
@@ -359,18 +401,25 @@ def _extract_routed_markdown_paths(ws: Path, source_file: Path, content: str) ->
         if rel_posix == source_rel or rel_posix in seen:
             continue
         seen.add(rel_posix)
-        if Path(rel_posix).name.lower() in _CORE_STD_NAMES:
-            core_first.append(rel_posix)
-        else:
-            rest.append(rel_posix)
-    return [*core_first, *rest]
+        extracted.append(rel_posix)
+    return [
+        rel
+        for _, rel in sorted(
+            enumerate(extracted),
+            key=lambda item: (
+                _classify_standards_priority(item[1]),
+                0 if Path(item[1]).name.lower() in _CORE_STD_NAMES else 1,
+                item[0],
+            ),
+        )
+    ]
 
 
 def discover_standards_files(workspace: Path) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
-    routed_core: list[str] = []
-    routed_rest: list[str] = []
+    routed_candidates: list[str] = []
+    routed_seen: set[str] = set()
     for rel in STANDARDS_CANDIDATES:
         p = workspace / rel
         if not p.is_file() or rel in seen:
@@ -384,12 +433,21 @@ def discover_standards_files(workspace: Path) -> list[str]:
                 body = ""
             if body:
                 for r_rel in _extract_routed_markdown_paths(workspace, p, body):
-                    if r_rel not in seen and r_rel not in routed_core and r_rel not in routed_rest:
-                        if Path(r_rel).name.lower() in _CORE_STD_NAMES:
-                            routed_core.append(r_rel)
-                        else:
-                            routed_rest.append(r_rel)
-    for r_rel in (*routed_core, *routed_rest):
+                    if r_rel not in seen and r_rel not in routed_seen:
+                        routed_seen.add(r_rel)
+                        routed_candidates.append(r_rel)
+    routed_sorted = [
+        rel
+        for _, rel in sorted(
+            enumerate(routed_candidates),
+            key=lambda item: (
+                _classify_standards_priority(item[1]),
+                0 if Path(item[1]).name.lower() in _CORE_STD_NAMES else 1,
+                item[0],
+            ),
+        )
+    ]
+    for r_rel in routed_sorted:
         if r_rel not in seen:
             seen.add(r_rel)
             found.append(r_rel)
@@ -840,9 +898,12 @@ def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
         "model_display_names": display_models,
         "context_policy": {
             "cache_ttl_seconds": 270,
-            "context_watermark_tokens": 100000,
+            "context_watermark_tokens": 140000,
+            "local_gate_fix_watermark_tokens": 160000,
             "single_session_review_max_tokens": 35000,
-            "dual_session_patch_bytes": 50000,
+            "dual_session_patch_bytes": 35000,
+            "dual_session_min_files": 6,
+            "recheck_standards_max_chars": 4000,
             "inline_diff_max_bytes": 25000,
         },
         "git_baseline": git_baseline,

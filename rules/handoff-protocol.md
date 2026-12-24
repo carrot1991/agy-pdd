@@ -18,9 +18,9 @@ description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, a
 2. **任务分级（Tier）与缓存/窗口策略**：
    - 按复杂度分 `S` / `M`（默认） / `L` 三档，并支持 `economy` / `balanced`（默认） / `quality` 成本偏好。
    - **锁模保缓存**：持久 Work Agent 与持久独立 Reviewer 全程锁定 `(model, effort)`，绝不在会话中途切档导致前缀缓存失效。
-   - **TTL + 水位双因子熔断**：闲置 `< 270s` 且估算/实测上下文 `< 100k` 时走热复用（Append-Only 增量追加）；`single-session-two-turn` 同轮 Turn 2（Spec 轴）豁免阈值放宽至 `180k`（`same_round_turn2_watermark_tokens`），跨轮（R1 → R2）仍按 `100k` 约束；原始补丁 `patch_bytes > 50k`（`dual_session_patch_bytes`）时自动分流 `dual-session-parallel`；超时或超水位时执行 Checkpoint 干净接力重启，避开长上下文计费悬崖与注意力衰减。
+   - **TTL + 水位双因子熔断**：闲置 `< 270s` 且实测/估算活跃上下文 `< 140k`（优先读取本地 `transcript.jsonl` 最后一条有效 `PLANNER_RESPONSE` 的 `input_tokens + cache_read_tokens`，不可用时回退至 `tokens_used()` 及启发式估算）时走热复用（Append-Only 增量追加）；Phase 3.5 `LocalGateFix` 豁免水位放宽至 `160k`（`local_gate_fix_watermark_tokens`）；`single-session-two-turn` 同轮 Turn 2（Spec 轴）豁免阈值放宽至 `180k`（`same_round_turn2_watermark_tokens`），跨轮（R1 → R2）仍按 `140k` 约束；原始补丁 `patch_bytes > 35k`（`dual_session_patch_bytes`）或非 `p2_fix_mode` 首轮 `changed_files >= 6 && patch_bytes >= 20k`（`dual_session_min_files`）时自动分流 `dual-session-parallel`；超时或超水位时执行 Checkpoint 干净接力重启，避开长上下文计费悬崖与注意力衰减。
    - **托管态保护与多轮 P2 继承**：动态工作流运行时置 `engine_active=True` 与 `engine_pid`，并在 Phase 4/5 切换 `REVIEWING`/`FIXING`，Stop Hook 仅在进程死亡或非托管态时拦截未决阻断项；常规 R2+ Scope Lock 复审默认继承并去重前轮遗留 `p2_issues`（`p2_fix_mode=True` 除外），避免遗漏 `AWAITING_P2_DECISION`。
-   - **路由式规范安全展开与去重读**：Phase 0 会单层安全展开 `AGENTS.md` / `CLAUDE.md` 引用的仓库内相对 `.md` 规范文件（核心文件优先内联，默认预算 `18000` 字符；发生截断或超预算省略时附带剩余章节 Markdown 标题与 1-based 行号索引，严禁路径穿越/URL），各阶段已内联核心规范摘要，禁止重复通读已内联文件。
+   - **路由式规范分级展开与去重读**：Phase 0 会单层安全展开 `AGENTS.md` / `CLAUDE.md` 引用的仓库内相对 `.md` 规范文件（按编码/工程/安全规则高优先级、中性文档中优先级、业务/领域知识文档低优先级分级排序；默认预算 `18000` 字符，低优先级文档在预算紧张或 `<= 6000` 紧凑模式下自动折叠为路径 + 1-based 章节标题索引；复审轻量化与 `p2_fix_mode` 冷启动前缀默认使用 `recheck_standards_max_chars=4000` 紧凑摘要；严禁路径穿越/URL），各阶段已内联核心规范摘要，禁止重复通读已内联文件。
    - **Phase 3.5 确定性本地门禁**：进入 LLM Review 前必须通过测试/Lint/`git diff --check`/密钥正则检查，失败以 0 Review Token 直接回退 Work Agent。
 
 3. **证据驱动的严重级别定义（默认 `P0+P1` 必修复门禁，可选 `P0`）**：

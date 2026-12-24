@@ -68,9 +68,9 @@
             ▼
 [Phase 4: 缓存优先 + 水位受控独立双轴评审 + 0-Token Python Gatekeeper]
   ├── 载荷 ≤35k 且非 L 级：单独立持久会话两轮（Turn 1 Standards -> Turn 2 Spec，~90%+ 前缀缓存复用）
-  ├── 载荷 >35k 或 L 级（或原始补丁 >50KB）：双独立持久会话并行（Layer 1+2 静态前缀字节对齐）
+  ├── 载荷 >35k、L 级、原始补丁 >35KB 或首轮 files>=6 且补丁>=20KB：双独立持久会话并行（Layer 1+2 静态前缀字节对齐）
   ├── 0-Token Python Gatekeeper：确定性并集合并、证据保留、渲染 03-review-r<N>.md、落盘 sessions/metrics
-  ├── 存在阻断项（默认 P0+P1）──► Phase 5 增量修复（TTL<270s 且 tokens_used() 水位<100k 热复用，否则 Checkpoint Clean Reboot）
+  ├── 存在阻断项（默认 P0+P1）──► Phase 5 增量修复（TTL<270s 且活跃上下文<140k 热复用，LocalGateFix 豁免 160k，否则 Checkpoint Clean Reboot）
   │                              ──► R2+ 复用同一独立评审会话（已 PASS 轴跳过 + Scope Lock + 增量 Diff）
   ├── APPROVED 且 P2 > 0        ──► 暂停收尾保留现场（AWAITING_P2_DECISION），供用户三选一：
   │                                  • 修复全部/指定 P2 (p2_fix_all / p2_fix_items) -> 顺延轮次 -> Phase 3.5 -> 范围锁定双轴复审 -> Phase 6
@@ -171,8 +171,12 @@ python3 scripts/release.py check
 | **本地门禁与评审** | `run_local_gate` | `True` | 开启 Phase 3.5 确定性本地门禁 |
 | | `local_gate_timeout_seconds` | `90` | 单条门禁命令超时秒数（含实时进度日志、防死锁与命令自愈） |
 | | `inline_diff_max_bytes` | `45000` | 内联 Diff 上限（超限时优先内联生产代码） |
-| | `same_round_turn2_watermark_tokens` | `180000` | 单会话同轮 Turn 2 水位豁免阈值（跨轮仍按 `100000` 约束） |
-| | `dual_session_patch_bytes` | `50000` | 原始 `patch_bytes` 超阈值时 R1 自动分流双会话并行评审 |
+| | `context_watermark_tokens` | `140000` | 持久会话常规活跃上下文水位阈值（优先读取本地 `transcript.jsonl`） |
+| | `local_gate_fix_watermark_tokens` | `160000` | Phase 3.5 `LocalGateFix` 豁免水位阈值 |
+| | `same_round_turn2_watermark_tokens` | `180000` | 单会话同轮 Turn 2 水位豁免阈值（跨轮仍按 `140000` 约束） |
+| | `dual_session_patch_bytes` | `35000` | 原始 `patch_bytes` 超阈值时 R1 自动分流双会话并行评审 |
+| | `dual_session_min_files` | `6` | 非 `p2_fix_mode` 首轮文件数达阈值且补丁 `>= 20000` 时自动分流双会话 |
+| | `recheck_standards_max_chars` | `4000` | 复审轻量化与 `p2_fix_mode` 冷启动前缀的紧凑规范摘要字符预算 |
 | **P2 与收尾** | `p2_fix_all` / `p2_fix_items` | `False` / `[]` | P2 顺手修复续跑闭环（支持 1-based 序号、`P2-N` 与文本匹配） |
 | | `p2_reviewer_model` | `""` | 可选覆盖 P2 复审 `p2_reviewer` 独立降档模型（默认按矩阵路由） |
 | | `closeout_only` | `False` | 跳过 P2 一键直达 Phase 6 极省收尾（要求状态已 `APPROVED`） |

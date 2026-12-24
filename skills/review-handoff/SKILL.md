@@ -10,7 +10,7 @@ description: >-
 
 1. **独立隔离 & 严禁改代码**：
    - **Round 1**：必须在独立于 Planner 与 Work Agent 的全新评审会话中执行（按 Tier 使用 `Neon Medium/High`）；
-   - **Round ≥ 2**：优先在**同一个独立评审会话**中续轮复审（闲置 < 270s 且上下文 < 100k 时可获得 85%–95% 前缀缓存命中）；超时或上下文过重则新开干净 Checkpoint 会话，仅加载 Plan + 上轮阻断项 + 增量 Diff。
+   - **Round ≥ 2**：优先在**同一个独立评审会话**中续轮复审（闲置 < 270s 且活跃上下文 < 140k 时可获得 85%–95% 前缀缓存命中）；超时或上下文过重则新开干净 Checkpoint 会话，仅加载 Plan + 上轮阻断项 + 增量 Diff。
 2. **按需读取状态**：
    - Round 1：调用 `get_workflow_state(task_id=..., docs_filter=["plan", "impl"])`；
    - Round ≥ 2（温热会话）：仅调用 `get_workflow_state(task_id=..., docs_filter=["impl"])` 并查看增量 Diff。

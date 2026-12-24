@@ -19,4 +19,4 @@ description: >-
    - 开发与修复迭代内优先跑 `fast_verify_commands`，准备提交前必须跑通 `full_verify_commands`；
    - 通过测试仅保留最后 20 行摘要，失败保留完整报错栈。
 4. 调用 MCP 工具 `save_impl_handoff`（自动采集 staged + unstaged + newly untracked 变更与越界改动预警）生成 `.handoff/<task-id>/02-impl-handoff-r<round>.md`。
-5. 提示用户当前实施交接文档已就绪，交由**独立评审会话**（首轮新建隔离会话；R2+ 优先在 TTL < 270s 且上下文 < 100k 内复用同一独立评审会话以命中前缀缓存）运行 `/review-handoff <task-id>`。
+5. 提示用户当前实施交接文档已就绪，交由**独立评审会话**（首轮新建隔离会话；R2+ 优先在 TTL < 270s 且活跃上下文 < 140k 内复用同一独立评审会话以命中前缀缓存）运行 `/review-handoff <task-id>`。

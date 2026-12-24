@@ -200,6 +200,14 @@ def validate_structure() -> list[str]:
             "可行动改进建议",
             "file:start-end",
             "严禁对 >800 行既有大文件无界逐段通读",
+            "_resolve_antigravity_app_data_dir",
+            "_read_transcript_active_context_tokens",
+            "measured_transcript",
+            "local_gate_fix_watermark_tokens",
+            "_classify_standards_priority",
+            "recheck_standards_max_chars",
+            "dual_session_min_files",
+            "same_session_turn2",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -219,6 +227,10 @@ def validate_structure() -> list[str]:
             "_extract_routed_markdown_paths",
             "p2_reviewer",
             "dual_session_patch_bytes",
+            "_classify_standards_priority",
+            "local_gate_fix_watermark_tokens",
+            "dual_session_min_files",
+            "recheck_standards_max_chars",
         ):
             if mcp_tok not in mcp_src:
                 errors.append(f"handoff_mcp_server.py missing v2.1.3 token: {mcp_tok}")
@@ -2114,7 +2126,7 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
             ws,
             DualRouteAgent,
         )
-        assert any("mode=dual-session-parallel" in l and "patch_bytes=" in l and "threshold=50000" in l for l in logs_dp), logs_dp
+        assert any("mode=dual-session-parallel" in l and "patch_bytes=" in l and "threshold=35000" in l for l in logs_dp), logs_dp
 
     # 11d. AC-4: Post-Phase-6 Committer tokens included in FINAL_SUMMARY + by_model + economy/template 0-token commit
     with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
@@ -2259,10 +2271,10 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
     struct_item_b = "[Standards] `other.py:3` — Legacy polish | 证据: other | 修复标准: fix other"
     assert _dedup_fn([struct_item, struct_item_b]) == [struct_item, struct_item_b]
 
-    # Verify SKILL.md documents patch_bytes > 50KB dual-session auto-routing in both table and param description
+    # Verify SKILL.md documents patch_bytes > 35KB dual-session auto-routing in both table and param description
     skill_lines = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8").splitlines()
-    assert any("Phase 4 R1" in l and "patch_bytes > 50KB" in l for l in skill_lines), "SKILL.md routing table missing patch_bytes > 50KB"
-    assert any("force_dual_session_review" in l and "patch_bytes > 50KB" in l for l in skill_lines), "SKILL.md force_dual_session_review missing patch_bytes > 50KB"
+    assert any("Phase 4 R1" in l and "patch_bytes > 35KB" in l for l in skill_lines), "SKILL.md routing table missing patch_bytes > 35KB"
+    assert any("force_dual_session_review" in l and "patch_bytes > 35KB" in l for l in skill_lines), "SKILL.md force_dual_session_review missing patch_bytes > 35KB"
 
 
 def run_workflow_v212_prompt_and_metrics_tests() -> None:
@@ -2511,9 +2523,12 @@ def run_workflow_v213_fixes_and_savings_tests() -> None:
         "L_TIER_KEYWORDS", "_L_ZH_DOMAINS", "_L_ZH_ACTIONS", "_L_EN_DOMAINS", "_L_EN_ACTIONS",
         "L_TIER_COMBO_PATTERNS", "S_TIER_KEYWORDS",
         "ROUTED_STANDARDS_SOURCES", "_CORE_STD_NAMES", "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
+        "_HIGH_PRIORITY_STD_NAMES", "_HIGH_PRIORITY_STD_PREFIXES", "_HIGH_PRIORITY_STD_TOKENS",
+        "_HIGH_PRIORITY_STD_SUBSTRS", "_LOW_PRIORITY_STD_PREFIXES", "_LOW_PRIORITY_STD_NAMES",
         "_matches_any_keyword", "_matches_tier_l", "_infer_tier",
         "_format_usage_metrics", "_format_by_model_summary",
-        "_validate_suggested_commit", "_extract_routed_markdown_paths", "_extract_markdown_toc_after", "_collect_standards_excerpt",
+        "_validate_suggested_commit", "_classify_standards_priority",
+        "_extract_routed_markdown_paths", "_extract_markdown_toc_after", "_collect_standards_excerpt",
         "_format_structured_issues",
         "SCOUT_SCHEMA", "IMPL_SCHEMA", "ISSUE_ITEM_SCHEMA", "AXIS_REVIEW_SCHEMA",
     }
@@ -2923,7 +2938,10 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
     wanted = {
         "TIER_MODEL_MATRIX", "ROUTED_STANDARDS_SOURCES", "_CORE_STD_NAMES",
         "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
+        "_HIGH_PRIORITY_STD_NAMES", "_HIGH_PRIORITY_STD_PREFIXES", "_HIGH_PRIORITY_STD_TOKENS",
+        "_HIGH_PRIORITY_STD_SUBSTRS", "_LOW_PRIORITY_STD_PREFIXES", "_LOW_PRIORITY_STD_NAMES",
         "_extract_model_overrides", "_resolve_tier_models",
+        "_classify_standards_priority",
         "_extract_routed_markdown_paths", "_extract_markdown_toc_after",
         "_collect_standards_excerpt",
     }
@@ -3257,21 +3275,21 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
         assert "## Tail Section (L38)" in excerpt, excerpt
         assert "# Extra Title (L1)" in excerpt and "## Extra Sub (L3)" in excerpt, excerpt
 
-    # 14d (P1-1): Default TTL=270 & dual_session_patch_bytes=50000 across workflow + MCP + 55KB routing
+    # 14d (P1-1): Default TTL=270 & dual_session_patch_bytes=35000 across workflow + MCP + 55KB routing
     with tempfile.TemporaryDirectory() as tmpdir:
         ws = Path(tmpdir)
         _init_temp_git_repo(ws)
         init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "check defaults"})
         st = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))
         assert st["context_policy"]["cache_ttl_seconds"] == 270
-        assert st["context_policy"]["dual_session_patch_bytes"] == 50000
+        assert st["context_policy"]["dual_session_patch_bytes"] == 35000
     assert "cache_ttl_seconds\", 270" in wf_src
-    assert "dual_session_patch_bytes\", 50_000" in wf_src
+    assert "dual_session_patch_bytes\", 35_000" in wf_src
     with tempfile.TemporaryDirectory() as tmpdir:
         ws = Path(tmpdir)
         tid = "20261223-perf14-55k"
         _setup_perf_repo(ws, tid)
-        # Generate ~58KB patch (>50KB and <80KB)
+        # Generate ~58KB patch (>35KB)
         (ws / "app.py").write_text(
             "def greet() -> str:\n    return '58k'\nDATA = [\n"
             + ("    'line_between_50kb_and_80kb_threshold_check',\n" * 1150)
@@ -3297,7 +3315,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
             ws,
             Patch55kAgent,
         )
-        assert any("mode=dual-session-parallel" in l and "threshold=50000" in l for l in logs_55k), logs_55k
+        assert any("mode=dual-session-parallel" in l and "threshold=35000" in l for l in logs_55k), logs_55k
 
     # 14e (P1-2): TIER_MODEL_MATRIX parity (9 cells p2_reviewer), override, legacy fallback, single & dual P2 attribution
     assert helper_ns["TIER_MODEL_MATRIX"] == mcp_mod.TIER_MODEL_MATRIX
@@ -3467,11 +3485,500 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
     assert "file:start-end" in plan_skill and "符号签名" in plan_skill
     assert "file:start-end" in impl_skill and "严禁对 >800 行既有大文件无界逐段通读" in impl_skill and "TTL < 270s" in impl_skill
     assert "TTL" in rev_skill and "270s" in rev_skill and "可行动改进建议" in rev_skill
-    assert "< 270s" in proto_md and "50k" in proto_md and "18000" in proto_md
-    assert "p2_reviewer_model" in agy_skill and "50000" in agy_skill and "270s" in agy_skill
-    assert "p2_reviewer_model" in readme_text and "50000" in readme_text and "TTL<270s" in readme_text
+    assert "< 270s" in proto_md and "35k" in proto_md and "140k" in proto_md and "160k" in proto_md and "18000" in proto_md
+    assert "p2_reviewer_model" in agy_skill and "35000" in agy_skill and "140000" in agy_skill and "160000" in agy_skill and "270s" in agy_skill
+    assert "p2_reviewer_model" in readme_text and "35000" in readme_text and "140000" in readme_text and "160000" in readme_text and "TTL<270s" in readme_text
     cur_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
     assert f"badge/Release-v{cur_ver}" in readme_text and f"### v{cur_ver}" in readme_text
+
+
+def run_workflow_p0_p1_cache_governance_tests() -> None:
+    """Scenario 15: P0-1 transcript active context & 140k/160k thresholds, P0-2 updated_full_verify_commands guard,
+    P1-1 standards priority routing & compact recheck/P2 prefixes, P1-2 dual-session 35k/6-files & Turn 2 reuse."""
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_s15", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    import os
+
+    helper_ns: dict = {
+        "os": os,
+        "re": re,
+        "json": json,
+        "Path": Path,
+        "STANDARDS_CANDIDATES": (
+            "AGENTS.md", "CLAUDE.md", "CODING_STANDARDS.md", "CONTRIBUTING.md",
+            "STYLE_GUIDE.md", ".github/CONTRIBUTING.md", "docs/CODING_STANDARDS.md",
+        ),
+    }
+    wf_tree = ast.parse(wf_src, filename="agy_pdd_workflow.py", type_comments=False)
+    wanted = {
+        "TIER_MODEL_MATRIX", "ROUTED_STANDARDS_SOURCES", "_CORE_STD_NAMES",
+        "_HIGH_PRIORITY_STD_NAMES", "_HIGH_PRIORITY_STD_PREFIXES", "_HIGH_PRIORITY_STD_TOKENS",
+        "_HIGH_PRIORITY_STD_SUBSTRS", "_LOW_PRIORITY_STD_PREFIXES", "_LOW_PRIORITY_STD_NAMES",
+        "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
+        "_resolve_antigravity_app_data_dir", "_read_transcript_active_context_tokens",
+        "_classify_standards_priority", "_extract_routed_markdown_paths",
+        "_extract_markdown_toc_after", "_collect_standards_excerpt",
+    }
+    for node in wf_tree.body:
+        name = None
+        if isinstance(node, ast.FunctionDef):
+            name = node.name
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        if name in wanted:
+            seg = ast.get_source_segment(wf_src, node)
+            assert seg, f"Unable to extract {name}"
+            exec(compile(seg, "agy_pdd_workflow.py", "exec"), helper_ns)
+
+    def _write_transcript(app_data_dir: Path, cid: str, rows: list[str]) -> None:
+        log_dir = app_data_dir / "brain" / cid / ".system_generated" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "transcript.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    def _setup_s15_repo(ws: Path, tid: str, full_cmds: list[str] | None = None, status: str = "READY_FOR_IMPL") -> Path:
+        _init_temp_git_repo(ws)
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "s15 test",
+                "requirement": "验证 P0/P1 缓存治理与性能优化",
+                "tier": "M",
+                "profile": "balanced",
+                "status": status,
+                "model_display_names": dict(helper_ns["TIER_MODEL_MATRIX"]["balanced"]["M"]),
+                "models": dict(helper_ns["TIER_MODEL_MATRIX"]["balanced"]["M"]),
+                "git_baseline": {"is_git_repo": True, "base_head": base_head, "branch": branch, "initial_dirty_files": []},
+                "plan_contract": {
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": full_cmds if full_cmds is not None else ["python3 -c 'print(1)'"],
+                    "ac_ids": ["AC-1"],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+                "last_review": (
+                    {"verdict": "APPROVED", "p0_count": 0, "p1_count": 0, "p2_count": 1, "p2_issues": ["app.py:1 — 可选注释优化"]}
+                    if status == "APPROVED"
+                    else None
+                ),
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: ok.\n", encoding="utf-8")
+        return tdir
+
+    # 15a (P0-1): transcript.jsonl unit tests + ManagedSession active context & safe fallback
+    with tempfile.TemporaryDirectory() as app_tmp:
+        app_dir = Path(app_tmp)
+        old_env = os.environ.get("AGY_APP_DATA_DIR")
+        os.environ["AGY_APP_DATA_DIR"] = str(app_dir)
+        try:
+            read_tx = helper_ns["_read_transcript_active_context_tokens"]
+            assert read_tx("") is None
+            assert read_tx("../escape") is None
+            assert read_tx("a/b") is None
+            assert read_tx("a\\b") is None
+            assert read_tx("missing-cid") is None
+            _write_transcript(app_dir, "cid-valid", [
+                "",
+                "{not valid json",
+                json.dumps({"type": "USER_INPUT", "input_tokens": 999999}),
+                json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 40000, "cache_read_tokens": 10000}),
+                json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 35000, "cache_read_tokens": 85000}),
+                json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 0, "cache_read_tokens": 0}),
+            ])
+            assert read_tx("cid-valid") == 120_000
+        finally:
+            if old_env is None:
+                os.environ.pop("AGY_APP_DATA_DIR", None)
+            else:
+                os.environ["AGY_APP_DATA_DIR"] = old_env
+
+    # 15a+15b E2E: default context_watermark_tokens=140000, local_gate_fix_watermark_tokens=160000,
+    # transcript=148k warm-reuses in LocalGateFix (<160k) but reboots in Phase 5 Fix (>=140k);
+    # transcript=120k with inflated cumulative tokens_used=260k stays warm in Phase 5 Fix (<140k).
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        _init_temp_git_repo(ws)
+        init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "s15 defaults"})
+        mcp_cp = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))["context_policy"]
+        assert mcp_cp["context_watermark_tokens"] == 140000, mcp_cp
+        assert mcp_cp["local_gate_fix_watermark_tokens"] == 160000, mcp_cp
+        assert mcp_cp["dual_session_patch_bytes"] == 35000, mcp_cp
+        assert mcp_cp["dual_session_min_files"] == 6, mcp_cp
+        assert mcp_cp["recheck_standards_max_chars"] == 4000, mcp_cp
+
+    with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as app_tmp:
+        ws, app_dir = Path(ws_tmp), Path(app_tmp)
+        tid = "20261224-s15-tx-gate"
+        tdir = _setup_s15_repo(ws, tid, full_cmds=["python3 -c 'import pathlib, sys; sys.exit(0 if pathlib.Path(\"ok.flag\").exists() else 1)'"])
+        old_env = os.environ.get("AGY_APP_DATA_DIR")
+        os.environ["AGY_APP_DATA_DIR"] = str(app_dir)
+        try:
+            work_cids: list[str] = []
+            work_turn = [0]
+            rev_turn = [0]
+            w_ctr = [0]
+
+            class TxGateAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    if "Work Agent" in role:
+                        w_ctr[0] += 1
+                        self.conversation_id = f"tx-work-{w_ctr[0]}"
+                    else:
+                        self.conversation_id = "tx-rev-1"
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            work_turn[0] += 1
+                            work_cids.append(self.conversation_id)
+                            if work_turn[0] == 1:
+                                # Transcript=148k (>=140k, <160k): LocalGateFix MUST warm-reuse!
+                                _write_transcript(app_dir, self.conversation_id, [
+                                    json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 28_000, "cache_read_tokens": 120_000}),
+                                ])
+                                return {"round": 1, "tests_passed": True, "impl_markdown": "missing ok.flag", "summary": "r1"}
+                            if work_turn[0] == 2:
+                                (ws / "ok.flag").write_text("ok", encoding="utf-8")
+                                _write_transcript(app_dir, self.conversation_id, [
+                                    json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 28_000, "cache_read_tokens": 120_000}),
+                                ])
+                                return {"round": 1, "tests_passed": True, "impl_markdown": "fixed gate", "summary": "gate-fixed"}
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "fixed p1", "summary": "r2"}
+                        rev_turn[0] += 1
+                        axis = "standards" if rev_turn[0] % 2 == 1 else "spec"
+                        if rev_turn[0] <= 2:
+                            return {
+                                "axis": axis,
+                                "passed": False if axis == "standards" else True,
+                                "p0_issues": [],
+                                "p1_issues": ([{"location": "app.py:1", "title": "fix me", "evidence": "ev", "fix_criteria": "fc"}] if axis == "standards" else []),
+                                "p2_issues": [],
+                                "markdown_report": "r1",
+                                "summary": "r1",
+                            }
+                        return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                    return _turn()
+
+            _, logs_tx = _exec_workflow(
+                {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                ws,
+                TxGateAgent,
+                fake_tokens_used=lambda h: {"input_tokens": 20_000, "cache_read_tokens": 5_000, "output_tokens": 200, "total_tokens": 25_200},
+            )
+            assert work_cids[0] == work_cids[1], f"LocalGateFix at 148k must warm reuse (<160k): {work_cids}"
+            assert work_cids[2] != work_cids[0], f"Phase 5 Fix at 148k must reboot (>=140k): {work_cids}"
+            assert any("measured_transcript" in l for l in logs_tx), logs_tx
+            st_tx = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            assert st_tx["context_policy"]["context_watermark_tokens"] == 140000
+            assert st_tx["context_policy"]["local_gate_fix_watermark_tokens"] == 160000
+        finally:
+            if old_env is None:
+                os.environ.pop("AGY_APP_DATA_DIR", None)
+            else:
+                os.environ["AGY_APP_DATA_DIR"] = old_env
+
+    # Transcript=120k overrides inflated cumulative tokens_used=260k -> stays warm in Phase 5 Fix
+    with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as app_tmp:
+        ws, app_dir = Path(ws_tmp), Path(app_tmp)
+        tid = "20261224-s15-tx-inflate"
+        _setup_s15_repo(ws, tid)
+        old_env = os.environ.get("AGY_APP_DATA_DIR")
+        os.environ["AGY_APP_DATA_DIR"] = str(app_dir)
+        try:
+            w_cids: list[str] = []
+            w_ctr = [0]
+            r_turn = [0]
+
+            class InflateAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    if "Work Agent" in role:
+                        w_ctr[0] += 1
+                        self.conversation_id = f"inf-work-{w_ctr[0]}"
+                    else:
+                        self.conversation_id = "inf-rev-1"
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            w_cids.append(self.conversation_id)
+                            _write_transcript(app_dir, self.conversation_id, [
+                                json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 20_000, "cache_read_tokens": 100_000}),
+                            ])
+                            return {"round": len(w_cids), "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        r_turn[0] += 1
+                        axis = "standards" if r_turn[0] % 2 == 1 else "spec"
+                        if r_turn[0] == 1:
+                            return {
+                                "axis": axis, "passed": False, "p0_issues": [],
+                                "p1_issues": [{"location": "app.py:1", "title": "issue", "evidence": "ev", "fix_criteria": "fc"}],
+                                "p2_issues": [], "markdown_report": "r1", "summary": "r1",
+                            }
+                        return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                    return _turn()
+
+            _exec_workflow(
+                {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                ws,
+                InflateAgent,
+                fake_tokens_used=lambda h: {"input_tokens": 260_000, "cache_read_tokens": 0, "output_tokens": 200, "total_tokens": 260_200},
+            )
+            assert w_cids[0] == w_cids[1], f"Transcript 120k must keep session warm despite inflated tokens_used 260k: {w_cids}"
+        finally:
+            if old_env is None:
+                os.environ.pop("AGY_APP_DATA_DIR", None)
+            else:
+                os.environ["AGY_APP_DATA_DIR"] = old_env
+
+    # 15c (P0-2): updated_full_verify_commands ignored on non-gate-fix turns, adopted when empty, injected into Fix & P2 prompts
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s15-cmd-guard"
+        active_cmd = "python3 -c 'print(\"ACTIVE_CMD\")'"
+        tdir = _setup_s15_repo(ws, tid, full_cmds=[active_cmd])
+        fix_prompts: list[str] = []
+        r_turn = [0]
+
+        class CmdGuardAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        fix_prompts.append(prompt)
+                        # Attempt to overwrite active full_verify_commands on non-gate-fix turns (R1 & R2)
+                        return {
+                            "round": len(fix_prompts),
+                            "tests_passed": True,
+                            "impl_markdown": "ok",
+                            "summary": "ok",
+                            "updated_full_verify_commands": ["python3 -c 'print(\"STALE_CMD\")'"],
+                        }
+                    r_turn[0] += 1
+                    axis = "standards" if r_turn[0] % 2 == 1 else "spec"
+                    if r_turn[0] == 1:
+                        return {
+                            "axis": axis, "passed": False, "p0_issues": [],
+                            "p1_issues": [{"location": "app.py:1", "title": "p1", "evidence": "ev", "fix_criteria": "fc"}],
+                            "p2_issues": [], "markdown_report": "r1", "summary": "r1",
+                        }
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs_cg = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            CmdGuardAgent,
+        )
+        assert any("ignored updated_full_verify_commands on non-gate-fix turn" in l for l in logs_cg), logs_cg
+        st_cg = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_cg["plan_contract"]["full_verify_commands"] == [active_cmd], st_cg["plan_contract"]
+        assert len(fix_prompts) == 2
+        assert "ACTIVE_CMD" in fix_prompts[1] and "禁止将其改回初始规划中的旧命令" in fix_prompts[1]
+
+    # Empty initial full_verify_commands (and no fast fallback) allows adoption on R1
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s15-cmd-empty"
+        tdir = _setup_s15_repo(ws, tid, full_cmds=[])
+        st_init_ce = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        st_init_ce["plan_contract"]["fast_verify_commands"] = []
+        (tdir / "state.json").write_text(json.dumps(st_init_ce, ensure_ascii=False), encoding="utf-8")
+        new_cmd = "python3 -c 'print(\"ADOPTED\")'"
+
+        class CmdEmptyAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        return {
+                            "round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok",
+                            "updated_full_verify_commands": [new_cmd],
+                        }
+                    axis = "standards" if "Standards" in self.role or "standards" in prompt.lower() else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            CmdEmptyAgent,
+        )
+        st_ce = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_ce["plan_contract"]["full_verify_commands"] == [new_cmd]
+
+    # Planner prompt mentions quick executability & environment dependency separation
+    assert "快速可执行性核验" in wf_src and "环境依赖" in wf_src
+
+    # 15d (P1-1): _classify_standards_priority, priority ordering & P2 business doc folding + compact recheck/P2 prefix
+    prio_fn = helper_ns["_classify_standards_priority"]
+    assert prio_fn("AGENTS.md") == 0
+    assert prio_fn(".claude/rules/security.md") == 0
+    assert prio_fn("docs/CODING_STANDARDS.md") == 0
+    assert prio_fn("agent-rules/extra.md") == 0
+    assert prio_fn("misc/notes.md") == 1
+    assert prio_fn("knowledge/business/order.md") == 2
+    assert prio_fn("knowledge/business/order_rules.md") == 2
+    assert prio_fn("knowledge/business/rules.md") == 2
+    assert prio_fn("knowledge/business/security_rules.md") == 0
+    assert prio_fn("knowledge/identity/persona.md") == 2
+    assert prio_fn("knowledge/templates/reply.md") == 2
+    assert prio_fn("docs/overview.md") == 2
+    assert prio_fn("GLOSSARY.md") == 2
+
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        (ws / ".claude" / "rules").mkdir(parents=True)
+        (ws / "knowledge" / "business").mkdir(parents=True)
+        (ws / "misc").mkdir(parents=True)
+        (ws / "AGENTS.md").write_text(
+            "# Entry\nSee `knowledge/business/order.md`, `misc/notes.md`, `.claude/rules/security.md`.\n",
+            encoding="utf-8",
+        )
+        (ws / "knowledge" / "business" / "order.md").write_text(
+            "# Order Domain\n" + ("biz detail line\n" * 60) + "## Pricing\nmore\n",
+            encoding="utf-8",
+        )
+        (ws / "misc" / "notes.md").write_text("# Misc Notes\nshort neutral note.\n", encoding="utf-8")
+        (ws / ".claude" / "rules" / "security.md").write_text("# Security Rules\nNever leak tokens.\n", encoding="utf-8")
+
+        wf_files, full_ex = helper_ns["_collect_standards_excerpt"](ws, max_total_chars=4000)
+        mcp_files = mcp_mod.discover_standards_files(ws)
+        assert wf_files == [
+            "AGENTS.md", ".claude/rules/security.md", "misc/notes.md", "knowledge/business/order.md"
+        ], wf_files
+        assert mcp_files == wf_files, mcp_files
+        assert "Never leak tokens." in full_ex
+        assert "业务/领域知识文档，按需定向 `read_file`" in full_ex
+        assert "章节索引:" in full_ex and "# Order Domain (L1)" in full_ex
+        assert "biz detail line" not in full_ex
+
+    # E2E: p2_fix_mode uses compact_standards_excerpt (recheck_standards_max_chars) + injects active_full_verify_note
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s15-p2-compact"
+        active_cmd = "python3 -c 'print(\"P2_ACTIVE\")'"
+        _setup_s15_repo(ws, tid, full_cmds=[active_cmd], status="APPROVED")
+        tail_marker = "UNIQUE_P2_COMPACT_TAIL_MARKER_999"
+        (ws / "AGENTS.md").write_text("# Rules\n" + ("R" * 4500) + "\n" + tail_marker + "\n", encoding="utf-8")
+        p2_prompts: list[str] = []
+
+        class P2CompactAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        p2_prompts.append(prompt)
+                        return {"round": 2, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    axis = "standards" if "Standards" in prompt or "standards" in self.role.lower() else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _exec_workflow(
+            {"task_id": tid, "p2_fix_all": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            P2CompactAgent,
+        )
+        assert len(p2_prompts) == 1
+        assert tail_marker not in p2_prompts[0], "p2_fix_mode must use compact_standards_excerpt (4000 chars)"
+        assert "P2_ACTIVE" in p2_prompts[0] and "禁止将其改回初始规划中的旧命令" in p2_prompts[0]
+
+    # 15e (P1-2): 6 files + ~22KB patch triggers dual-session-parallel on R1 (not p2_fix_mode), and Turn 2 reuse constraint
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s15-6files"
+        _setup_s15_repo(ws, tid)
+        for i in range(6):
+            p = ws / f"mod_{i}.py"
+            p.write_text("# init\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add 6 mods"], cwd=str(ws), check=True)
+        tdir = ws / ".handoff" / tid
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        st_6 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        st_6["git_baseline"]["base_head"] = base_head
+        (tdir / "state.json").write_text(json.dumps(st_6, ensure_ascii=False), encoding="utf-8")
+        for i in range(6):
+            (ws / f"mod_{i}.py").write_text(
+                f"DATA_{i} = [\n" + ("    'six_file_dual_routing_line_padding',\n" * 88) + "]\n",
+                encoding="utf-8",
+            )
+
+        class SixFilesAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    axis = "standards" if "Standards Reviewer" in self.role else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs_6f = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            SixFilesAgent,
+        )
+        assert any("mode=dual-session-parallel" in l and "files=6 (min_files=6)" in l for l in logs_6f), logs_6f
+
+    # single-session-two-turn Turn 2 reuse constraint
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s15-turn2-reuse"
+        _setup_s15_repo(ws, tid)
+        rev_prompts: list[str] = []
+
+        class Turn2ReuseAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.conversation_id = "t2-rev"
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    rev_prompts.append(prompt)
+                    axis = "standards" if len(rev_prompts) == 1 else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs_t2 = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            Turn2ReuseAgent,
+        )
+        assert any("mode=single-session-two-turn" in l for l in logs_t2), logs_t2
+        assert len(rev_prompts) == 2
+        assert "直接复用 Turn 1 已核验的源码上下文与 Phase 3.5 门禁/git 状态" in rev_prompts[1]
+        assert "严禁重复执行 `git status` / `git branch`" in rev_prompts[1]
+
+    # 15f (AC-6): plugin.json remains 2.1.4
+    assert json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.1.4"
 
 
 def main() -> None:
@@ -3520,7 +4027,10 @@ def main() -> None:
     print("13. Workflow E2E (v2.1.3: frozen model attribution, p2_issues schema/prompt, Tier-L tighten, suggested_commit 0-token reuse, routed standards & Scout->Planner dedup): PASS")
 
     run_workflow_perf_and_cost_opt_tests()
-    print("14. Workflow E2E (P0-1~P1-3: recheck lightweight prefix, Turn-2 dedup, 18k standards TOC, TTL=270/50KB, p2_reviewer routing & anchor discipline): PASS")
+    print("14. Workflow E2E (P0-1~P1-3: recheck lightweight prefix, Turn-2 dedup, 18k standards TOC, TTL=270/35KB, p2_reviewer routing & anchor discipline): PASS")
+
+    run_workflow_p0_p1_cache_governance_tests()
+    print("15. Workflow E2E (P0-1 transcript active context 140k/160k, P0-2 verify cmd guard, P1-1 standards priority & compact prefix, P1-2 35KB/6-files & Turn-2 reuse): PASS")
 
 
 if __name__ == "__main__":

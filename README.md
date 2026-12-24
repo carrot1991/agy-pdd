@@ -5,7 +5,7 @@
   <p>缓存优先、分级路由（S/M/L）、0-Token 本地门禁、独立双轴 Code Review、极省自动收尾与 P2 顺手修复闭环</p>
   <!-- plugin-badges:start -->
   <p>
-    <a href="https://github.com/carrot1991/agy-pdd/-/releases"><img src="https://img.shields.io/badge/Release-v2.1.5-2563eb" height="20" alt="Release v2.1.5" /></a>
+    <a href="https://github.com/carrot1991/agy-pdd/-/releases"><img src="https://img.shields.io/badge/Release-v2.1.6-2563eb" height="20" alt="Release v2.1.6" /></a>
     <a href="https://github.com/carrot1991/agy-pdd/-/tags"><img src="https://img.shields.io/badge/Tags-SemVer-0ea5e9" height="20" alt="Tags SemVer" /></a>
     <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-Keep%20a%20Changelog-16a34a" height="20" alt="Changelog" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
@@ -231,15 +231,17 @@ python3 scripts/release.py sync-gitlab-releases
 
 完整变更记录请查看 [CHANGELOG.md](CHANGELOG.md) 或 [GitLab Releases](https://github.com/carrot1991/agy-pdd/-/releases)。
 
-### v2.1.5（最新）
+### v2.1.6（最新）
 
-**新增与优化**
-- **生产补丁分流 + R1/P2 单 Turn 独立双轴合并（P0/P1 降本）**：R1 双会话分流全面按生产代码判定（`prod_patch_bytes > 35KB`、`prod_files >= 6 && prod_patch_bytes >= 20KB`，总补丁 `>80KB` 安全兜底），消除单测/文档误拆双会话；Tier S（`<=15KB`）、Tier M 非 `quality` 轻生产改动（`prod_patch_bytes <= 20KB && prod_files <= 3 && payload <= 25k`）及 P2 轻增量（`<=30KB` 或生产增量 `<=18KB`）首轮走 `single-session-single-turn-combined`，R2+ 平滑回退双 Turn 暖复用。
-- **缓存水位实测、冷启摘录与轻量 P2 降档**：优先读取 `transcript.jsonl` 活跃上下文水位（`140k` / `LocalGateFix 135k`）；冷重启 Fix 预注入 `±40` 行带行号源码摘录；轻量 P2 续跑（`<=2` 项或 `3–4` 项单点微调，非 `quality`）自动降档 `Gemini Helium (Medium)` 锁模。
-- **门禁自愈、跨轴合并、输出收敛与观测增强**：静态拦截 `unittest -k` 非法布尔式并维护失败命令黑名单；0-Token Gatekeeper 支持跨轴同位置 `[Standards+Spec]` 去重合并；Standards Reviewer 禁重复探查并加入高信噪比输出收敛纪律；`SKILL.md` 补全 B2 硬判定、`>150k` 止损与 Phase 6 去冗余，MCP `save_plan_handoff` 前置 `AC-1` 契约要求；`FINAL_SUMMARY` 补齐 `branch`/`changed_files` 与 `obs(calls/cold_start_in/eff_in)`。
+**优化与修复**
+- **按 `turn_t0` 计龄与活跃水位分段 TTL**：`ManagedSession` 以请求发起时刻 `turn_t0` 计算 `prefix_age` 并默认开启 `cache_ttl_tiered=True`（`<80k:150s` / `80k–120k:90s` / `>=120k:60s`），避免长输出耗时漏计造成大窗口热复用缓存归零。
+- **放宽 Tier M 单会话双轮复审路由**：`dual_session_patch_bytes` 放宽至 `45000`，`dual_session_raw_patch_bytes` 上调至 `120000` 且要求 `prod_patch_bytes >= 15000` 才触发总补丁兜底，避免大体积测试 diff 误拆双并行；评审提示词禁止对完整内联 diff 文件无界整读。
+- **跨轮 P2 行号偏移去重与测试 Fixture 密钥门禁豁免**：修复 R2+ 行号偏移导致同轴 P2 重复计数（含中文全角冒号剥离）；Phase 3.5 密钥扫描改为按文件分段，测试路径通用密钥赋值降级为非阻塞 warning，高置信度密钥仍全路径硬拦截。
 
 <details>
-<summary>查看历史版本摘要（v2.0.0 - v2.1.4）</summary>
+<summary>查看历史版本摘要（v2.0.0 - v2.1.5）</summary>
+
+- **v2.1.5**：R1/P2 单 Turn 独立双轴合并（Tier S + Tier M 轻生产改动 + P2 轻增量）；生产补丁分流；`transcript.jsonl` 实测水位（140k/135k）；冷重启 `±40` 行源码摘录；轻量 P2 单点微调自动降档 `Helium Medium`；门禁命令自愈、跨轴 `[Standards+Spec]` 合并与 `obs(calls/cold_start_in/eff_in)` 观测口径补齐。
 
 - **v2.1.4**：R2+/P2 复审轻量化冷启动前缀与 Turn 2 增量去重；核心规范 18KB 预算 + 截断目录索引；TTL=270s 调优与 `p2_reviewer` 独立降档；Tier M/S Planner 精确 `file:start-end` 行号锚点下沉。
 - **v2.1.3**：冻结各 Phase 实际执行模型精确归因 `by_model`；对齐 `p2_issues` 纯字符串 Schema；收紧 Tier L 升级规则；Phase 6 优先 0-Token 复用 Work Agent `suggested_commit`；安全展开路由式规范文档；Scout→Planner 去重读；引入 `CHANGELOG.md` 与 `scripts/release.py`。

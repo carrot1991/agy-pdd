@@ -9,6 +9,19 @@
 
 ## [Unreleased]
 
+## [v2.1.6] - 2026-12-24
+
+### 优化
+- **缓存前缀按 `turn_t0` 计龄与活跃水位分段收紧 TTL**：`ManagedSession` 新增记录上一轮请求发起/前缀预填充时刻 `last_turn_start_ts`（`turn_t0`），以 `prefix_age` 替代仅按 `now_done` 计算 `idle`，避免长输出生成耗时漏计导致的隐式缓存驱逐与大窗口全量重算；新增 `cache_ttl_tiered`（默认 `True`）按活跃上下文水位分段收紧有效 TTL（`<80k: 150s`、`80k–120k: 90s`、`>=120k: 60s`，且受 `cache_ttl_seconds=270` 上限约束），日志同步输出 `prefix_age`、`idle` 与 `eff_ttl`。
+- **放宽 Tier M 单会话双轮复审路由并剔除测试 Diff 干扰**：`dual_session_patch_bytes` 默认从 `35000` 放宽至 `45000`，`dual_session_raw_patch_bytes` 兜底阈值上调至 `120000` 并新增 `dual_session_raw_min_prod_patch_bytes`（默认 `15000`），避免纯测试/文档大补丁将 Tier M 误推入异构双会话并行导致无法共享前缀缓存；评审提示词补充禁止对已完整内联 diff 的文件无界整文件重读约束。
+
+### 修复
+- **跨轮 P2 行号偏移去重**：修复 `_deterministic_gatekeeper_merge` 在 R2+ 继承 `prev_p2` 合并时的行号偏移漏判，支持同文件同轴/跨轮剥离行号与标点（含中文全角冒号 `：`）后的描述精确匹配及近距词汇重叠去重，优先保留本轮最新行号与描述，避免虚增 `p2_count` 及误破坏 `p2_work_downgrade` 判定。
+- **本地门禁密钥扫描按文件分段并豁免测试 Fixture**：Phase 3.5 `_run_local_quality_gate` 改为按文件/hunk/untracked 分段扫描新增行，对高置信度密钥（AWS Access Key、Private Key Block）全路径严格硬拦截，对测试路径下的 `Generic Secret Assignment` 降级为非阻塞 warning，消除单测假凭据误触发 `LocalGateFix` 回环。
+
+### 工程化
+- **回归测试与文档同步**：`scripts/handoff_mcp_server.py`、`skills/agy-pdd/SKILL.md`、`rules/handoff-protocol.md` 与 `README.md` 同步对齐新参数与策略口径；`scripts/validate_plugin.py` 补齐分段 TTL、Tier M 单会话复审路由、跨轮 P2 行号偏移去重与密钥分段扫描回归用例。
+
 ## [v2.1.5] - 2026-12-24
 
 ### 新增
@@ -117,7 +130,8 @@
 ### 新增
 - 重构为 Cache-First、Tier-Routed（S/M/L）、0-Token 本地门禁与 0-Token Python Gatekeeper 双轴评审闭环架构。
 
-[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.1.5...main
+[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.1.6...main
+[v2.1.6]: https://github.com/carrot1991/agy-pdd/compare/v2.1.5...v2.1.6
 [v2.1.5]: https://github.com/carrot1991/agy-pdd/compare/v2.1.4...v2.1.5
 [v2.1.4]: https://github.com/carrot1991/agy-pdd/compare/v2.1.3...v2.1.4
 [v2.1.3]: https://github.com/carrot1991/agy-pdd/compare/v2.1.2...v2.1.3

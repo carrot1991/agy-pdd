@@ -228,11 +228,21 @@ _HIGH_PRIORITY_STD_TOKENS = {
 _HIGH_PRIORITY_STD_SUBSTRS = (
     "security", "coding", "guardrail", "standard", "convention", "testing", "quality",
 )
-_LOW_PRIORITY_STD_PREFIXES = ("knowledge/", "docs/", "templates/", "wiki/")
+_LOW_PRIORITY_STD_PREFIXES = (
+    "knowledge/", "prompts/", "docs/business/", "docs/product/", "docs/ops/",
+    "docs/support/", "scripts/prompts/", "personas/", "playbooks/",
+    "docs/", "templates/", "wiki/",
+)
 _LOW_PRIORITY_STD_NAMES = {
     "glossary.md", "domain.md", "identity.md", "business.md",
     "persona.md", "product.md", "prd.md", "faq.md", "onboarding.md",
+    "prompt.md", "system_prompt.md", "role.md", "sop.md",
+    "playbook.md", "script.md", "scripts.md", "handbook.md",
 }
+_NON_CODING_KNOWLEDGE_PREFIXES = (
+    "knowledge/", "prompts/", "docs/business/", "docs/product/", "docs/ops/",
+    "docs/support/", "scripts/prompts/", "personas/", "playbooks/",
+)
 _ROUTED_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)#\s]+\.md)(?:#[^)]*)?\)", re.IGNORECASE)
 _ROUTED_MD_TICK_RE = re.compile(r"`([^`\r\n]+?\.md)`", re.IGNORECASE)
 
@@ -248,8 +258,8 @@ def _classify_standards_priority(rel_path: str) -> int:
     if low.startswith(_HIGH_PRIORITY_STD_PREFIXES):
         return 0
     tokens = {tok for tok in re.split(r"[^a-z0-9]+", low) if tok}
-    if low.startswith("knowledge/"):
-        # Under knowledge/, avoid elevating business docs via generic words (rule/rules/style/standard).
+    if low.startswith(_NON_CODING_KNOWLEDGE_PREFIXES):
+        # Under non-coding knowledge dirs, avoid elevating business/role docs via generic words (rule/rules/style/standard).
         if tokens & {"security", "coding", "guardrail"}:
             return 0
         return 2
@@ -768,6 +778,7 @@ def validate_plan_contract(
     fast_verify_commands: list[str] | None = None,
     full_verify_commands: list[str] | None = None,
     parallel_groups: list[dict[str, Any]] | None = None,
+    target_ranges: list[str] | None = None,
 ) -> dict[str, Any]:
     """Deterministic 0-token contract check on 01-plan-handoff.md."""
     ac_ids = sorted(set(re.findall(r"\bAC-\d+\b", content)))
@@ -839,6 +850,12 @@ def validate_plan_contract(
         warnings.append("parallel_groups contain overlapping file sets; parallel implementation will be disabled.")
         valid_parallel_groups = []
 
+    clean_target_ranges = [
+        str(r).strip()
+        for r in (target_ranges or [])
+        if isinstance(r, str) and str(r).strip()
+    ]
+
     return {
         "contract_ok": len(warnings) == 0,
         "warnings": warnings,
@@ -849,6 +866,7 @@ def validate_plan_contract(
         "fast_verify_commands": clean_fast,
         "full_verify_commands": clean_full,
         "parallel_groups": valid_parallel_groups,
+        "target_ranges": clean_target_ranges,
     }
 
 
@@ -1213,6 +1231,8 @@ def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
             "p2_single_turn_max_bytes": 30000,
             "p2_single_turn_prod_max_bytes": 18000,
             "r2_reboot_single_turn_max_prod_bytes": 15000,
+            "standards_max_chars": 18000,
+            "work_standards_max_chars": 8000,
             "recheck_standards_max_chars": 4000,
             "inline_diff_max_bytes": 25000,
         },
@@ -1293,6 +1313,7 @@ def tool_save_plan_handoff(args: dict[str, Any]) -> dict[str, Any]:
         fast_verify_commands=args.get("fast_verify_commands"),
         full_verify_commands=args.get("full_verify_commands"),
         parallel_groups=args.get("parallel_groups"),
+        target_ranges=args.get("target_ranges"),
     )
     state["plan_contract"] = contract
     state["status"] = "READY_FOR_IMPL"
@@ -2038,6 +2059,12 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Real executable full-suite verification commands run by Phase 3.5 Local Gate (no placeholders).",
                 },
                 "parallel_groups": {"type": "array", "items": {"type": "object"}, "default": []},
+                "target_ranges": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "default": [],
+                    "description": "Optional target code line ranges (e.g. 'src/foo.py:100-180') for 0-token Work R1 pre-injection.",
+                },
                 "planner_session_id": {"type": "string"},
             },
         },

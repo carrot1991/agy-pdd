@@ -241,6 +241,16 @@ def validate_structure() -> list[str]:
             "primary_implementer_model",
             "run_session_ids",
             "_record_run_session_id",
+            "_NON_CODING_KNOWLEDGE_PREFIXES",
+            "_extract_target_range_excerpts",
+            "standards_max_chars",
+            "work_standards_max_chars",
+            "work_standards_excerpt",
+            "spec_static_prefix",
+            "target_ranges",
+            "禁止在规划阶段执行耗时全量基线测试套件",
+            "禁止预写大段完整实现代码",
+            "已预注入范围禁止无界整文件重读",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -277,6 +287,10 @@ def validate_structure() -> list[str]:
             "dual_session_raw_min_prod_patch_bytes",
             "r2_reboot_single_turn_max_prod_bytes",
             "primary_implementer_model",
+            "_NON_CODING_KNOWLEDGE_PREFIXES",
+            "standards_max_chars",
+            "work_standards_max_chars",
+            "target_ranges",
         ):
             if mcp_tok not in mcp_src:
                 errors.append(f"handoff_mcp_server.py missing v2.1.3 token: {mcp_tok}")
@@ -2591,6 +2605,7 @@ def run_workflow_v213_fixes_and_savings_tests() -> None:
         "ROUTED_STANDARDS_SOURCES", "_CORE_STD_NAMES", "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
         "_HIGH_PRIORITY_STD_NAMES", "_HIGH_PRIORITY_STD_PREFIXES", "_HIGH_PRIORITY_STD_TOKENS",
         "_HIGH_PRIORITY_STD_SUBSTRS", "_LOW_PRIORITY_STD_PREFIXES", "_LOW_PRIORITY_STD_NAMES",
+        "_NON_CODING_KNOWLEDGE_PREFIXES",
         "_matches_any_keyword", "_matches_tier_l", "_infer_tier",
         "_format_usage_metrics", "_format_by_model_summary",
         "_validate_suggested_commit", "_classify_standards_priority",
@@ -3006,6 +3021,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
         "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
         "_HIGH_PRIORITY_STD_NAMES", "_HIGH_PRIORITY_STD_PREFIXES", "_HIGH_PRIORITY_STD_TOKENS",
         "_HIGH_PRIORITY_STD_SUBSTRS", "_LOW_PRIORITY_STD_PREFIXES", "_LOW_PRIORITY_STD_NAMES",
+        "_NON_CODING_KNOWLEDGE_PREFIXES",
         "_extract_model_overrides", "_resolve_tier_models",
         "_classify_standards_priority",
         "_extract_routed_markdown_paths", "_extract_markdown_toc_after",
@@ -3609,6 +3625,7 @@ def run_workflow_p0_p1_cache_governance_tests() -> None:
         "TIER_MODEL_MATRIX", "ROUTED_STANDARDS_SOURCES", "_CORE_STD_NAMES",
         "_HIGH_PRIORITY_STD_NAMES", "_HIGH_PRIORITY_STD_PREFIXES", "_HIGH_PRIORITY_STD_TOKENS",
         "_HIGH_PRIORITY_STD_SUBSTRS", "_LOW_PRIORITY_STD_PREFIXES", "_LOW_PRIORITY_STD_NAMES",
+        "_NON_CODING_KNOWLEDGE_PREFIXES",
         "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
         "_resolve_antigravity_app_data_dir", "_read_transcript_planner_stats", "_read_transcript_active_context_tokens",
         "_classify_standards_priority", "_extract_routed_markdown_paths",
@@ -4447,6 +4464,7 @@ def run_workflow_v215_p0_p1_optimizations_tests() -> None:
         "TIER_MODEL_MATRIX", "ROUTED_STANDARDS_SOURCES", "_CORE_STD_NAMES",
         "_HIGH_PRIORITY_STD_NAMES", "_HIGH_PRIORITY_STD_PREFIXES", "_HIGH_PRIORITY_STD_TOKENS",
         "_HIGH_PRIORITY_STD_SUBSTRS", "_LOW_PRIORITY_STD_PREFIXES", "_LOW_PRIORITY_STD_NAMES",
+        "_NON_CODING_KNOWLEDGE_PREFIXES",
         "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
         "_ISSUE_LOC_RE", "_ISSUE_AXIS_PREFIX_RE", "_ISSUE_ID_STOPWORDS", "_ISSUE_CJK_STOPWORDS",
         "_utc_now", "_persist_state", "_is_secret_file_path", "_is_test_path",
@@ -4459,6 +4477,7 @@ def run_workflow_v215_p0_p1_optimizations_tests() -> None:
         "_merge_cross_axis_items", "_normalize_issue_desc_no_loc",
         "_can_same_axis_or_shifted_p2_merge", "_dedup_p2_line_shifted",
         "_format_structured_issues", "_deterministic_gatekeeper_merge",
+        "_render_source_excerpts",
         "_extract_issue_source_excerpts",
     }
     for node in wf_tree.body:
@@ -6433,6 +6452,286 @@ def run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests() -> None:
             assert tok in txt, (label, tok)
 
 
+def run_workflow_v220_planner_r1_preinject_and_standards_budget_tests() -> None:
+    """Validate Planner slimming, target_ranges pre-injection, non-coding doc folding & role-tiered standards budgets."""
+    wf_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = wf_path.read_text(encoding="utf-8")
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_v220_s22", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    ns: dict[str, Any] = {"WORKSPACES": [], "ARGS": {}, "phase": lambda *_a, **_kw: None, "log": lambda *_a, **_kw: None}
+    exec(compile(prefix_src, str(wf_path), "exec"), ns)
+
+    # 22a (AC-1): PLAN_SCHEMA, _validate_plan_contract & MCP schema/init_workflow defaults
+    plan_schema_str = wf_src.split("PLAN_SCHEMA = {", 1)[1].split("PLAN_CRITIQUE_SCHEMA", 1)[0]
+    assert '"target_ranges"' in plan_schema_str and '"target_ranges"' not in plan_schema_str.split('"required":', 1)[1].split("]", 1)[0]
+    save_tool = next(t for t in mcp_mod.TOOLS if t["name"] == "save_plan_handoff")
+    assert "target_ranges" in save_tool["inputSchema"]["properties"]
+    assert "target_ranges" not in save_tool["inputSchema"].get("required", [])
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+        c_with = ns["_validate_plan_contract"](ws, "# Plan\nAC-1 ok\n", ["app.py"], ["python3 -m py_compile app.py"], ["python3 -m py_compile app.py"], [], ["app.py:1-1", "  ", 123, "app.py:L1"])
+        assert c_with["contract_ok"] is True and c_with["target_ranges"] == ["app.py:1-1", "app.py:L1"], c_with
+        c_none = ns["_validate_plan_contract"](ws, "# Plan\nAC-1 ok\n", ["app.py"], ["python3 -m py_compile app.py"], ["python3 -m py_compile app.py"], [])
+        assert c_none["contract_ok"] is True and c_none["target_ranges"] == [], c_none
+        mc_with = mcp_mod.validate_plan_contract(ws, "# Plan\nAC-1 ok\n", planned_files=["app.py"], target_ranges=["app.py:1-1", "", None])
+        assert mc_with["target_ranges"] == ["app.py:1-1"], mc_with
+        mc_none = mcp_mod.validate_plan_contract(ws, "# Plan\nAC-1 ok\n", planned_files=["app.py"])
+        assert mc_none["target_ranges"] == [], mc_none
+
+        init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "check std budgets"})
+        cp = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))["context_policy"]
+        assert cp["standards_max_chars"] == 18000 and cp["work_standards_max_chars"] == 8000 and cp["recheck_standards_max_chars"] == 4000, cp
+        save_res = mcp_mod.tool_save_plan_handoff({
+            "workspace_path": str(ws),
+            "task_id": init_res["task_id"],
+            "content": "# Plan\n- AC-1: ok\n",
+            "planned_files": ["app.py"],
+            "fast_verify_commands": ["python3 -m py_compile app.py"],
+            "full_verify_commands": ["python3 -m py_compile app.py"],
+            "target_ranges": ["app.py:1-1", "  "],
+        })
+        assert save_res["plan_contract"]["target_ranges"] == ["app.py:1-1"], save_res
+
+    # 22b (AC-2): _extract_target_range_excerpts parsing, merging, security & budgets
+    extract_fn = ns["_extract_target_range_excerpts"]
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as out_dir:
+        ws = Path(tmpdir)
+        outside = Path(out_dir) / "outside.py"
+        outside.write_text("SECRET_OUTSIDE = 1\n", encoding="utf-8")
+        (ws / "src").mkdir()
+        (ws / "src" / "a.py").write_text("\n".join(f"line_{i} = {i}" for i in range(1, 61)) + "\n", encoding="utf-8")
+        (ws / "src" / "big.py").write_text("\n".join(f"BIG_{i:03d} = {'X' * 50}" for i in range(1, 201)) + "\n", encoding="utf-8")
+        (ws / "src" / "bin.dat").write_bytes(b"\x00\x01\x02binary\n")
+        (ws / ".env").write_text("API_KEY=supersecret\n", encoding="utf-8")
+        (ws / "credentials.json").write_text('{"token":"secret"}\n', encoding="utf-8")
+        (ws / "sub").mkdir()
+        esc_link = ws / "src" / "escape.py"
+        try:
+            esc_link.symlink_to(outside)
+        except OSError:
+            pass
+
+        ex = extract_fn(ws, [
+            "`./src\\a.py:L15-L12`",  # swapped + backticks + ./ + backslash + L-prefix
+            "src/a.py:25",            # overlapping/adjacent after ±10 expand -> merges with L2-L25
+            "src/a.py:55-58",         # disjoint block
+            "src/a.py:999-1005",      # beyond EOF -> ignored
+            "src/a.py:0-0",           # invalid line -> ignored
+            "/etc/passwd:1-3",
+            "C:/secret/a.py:1-3",
+            "../outside.py:1-3",
+            "src/escape.py:1-3",
+            ".env:1-1",
+            "credentials.json:1-1",
+            "src/missing_new.py:1-5",
+            "sub:1-1",
+            "src/bin.dat:1-1",
+        ], context_lines=10)
+        assert "### `src/a.py` (L2-L35)" in ex, ex
+        assert "### `src/a.py` (L45-L60)" in ex, ex
+        assert "  12 | line_12 = 12" in ex and "  25 | line_25 = 25" in ex
+        for bad in ("SECRET_OUTSIDE", "API_KEY", "supersecret", "credentials", "passwd", "binary", "missing_new"):
+            assert bad not in ex, (bad, ex)
+
+        assert extract_fn(ws, []) == ""
+        assert extract_fn(ws, ["/etc/passwd:1-2", "../x.py:1-2", "src/missing.py:1-2"]) == ""
+
+        # File & total budget trimming
+        ex_file_cap = extract_fn(ws, ["src/big.py:1-180"], context_lines=0, max_file_chars=600, max_total_chars=5000)
+        assert "truncated; `src/big.py`" in ex_file_cap, ex_file_cap
+        assert len(ex_file_cap) <= 750, len(ex_file_cap)
+
+        ex_total_cap = extract_fn(ws, ["src/big.py:1-80", "src/a.py:1-60"], context_lines=0, max_file_chars=6000, max_total_chars=500)
+        assert "truncated at total budget 500 chars" in ex_total_cap or "truncated;" in ex_total_cap, ex_total_cap
+
+    # 22c (AC-4): Non-coding knowledge docs always folded + priority parity + high-budget quota protection
+    wf_prio = ns["_classify_standards_priority"]
+    mcp_prio = mcp_mod._classify_standards_priority
+    cases = {
+        "AGENTS.md": 0,
+        "docs/CODING_STANDARDS.md": 0,
+        "CONTRIBUTING.md": 0,
+        ".claude/rules/security.md": 0,
+        "knowledge/business/security_rules.md": 0,
+        "prompts/coding_guardrail.md": 0,
+        "prompts/cs_rules.md": 2,
+        "docs/business/order_standard.md": 2,
+        "docs/product/prd.md": 2,
+        "docs/ops/runbook.md": 2,
+        "docs/support/faq.md": 2,
+        "scripts/prompts/reply.md": 2,
+        "personas/agent_role.md": 2,
+        "playbooks/escalation_rules.md": 2,
+        "misc/prompt.md": 2,
+        "misc/system_prompt.md": 2,
+        "misc/role.md": 2,
+        "misc/sop.md": 2,
+        "misc/playbook.md": 2,
+        "misc/script.md": 2,
+        "misc/scripts.md": 2,
+        "misc/handbook.md": 2,
+    }
+    for rel_p, expected in cases.items():
+        assert wf_prio(rel_p) == expected, (rel_p, wf_prio(rel_p), expected)
+        assert mcp_prio(rel_p) == expected, (rel_p, mcp_prio(rel_p), expected)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        (ws / ".claude" / "rules").mkdir(parents=True)
+        (ws / "prompts").mkdir(parents=True)
+        (ws / "docs" / "business").mkdir(parents=True)
+        (ws / "AGENTS.md").write_text(
+            "# Root\nSee `.claude/rules/security.md`, `prompts/cs_rules.md`, `docs/business/order.md`.\n"
+            + ("R" * 19500) + "\n",
+            encoding="utf-8",
+        )
+        (ws / ".claude" / "rules" / "security.md").write_text("# Security\nHIGH_PRIO_SEC_GUARD_99\n", encoding="utf-8")
+        (ws / "prompts" / "cs_rules.md").write_text("# CS Prompt\n## Tone\nNEVER_INLINE_PROMPT_BODY\n", encoding="utf-8")
+        (ws / "docs" / "business" / "order.md").write_text("# Order Biz\n## Refund\nNEVER_INLINE_BIZ_BODY\n", encoding="utf-8")
+
+        _, hi_ex = ns["_collect_standards_excerpt"](ws, max_total_chars=18000)
+        assert "HIGH_PRIO_SEC_GUARD_99" in hi_ex, "Giant AGENTS.md must not crowd out security.md even at 18k"
+        assert "NEVER_INLINE_PROMPT_BODY" not in hi_ex and "NEVER_INLINE_BIZ_BODY" not in hi_ex
+        assert "章节索引:" not in hi_ex and "## Tone" not in hi_ex and "## Refund" not in hi_ex
+        assert "### `prompts/cs_rules.md` (业务/领域知识文档，按需定向 `read_file`)" in hi_ex
+        assert "### `docs/business/order.md` (业务/领域知识文档，按需定向 `read_file`)" in hi_ex
+
+    # 22d (AC-3 & AC-5): E2E role-tiered budgets + Planner slimming + Work R1 pre-injection + Spec compact prefix
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "prompts").mkdir()
+        (ws / "prompts" / "cs_rules.md").write_text("# CS\nNO_INLINE_CS_SECRET\n", encoding="utf-8")
+        std_body = (
+            "# Standards\nSee `prompts/cs_rules.md`.\n"
+            + ("A" * 4500) + "\nWORK_MARKER_6K\n"
+            + ("B" * 4000) + "\nHIGH_MARKER_10K\n"
+            + ("C" * 1000) + "\n"
+        )
+        (ws / "AGENTS.md").write_text(std_body, encoding="utf-8")
+        (ws / "app.py").write_text("\n".join(f"v{i} = {i}" for i in range(1, 31)) + "\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=ws, check=True)
+
+        captured: list[tuple[str, str]] = []
+
+        class V220Agent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt or ""
+                self.role = role
+                self.model = model
+                self.conversation_id = f"v220-{len(captured) + 1}"
+                if prompt is not None:
+                    captured.append((role, self.prompt))
+
+            def _respond(self):
+                if "Planner" in self.role:
+                    return {
+                        "plan_markdown": "# Plan\n- AC-1: update app.py\n",
+                        "planned_files": ["app.py"],
+                        "fast_verify_commands": ["python3 -m py_compile app.py"],
+                        "full_verify_commands": ["python3 -m py_compile app.py"],
+                        "parallel_groups": [],
+                        "target_ranges": ["app.py:10-15"],
+                        "summary": "ok",
+                    }
+                if "Work Agent" in self.role:
+                    (ws / "app.py").write_text("v1 = 100\n", encoding="utf-8")
+                    return {"round": 1, "tests_passed": True, "impl_markdown": "done", "summary": "done"}
+                axis = "standards" if "Standards" in self.role else "spec"
+                return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+            def __call__(self, prompt, schema=None):
+                captured.append((self.role, prompt))
+                async def _turn():
+                    return self._respond()
+                return _turn()
+
+            def __await__(self):
+                async def _go():
+                    return self._respond()
+                return _go().__await__()
+
+        _exec_workflow(
+            {
+                "requirement": "更新 app.py 逻辑",
+                "tier": "M",
+                "force_dual_session_review": True,
+                "run_local_gate": False,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+                "standards_max_chars": 18000,
+                "work_standards_max_chars": 8000,
+                "recheck_standards_max_chars": 4000,
+            },
+            ws, V220Agent,
+        )
+        planner_p = next(p for r, p in captured if "Planner" in r)
+        work_p = next(p for r, p in captured if "Work Agent" in r)
+        std_p = next(p for r, p in captured if "Standards" in r)
+        spec_p = next(p for r, p in captured if "Spec" in r)
+
+        # Planner slimming, no full baseline, migration check, target_ranges & full 18k standards
+        for tok in ("禁止预写大段完整实现代码", "禁止在规划阶段执行耗时全量基线测试套件", "--collect-only", "迁移/重命名/替换", "target_ranges", "HIGH_MARKER_10K"):
+            assert tok in planner_p, tok
+        # Work R1 gets 8k standards + 0-token pre-injected target range excerpt + guard
+        assert "WORK_MARKER_6K" in work_p and "HIGH_MARKER_10K" not in work_p
+        assert "## 目标代码锚点源码摘录（0-Token 预注入" in work_p
+        assert "已预注入范围禁止无界整文件重读" in work_p
+        assert "  10 | v10 = 10" in work_p and "  15 | v15 = 15" in work_p
+        # Dual-session parallel: Standards gets 18k, Spec gets 4k with identical Layer 1 heading
+        assert "HIGH_MARKER_10K" in std_p
+        assert "WORK_MARKER_6K" not in spec_p and "HIGH_MARKER_10K" not in spec_p
+        assert "## [Layer 1 · Static] 仓库编码规范与工程基线" in spec_p
+        # Non-coding knowledge doc body never appears in any role
+        for r, p in captured:
+            assert "NO_INLINE_CS_SECRET" not in p, r
+
+        # Backward compat: skip_plan=True with legacy plan (no target_ranges) does NOT inject header
+        legacy_tid = "20261224-v220-legacy"
+        legacy_init = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "task_id": legacy_tid, "requirement": "legacy"})
+        mcp_mod.tool_save_plan_handoff({
+            "workspace_path": str(ws),
+            "task_id": legacy_tid,
+            "content": "# Legacy Plan\n- AC-1: ok\n",
+            "planned_files": ["app.py"],
+            "fast_verify_commands": ["python3 -m py_compile app.py"],
+            "full_verify_commands": ["python3 -m py_compile app.py"],
+        })
+        st_leg = json.loads(Path(legacy_init["state_path"]).read_text(encoding="utf-8"))
+        st_leg["plan_contract"].pop("target_ranges", None)
+        Path(legacy_init["state_path"]).write_text(json.dumps(st_leg, ensure_ascii=False), encoding="utf-8")
+        captured.clear()
+        _exec_workflow(
+            {"task_id": legacy_tid, "skip_plan": True, "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws, V220Agent,
+        )
+        legacy_work_p = next(p for r, p in captured if "Work Agent" in r)
+        assert "目标代码锚点源码摘录（0-Token 预注入" not in legacy_work_p
+
+    # 22e (AC-6): Documentation parity check
+    for rel_doc, tokens in (
+        ("rules/handoff-protocol.md", ("standards_max_chars", "work_standards_max_chars", "recheck_standards_max_chars", "target_ranges", "_extract_target_range_excerpts")),
+        ("skills/agy-pdd/SKILL.md", ("standards_max_chars", "work_standards_max_chars", "recheck_standards_max_chars", "target_ranges")),
+        ("skills/plan-handoff/SKILL.md", ("target_ranges", "禁止预写大段完整实现代码", "禁止规划阶段执行耗时全量基线测试套件")),
+        ("skills/impl-handoff/SKILL.md", ("work_standards_max_chars", "target_ranges", "已预注入范围禁止无界整文件重读")),
+        ("agents/planner-reviewer.md", ("target_ranges", "禁止预写大段完整实现代码", "禁止规划阶段执行耗时全量基线测试套件")),
+        ("agents/code-implementer.md", ("target_ranges", "已预注入范围禁止无界整文件重读")),
+    ):
+        txt = (PLUGIN_ROOT / rel_doc).read_text(encoding="utf-8")
+        for tok in tokens:
+            assert tok in txt, (rel_doc, tok)
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -6501,6 +6800,9 @@ def main() -> None:
 
     run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests()
     print("21. Workflow E2E (idle TTL 240/210/150, R2+ dual-session expired small-inc convergence, primary_implementer_model AI-Model preservation, run_session_ids obs isolation): PASS")
+
+    run_workflow_v220_planner_r1_preinject_and_standards_budget_tests()
+    print("22. Workflow E2E (Planner slimming, target_ranges R1 0-token pre-injection, non-coding doc folding & role-tiered standards budgets): PASS")
 
 
 if __name__ == "__main__":

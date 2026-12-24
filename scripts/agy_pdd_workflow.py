@@ -852,11 +852,21 @@ _HIGH_PRIORITY_STD_TOKENS = {
 _HIGH_PRIORITY_STD_SUBSTRS = (
     "security", "coding", "guardrail", "standard", "convention", "testing", "quality",
 )
-_LOW_PRIORITY_STD_PREFIXES = ("knowledge/", "docs/", "templates/", "wiki/")
+_LOW_PRIORITY_STD_PREFIXES = (
+    "knowledge/", "prompts/", "docs/business/", "docs/product/", "docs/ops/",
+    "docs/support/", "scripts/prompts/", "personas/", "playbooks/",
+    "docs/", "templates/", "wiki/",
+)
 _LOW_PRIORITY_STD_NAMES = {
     "glossary.md", "domain.md", "identity.md", "business.md",
     "persona.md", "product.md", "prd.md", "faq.md", "onboarding.md",
+    "prompt.md", "system_prompt.md", "role.md", "sop.md",
+    "playbook.md", "script.md", "scripts.md", "handbook.md",
 }
+_NON_CODING_KNOWLEDGE_PREFIXES = (
+    "knowledge/", "prompts/", "docs/business/", "docs/product/", "docs/ops/",
+    "docs/support/", "scripts/prompts/", "personas/", "playbooks/",
+)
 _ROUTED_MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)#\s]+\.md)(?:#[^)]*)?\)", re.IGNORECASE)
 _ROUTED_MD_TICK_RE = re.compile(r"`([^`\r\n]+?\.md)`", re.IGNORECASE)
 
@@ -872,8 +882,8 @@ def _classify_standards_priority(rel_path: str) -> int:
     if low.startswith(_HIGH_PRIORITY_STD_PREFIXES):
         return 0
     tokens = {tok for tok in re.split(r"[^a-z0-9]+", low) if tok}
-    if low.startswith("knowledge/"):
-        # Under knowledge/, avoid elevating business docs via generic words (rule/rules/style/standard).
+    if low.startswith(_NON_CODING_KNOWLEDGE_PREFIXES):
+        # Under non-coding knowledge dirs, avoid elevating business/role docs via generic words (rule/rules/style/standard).
         if tokens & {"security", "coding", "guardrail"}:
             return 0
         return 2
@@ -1038,13 +1048,8 @@ def _collect_standards_excerpt(ws: Path, max_total_chars: int = 18000) -> tuple[
             continue
         remaining = max_total_chars - used
         prio = _classify_standards_priority(rel)
-        if prio == 2 and (is_low_budget or remaining <= 200 or len(body) > remaining):
-            if is_low_budget:
-                chunk = f"### `{rel}` (业务/领域知识文档，按需定向 `read_file`)"
-            else:
-                toc = _extract_markdown_toc_after(body, 0)
-                toc_block = ("\n章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
-                chunk = f"### `{rel}` (业务/领域知识文档，按需定向 `read_file`){toc_block}"
+        if prio == 2:
+            chunk = f"### `{rel}` (业务/领域知识文档，按需定向 `read_file`)"
             chunks.append(chunk)
             used += len(chunk)
             continue
@@ -1062,8 +1067,15 @@ def _collect_standards_excerpt(ws: Path, max_total_chars: int = 18000) -> tuple[
             1 for r, b in ordered_entries[idx:] if b.strip() and _classify_standards_priority(r) == 0
         )
         file_budget = remaining
-        if is_low_budget and prio == 0 and remaining_high > 1:
-            file_budget = min(remaining, max(600, remaining // remaining_high))
+        if prio == 0 and remaining_high > 1:
+            if is_low_budget:
+                file_budget = min(remaining, max(600, remaining // remaining_high))
+            else:
+                reserve_each = min(4000, max(600, remaining // remaining_high))
+                file_budget = min(
+                    remaining,
+                    max(reserve_each, remaining - (remaining_high - 1) * reserve_each - 400),
+                )
         clipped = body[:file_budget]
         if len(body) > file_budget:
             if is_low_budget:
@@ -1788,7 +1800,7 @@ def _check_invalid_unittest_k_expr(cmd: str) -> str | None:
     return None
 
 
-def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fast_cmds: list[str], full_cmds: list[str], parallel_groups: list[dict]) -> dict:
+def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fast_cmds: list[str], full_cmds: list[str], parallel_groups: list[dict], target_ranges: list[str] | None = None) -> dict:
     ac_ids = sorted(set(re.findall(r"\bAC-\d+\b", plan_md)))
     warnings: list[str] = []
     if not ac_ids:
@@ -1847,6 +1859,12 @@ def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fa
         warnings.append("Overlapping parallel_groups detected; falling back to single Work Agent.")
         valid_groups = []
 
+    clean_target_ranges = [
+        str(r).strip()
+        for r in (target_ranges or [])
+        if isinstance(r, str) and str(r).strip()
+    ]
+
     return {
         "contract_ok": len(warnings) == 0,
         "warnings": warnings,
@@ -1856,6 +1874,7 @@ def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fa
         "fast_verify_commands": clean_fast,
         "full_verify_commands": clean_full,
         "parallel_groups": valid_groups,
+        "target_ranges": clean_target_ranges,
     }
 
 
@@ -2189,38 +2208,15 @@ def _dedup_p2_line_shifted(items: list[str], max_line_shift: int = 40) -> list[s
     return out
 
 
-def _extract_issue_source_excerpts(
-    ws: Path,
-    issues: list[str],
-    context_lines: int = 40,
-    max_file_chars: int = 6000,
-    max_total_chars: int = 16000,
+def _render_source_excerpts(
+    ws_root: Path,
+    intervals_by_file: dict[str, list[tuple[int, int]]],
+    context_lines: int,
+    max_file_chars: int,
+    max_total_chars: int,
+    truncate_label: str,
 ) -> str:
-    """0-Token extraction of merged ±context_lines numbered source snippets for issue locations."""
-    ws_root = ws.resolve()
-    intervals_by_file: dict[str, list[tuple[int, int]]] = {}
-    for item in issues or []:
-        loc = _parse_issue_location(str(item))
-        if not loc:
-            continue
-        rel_raw, start, end = loc
-        rel_path = _normalize_issue_path(rel_raw)
-        if not rel_path or rel_path.startswith("/") or re.match(r"^[A-Za-z]:", rel_path):
-            continue
-        if ".." in Path(rel_path).parts:
-            continue
-        if _is_secret_file_path(rel_path):
-            continue
-        cand = ws_root / rel_path
-        if not cand.is_file():
-            continue
-        try:
-            resolved = cand.resolve()
-            resolved.relative_to(ws_root)
-        except Exception:
-            continue
-        intervals_by_file.setdefault(rel_path, []).append((start, end))
-
+    """Render merged ±context_lines numbered source snippets within per-file and total char budgets."""
     if not intervals_by_file:
         return ""
 
@@ -2228,14 +2224,14 @@ def _extract_issue_source_excerpts(
     total_used = 0
     for rel_path in sorted(intervals_by_file.keys()):
         if total_used >= max_total_chars:
-            blocks.append(f"... [source excerpts truncated at total budget {max_total_chars} chars]")
+            blocks.append(f"... [{truncate_label} excerpts truncated at total budget {max_total_chars} chars]")
             break
         fpath = (ws_root / rel_path).resolve()
         try:
-            raw = fpath.read_bytes()
-            if b"\x00" in raw[:1024]:
+            raw_bytes = fpath.read_bytes()
+            if b"\x00" in raw_bytes[:1024]:
                 continue
-            lines = raw.decode("utf-8", errors="replace").splitlines()
+            lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
         except Exception:
             continue
         if not lines:
@@ -2276,6 +2272,109 @@ def _extract_issue_source_excerpts(
             total_used += len(block)
 
     return "\n\n".join(blocks)
+
+
+def _extract_issue_source_excerpts(
+    ws: Path,
+    issues: list[str],
+    context_lines: int = 40,
+    max_file_chars: int = 6000,
+    max_total_chars: int = 16000,
+) -> str:
+    """0-Token extraction of merged ±context_lines numbered source snippets for issue locations."""
+    ws_root = ws.resolve()
+    intervals_by_file: dict[str, list[tuple[int, int]]] = {}
+    for item in issues or []:
+        loc = _parse_issue_location(str(item))
+        if not loc:
+            continue
+        rel_raw, start, end = loc
+        rel_path = _normalize_issue_path(rel_raw)
+        if not rel_path or rel_path.startswith("/") or re.match(r"^[A-Za-z]:", rel_path):
+            continue
+        if ".." in Path(rel_path).parts:
+            continue
+        if _is_secret_file_path(rel_path):
+            continue
+        cand = ws_root / rel_path
+        if not cand.is_file():
+            continue
+        try:
+            resolved = cand.resolve()
+            resolved_rel = resolved.relative_to(ws_root).as_posix()
+        except Exception:
+            continue
+        if _is_secret_file_path(resolved_rel):
+            continue
+        intervals_by_file.setdefault(resolved_rel, []).append((start, end))
+
+    return _render_source_excerpts(
+        ws_root,
+        intervals_by_file,
+        context_lines=context_lines,
+        max_file_chars=max_file_chars,
+        max_total_chars=max_total_chars,
+        truncate_label="source",
+    )
+
+
+_TARGET_RANGE_RE = re.compile(r"^\s*`?(.+?):L?(\d+)(?:\s*-\s*L?(\d+))?`?\s*$")
+
+
+def _extract_target_range_excerpts(
+    ws: Path,
+    target_ranges: list[str] | None,
+    context_lines: int = 10,
+    max_file_chars: int = 6000,
+    max_total_chars: int = 16000,
+) -> str:
+    """0-Token extraction of merged ±context_lines numbered source snippets for planned target_ranges."""
+    if not target_ranges:
+        return ""
+    ws_root = ws.resolve()
+    intervals_by_file: dict[str, list[tuple[int, int]]] = {}
+    for raw in target_ranges:
+        if not isinstance(raw, str):
+            continue
+        m = _TARGET_RANGE_RE.match(raw.strip())
+        if not m:
+            continue
+        rel_raw = m.group(1).strip().strip("`").replace("\\", "/")
+        while rel_raw.startswith("./"):
+            rel_raw = rel_raw[2:]
+        if not rel_raw or rel_raw.startswith("/") or re.match(r"^[A-Za-z]:", rel_raw):
+            continue
+        if ".." in Path(rel_raw).parts:
+            continue
+        if _is_secret_file_path(rel_raw):
+            continue
+        start = int(m.group(2))
+        end = int(m.group(3)) if m.group(3) is not None else start
+        if start > end:
+            start, end = end, start
+        if end < 1:
+            continue
+        start = max(1, start)
+        cand = ws_root / rel_raw
+        if not cand.is_file():
+            continue
+        try:
+            resolved = cand.resolve()
+            resolved_rel = resolved.relative_to(ws_root).as_posix()
+        except Exception:
+            continue
+        if _is_secret_file_path(resolved_rel):
+            continue
+        intervals_by_file.setdefault(resolved_rel, []).append((start, end))
+
+    return _render_source_excerpts(
+        ws_root,
+        intervals_by_file,
+        context_lines=context_lines,
+        max_file_chars=max_file_chars,
+        max_total_chars=max_total_chars,
+        truncate_label="target",
+    )
 
 
 def _deterministic_gatekeeper_merge(
@@ -2759,6 +2858,8 @@ p2_light_work_localized_max_items = int(args.get("p2_light_work_localized_max_it
 p2_single_turn_max_bytes = int(args.get("p2_single_turn_max_bytes", 30_000))
 p2_single_turn_prod_max_bytes = int(args.get("p2_single_turn_prod_max_bytes", 18_000))
 r2_reboot_single_turn_max_prod_bytes = int(args.get("r2_reboot_single_turn_max_prod_bytes", 15_000))
+standards_max_chars = int(args.get("standards_max_chars", 18000))
+work_standards_max_chars = int(args.get("work_standards_max_chars", 8000))
 recheck_standards_max_chars = int(args.get("recheck_standards_max_chars", 4000))
 inline_diff_max_bytes = int(args.get("inline_diff_max_bytes", 45_000))
 force_dual_session_review = bool(args.get("force_dual_session_review", False))
@@ -2826,7 +2927,8 @@ if not task_id:
 
 task_dir = workspace_root / ".handoff" / task_id
 state_path = task_dir / "state.json"
-standards_files, standards_excerpt = _collect_standards_excerpt(workspace_root)
+standards_files, standards_excerpt = _collect_standards_excerpt(workspace_root, max_total_chars=standards_max_chars)
+_, work_standards_excerpt = _collect_standards_excerpt(workspace_root, max_total_chars=work_standards_max_chars)
 _, compact_standards_excerpt = _collect_standards_excerpt(workspace_root, max_total_chars=recheck_standards_max_chars)
 repo_layout = _collect_repo_layout(workspace_root)
 build_env_hint = _collect_build_env_hint(workspace_root)
@@ -2921,6 +3023,8 @@ state["context_policy"] = {
     "p2_single_turn_max_bytes": p2_single_turn_max_bytes,
     "p2_single_turn_prod_max_bytes": p2_single_turn_prod_max_bytes,
     "r2_reboot_single_turn_max_prod_bytes": r2_reboot_single_turn_max_prod_bytes,
+    "standards_max_chars": standards_max_chars,
+    "work_standards_max_chars": work_standards_max_chars,
     "recheck_standards_max_chars": recheck_standards_max_chars,
     "inline_diff_max_bytes": inline_diff_max_bytes,
     "local_gate_timeout_seconds": local_gate_timeout_seconds,
@@ -3029,6 +3133,10 @@ PLAN_SCHEMA = {
                     "goal": {"type": "string"},
                 },
             },
+        },
+        "target_ranges": {
+            "type": "array",
+            "items": {"type": "string"},
         },
         "summary": {"type": "string"},
     },
@@ -3584,9 +3692,10 @@ try:
 - **需求**: {requirement}
 
 输出要求：
-1. `plan_markdown` 必须包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`；对每个既有目标文件与待改测试文件须提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
-2. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）。
-3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令；**严禁在 Python `unittest -k` 中混用 pytest 布尔表达式如 `not`/`and`/`or`**（应显式指定模块/文件路径或改用 `pytest`）；写入 `full_verify_commands` 前应尽量做一次快速可执行性核验，若发现开发机环境依赖导致的既有失败用例或已知破损基线目录，**禁止将其保留在 `full_verify_commands` 中**，应输出当前环境可稳定通过的确定性测试命令或明确区分环境依赖项）。
+1. `plan_markdown` 必须保持紧凑精炼（建议 `<= 6k` 字符，聚焦契约、文件清单、关键符号/行号锚点与编号 `AC-*`，**禁止预写大段完整实现代码**），内容包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`；对每个既有目标文件与待改测试文件须提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
+   - **迁移/重命名/替换类防漏**：若需求涉及路径、环境变量、常量或配置迁移/重命名/替换，**必须全仓检索所有调用方、测试与白名单配置并纳入文件清单与 `target_ranges`**。
+2. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）；同步填写可选字段 `target_ranges`（形如 `["path/to/file.py:100-180", ...]`），供引擎在 Work R1 0-Token 预注入目标锚点源码摘录。
+3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令；**严禁在 Python `unittest -k` 中混用 pytest 布尔表达式如 `not`/`and`/`or`**（应显式指定模块/文件路径或改用 `pytest`）；**禁止在规划阶段执行耗时全量基线测试套件**，仅允许 `--collect-only`、单用例或语法检查（如 `py_compile`）做一次快速可执行性核验；若发现开发机环境依赖导致的既有失败用例或已知破损基线目录，**禁止将其保留在 `full_verify_commands` 中**，应输出当前环境可稳定通过的确定性测试命令或明确区分环境依赖项）。
 4. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。"""
 
         t_plan = time.monotonic()
@@ -3671,6 +3780,7 @@ try:
             plan_res.get("fast_verify_commands") or [],
             plan_res.get("full_verify_commands") or [],
             plan_res.get("parallel_groups") or [],
+            plan_res.get("target_ranges") or [],
         )
         state["plan_contract"] = plan_contract
         state["status"] = "READY_FOR_IMPL"
@@ -3740,7 +3850,7 @@ try:
 
             def _build_group_prompt(grp: dict) -> str:
                 return f"""## 仓库既有规范基线（静态前缀；已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
-{standards_excerpt}
+{work_standards_excerpt}
 
 ## 完整技术规划（Plan Handoff）
 {static_plan_text}
@@ -3786,7 +3896,7 @@ try:
 
         work_build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
         work_static_prefix = f"""## 仓库既有编码与工程规范（静态基线，编码必须严格遵循；已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
-{standards_excerpt}{work_build_env_block}
+{work_standards_excerpt}{work_build_env_block}
 
 ## 技术规划文档（`{plan_path}`）
 {static_plan_text}"""
@@ -3889,15 +3999,29 @@ try:
             }
             log(f"[Impl Skipped] task_id={task_id} -> jumping directly to Phase 3.5 Local Gate & Review")
         else:
+            r1_target_excerpts = _extract_target_range_excerpts(
+                workspace_root,
+                plan_contract.get("target_ranges") or [],
+            )
+            r1_target_excerpt_block = (
+                f"\n\n## 目标代码锚点源码摘录（0-Token 预注入；对已预注入范围禁止无界整文件重读，仅需追外部调用方/补充上下文时按精确行号区间补读）\n{r1_target_excerpts}"
+                if r1_target_excerpts
+                else ""
+            )
+            r1_preinject_guard = (
+                "（**已预注入范围禁止无界整文件重读**，仅需追外部调用方/补充上下文时按精确行号区间补读）"
+                if r1_target_excerpts
+                else ""
+            )
             phase(f"2-3. Work Agent Implement & Local Verify ({models['implementer']} · Round 1)")
-            impl_r1_prompt = f"""{work_static_prefix}
+            impl_r1_prompt = f"""{work_static_prefix}{r1_target_excerpt_block}
 {f'''
 ## 并行子模块已完成进展（请完成集成联调与全量验证）
 {parallel_notes}''' if parallel_notes else ''}
 
 ---
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：
-1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），**禁止随意扩大改动范围**。
+1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读）{r1_preinject_guard}，**禁止随意扩大改动范围**。
 2. {verify_instruction_r1}（若实测发现规划的 `full_verify_commands` 自身存在语法或环境缺陷，可在返回 JSON 的可选字段 `updated_full_verify_commands` 中回传已实测通过的替代命令列表，引擎将在 Phase 3.5 前核验黑名单与语法后采纳；**严禁回传已知失败命令**。）
 3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（`round=1`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
@@ -4466,9 +4590,22 @@ try:
         diff_block = _build_diff_context_block(diff_bundle, patch_rel)
         gate_summary = _format_local_gate_summary(gate_res)
 
-        # Frozen Static Shared Prefix (Layer 1 + Layer 2) — byte-identical across both axes
+        # Frozen Static Shared Prefix (Layer 1 + Layer 2)
         shared_static_prefix = f"""## [Layer 1 · Static] 仓库编码规范与工程基线（已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
 {standards_excerpt}
+
+## [Layer 1 · Static] 技术规划文档（`{plan_path}`）
+{static_plan_text}
+
+## [Layer 2 · Round Context] 实施摘要与净变更快照
+- **实施交接文档**: `{impl_handoff_rel}`
+- **实施摘要**: {impl_res.get("summary", "")}
+- **本地门禁**: {gate_summary}
+
+{diff_block}"""
+        # Spec axis prefix keeps the exact Layer 1 heading structure for byte parity when standards fit compact budget.
+        spec_static_prefix = f"""## [Layer 1 · Static] 仓库编码规范与工程基线（已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
+{compact_standards_excerpt}
 
 ## [Layer 1 · Static] 技术规划文档（`{plan_path}`）
 {static_plan_text}
@@ -4498,6 +4635,11 @@ try:
             _build_recheck_cold_prefix(diff_bundle, patch_rel, gate_summary)
             if use_recheck_cold_prefix
             else shared_static_prefix
+        )
+        spec_active_cold_prefix = (
+            active_cold_prefix
+            if use_recheck_cold_prefix
+            else spec_static_prefix
         )
 
         # Decide Review Architecture on first loop round by measured payload tokens + patch bytes + tier
@@ -4896,8 +5038,8 @@ try:
                         "summary": "Inherited PASS (axis skipped on incremental re-review).",
                     }
                 spec_tail = _build_spec_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, oop_files, p2_recheck_items=p2_recheck_arg, gate_summary=gate_summary)
-                spec_warm = spec_tail if not is_first_loop_round else (active_cold_prefix + "\n\n" + spec_tail)
-                spec_cold = active_cold_prefix + "\n\n" + spec_tail
+                spec_warm = spec_tail if not is_first_loop_round else (spec_active_cold_prefix + "\n\n" + spec_tail)
+                spec_cold = spec_active_cold_prefix + "\n\n" + spec_tail
                 res, _ = await spec_reviewer.run_turn(spec_warm, spec_cold, AXIS_REVIEW_SCHEMA, f"Spec R{round_num}")
                 return res
 

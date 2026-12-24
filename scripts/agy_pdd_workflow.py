@@ -387,8 +387,8 @@ def _resolve_antigravity_app_data_dir() -> Path:
     return Path.home() / ".gemini" / "antigravity"
 
 
-def _read_transcript_active_context_tokens(conversation_id: str | None) -> int | None:
-    """Read last valid PLANNER_RESPONSE active context (input_tokens + cache_read_tokens) from local transcript.jsonl."""
+def _read_transcript_planner_stats(conversation_id: str | None) -> dict[str, int] | None:
+    """Parse local transcript.jsonl PLANNER_RESPONSE usage into calls, cold_start_in, and last_active_tokens."""
     cid = str(conversation_id or "").strip()
     if not cid or "/" in cid or "\\" in cid or ".." in cid:
         return None
@@ -403,6 +403,8 @@ def _read_transcript_active_context_tokens(conversation_id: str | None) -> int |
     try:
         if not transcript_path.is_file():
             return None
+        calls = 0
+        cold_start_in: int | None = None
         last_active: int | None = None
         with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -421,11 +423,62 @@ def _read_transcript_active_context_tokens(conversation_id: str | None) -> int |
                 except (TypeError, ValueError):
                     continue
                 total_active = inp + cache
-                if total_active > 0:
-                    last_active = total_active
-        return last_active
+                if total_active <= 0:
+                    continue
+                calls += 1
+                if cold_start_in is None:
+                    cold_start_in = inp
+                last_active = total_active
+        if calls == 0:
+            return None
+        return {
+            "calls": calls,
+            "cold_start_in": cold_start_in or 0,
+            "last_active_tokens": last_active or 0,
+        }
     except Exception:
         return None
+
+
+def _read_transcript_active_context_tokens(conversation_id: str | None) -> int | None:
+    """Read last valid PLANNER_RESPONSE active context (input_tokens + cache_read_tokens) from local transcript.jsonl."""
+    stats = _read_transcript_planner_stats(conversation_id)
+    return stats["last_active_tokens"] if stats is not None else None
+
+
+def _calc_eff_in(input_tokens: int, cache_read_tokens: int) -> int:
+    """Compute effective billable input tokens: new_in + 0.1 * cache_read."""
+    return int(round(int(input_tokens or 0) + 0.1 * int(cache_read_tokens or 0)))
+
+
+def _read_transcript_call_stats(conversation_id: str | None) -> dict[str, int] | None:
+    """Read total PLANNER_RESPONSE calls and first valid input_tokens (cold_start_in) from local transcript.jsonl."""
+    stats = _read_transcript_planner_stats(conversation_id)
+    if stats is None:
+        return None
+    return {"calls": stats["calls"], "cold_start_in": stats["cold_start_in"]}
+
+
+def _collect_session_ids(sessions_map: dict) -> list[str]:
+    """Collect deduplicated string conversation IDs from state['sessions'] (str and list[str])."""
+    if not isinstance(sessions_map, dict):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for val in sessions_map.values():
+        if isinstance(val, str):
+            cid = val.strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                out.append(cid)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str):
+                    cid = item.strip()
+                    if cid and cid not in seen:
+                        seen.add(cid)
+                        out.append(cid)
+    return out
 
 
 def _format_usage_metrics(
@@ -446,6 +499,7 @@ def _format_usage_metrics(
         "output_tokens": out,
         "total_tokens": tot,
         "cache_hit_rate": hit_rate,
+        "eff_in": _calc_eff_in(inp, cache),
     }
     if duration_seconds is not None:
         result["duration_seconds"] = round(max(0.0, duration_seconds), 2)
@@ -495,7 +549,7 @@ def _extract_model_overrides(overrides: dict) -> dict[str, str]:
         "scout": overrides.get("scout_model"),
         "planner": overrides.get("planner_model"),
         "plan_critic": overrides.get("plan_critic_model"),
-        "implementer": overrides.get("work_model") or overrides.get("impl_model"),
+        "implementer": overrides.get("implementer_model") or overrides.get("work_model") or overrides.get("impl_model"),
         "surgeon": overrides.get("surgeon_model"),
         "reviewer": overrides.get("reviewer_model"),
         "p2_reviewer": overrides.get("p2_reviewer_model"),
@@ -574,7 +628,7 @@ def _build_commit_message_fallback(requirement: str, changed_files: list[str], t
     req_low = (requirement or "").lower()
     if any(k in req_low for k in ("fix", "bug", "修复", "问题", "报错", "异常")):
         ctype = "fix"
-    elif changed_files and all(f.lower().endswith((".md", ".rst", ".txt")) for f in changed_files):
+    elif changed_files and all(_is_doc_path(f) for f in changed_files):
         ctype = "docs"
     elif changed_files and all(_is_test_path(f) for f in changed_files):
         ctype = "test"
@@ -1154,8 +1208,20 @@ TEST_PATH_RE = re.compile(
 )
 
 
+DOC_PATH_EXTENSIONS = (".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc", ".asciidoc")
+
+
 def _is_test_path(rel_path: str) -> bool:
     return bool(TEST_PATH_RE.search(rel_path.replace("\\", "/")))
+
+
+def _is_doc_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip().lower()
+    return norm.endswith(DOC_PATH_EXTENSIONS)
+
+
+def _is_prod_code_path(rel_path: str) -> bool:
+    return (not _is_test_path(rel_path)) and (not _is_doc_path(rel_path))
 
 
 def _split_unified_diff_by_file(diff_text: str, kind_label: str) -> list[dict]:
@@ -1260,18 +1326,46 @@ def _capture_task_diff_bundle(ws: Path, initial_dirty: list[str]) -> dict:
     }
 
 
-def _extract_prod_patch_text(patch_text: str) -> str:
-    """Keep only non-test file sections from a task diff bundle patch string."""
+def _summarize_diff_stat(diff_bundle: dict) -> str:
+    """Extract compact summary line from diff_stat/staged_diff_stat."""
+    if not isinstance(diff_bundle, dict):
+        return ""
+    for key in ("diff_stat", "staged_diff_stat"):
+        raw = str(diff_bundle.get(key) or "").strip()
+        if not raw:
+            continue
+        last_line = raw.splitlines()[-1].strip()
+        if last_line:
+            return last_line
+    return ""
+
+
+def _format_change_overview(changed_files: list[str], max_paths: int = 5) -> str:
+    """Format compact changed_files overview like 3[a.py, b.py, c.py] or 7[a.py, ..., e.py, +2 more]."""
+    files = [str(f).strip() for f in (changed_files or []) if str(f).strip()]
+    count = len(files)
+    if count == 0:
+        return "0"
+    if count <= max_paths:
+        return f"{count}[{', '.join(files)}]"
+    return f"{count}[{', '.join(files[:max_paths])}, +{count - max_paths} more]"
+
+
+def _extract_prod_patch_text(patch_text: str, exclude_docs: bool = False) -> str:
+    """Keep only non-test (and optionally non-doc) file sections from a task diff bundle patch string."""
     if not patch_text or not patch_text.strip():
         return ""
     prod_parts: list[str] = []
     cur_lines: list[str] = []
-    cur_is_test = False
+    cur_excluded = False
     in_section = False
     seen_header = False
 
+    def _is_excluded(rel_path: str) -> bool:
+        return (not _is_prod_code_path(rel_path)) if exclude_docs else _is_test_path(rel_path)
+
     def _flush() -> None:
-        if in_section and cur_lines and not cur_is_test:
+        if in_section and cur_lines and not cur_excluded:
             prod_parts.append("\n".join(cur_lines))
 
     for line in patch_text.splitlines():
@@ -1281,21 +1375,21 @@ def _extract_prod_patch_text(patch_text: str) -> str:
             in_section = True
             m = re.match(r"^diff --git a/(.+?) b/(.+)$", line)
             rel = m.group(2).strip('"') if m else "unknown"
-            cur_is_test = _is_test_path(rel)
+            cur_excluded = _is_excluded(rel)
             cur_lines = [line]
         elif line.startswith("### New Untracked File: "):
             _flush()
             seen_header = True
             in_section = True
             rel = line[len("### New Untracked File: "):].strip()
-            cur_is_test = _is_test_path(rel)
+            cur_excluded = _is_excluded(rel)
             cur_lines = [line]
         elif line.startswith("### New Binary File: "):
             _flush()
             seen_header = True
             in_section = True
             rel = re.sub(r"\s*\(\d+\s*bytes\)$", "", line[len("### New Binary File: "):].strip())
-            cur_is_test = _is_test_path(rel)
+            cur_excluded = _is_excluded(rel)
             cur_lines = [line]
         elif line.startswith("### Staged Diff") or line.startswith("### Unstaged Diff"):
             _flush()
@@ -1744,6 +1838,8 @@ def _write_impl_handoff(
         "impl_path": rel,
         "tests_passed": bool(impl_res.get("tests_passed", True)) and (gate_res["passed"] if gate_res else True),
         "changed_files": diff_bundle.get("changed_files") or [],
+        "branch": str(diff_bundle.get("branch") or ""),
+        "diff_stat_summary": _summarize_diff_stat(diff_bundle),
         "out_of_plan_files": (gate_res or {}).get("out_of_plan_files") or [],
         "summary": str(impl_res.get("summary") or "").strip()[:500],
         "updated_at": _utc_now(),
@@ -2430,7 +2526,10 @@ same_round_turn2_watermark_tokens = int(args.get("same_round_turn2_watermark_tok
 single_session_review_max_tokens = int(args.get("single_session_review_max_tokens", 35_000))
 dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 35_000))
 dual_session_min_files = int(args.get("dual_session_min_files", 6))
-dual_session_min_files_patch_bytes = 20_000
+dual_session_min_files_prod_patch_bytes = int(args.get("dual_session_min_files_prod_patch_bytes", 20_000))
+r1_single_turn_max_bytes = int(args.get("r1_single_turn_max_bytes", 15_000))
+r1_single_turn_max_prod_files = int(args.get("r1_single_turn_max_prod_files", 3))
+p2_light_work_max_items = int(args.get("p2_light_work_max_items", 2))
 p2_single_turn_max_bytes = int(args.get("p2_single_turn_max_bytes", 30_000))
 p2_single_turn_prod_max_bytes = int(args.get("p2_single_turn_prod_max_bytes", 18_000))
 recheck_standards_max_chars = int(args.get("recheck_standards_max_chars", 4000))
@@ -2505,6 +2604,7 @@ _, compact_standards_excerpt = _collect_standards_excerpt(workspace_root, max_to
 repo_layout = _collect_repo_layout(workspace_root)
 build_env_hint = _collect_build_env_hint(workspace_root)
 phase_metrics: dict[str, dict] = {}
+one_shot_counters: dict[str, int] = {"calls": 0}
 
 if state_path.exists():
     state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -2572,6 +2672,10 @@ state["context_policy"] = {
     "single_session_review_max_tokens": single_session_review_max_tokens,
     "dual_session_patch_bytes": dual_session_patch_bytes,
     "dual_session_min_files": dual_session_min_files,
+    "dual_session_min_files_prod_patch_bytes": dual_session_min_files_prod_patch_bytes,
+    "r1_single_turn_max_bytes": r1_single_turn_max_bytes,
+    "r1_single_turn_max_prod_files": r1_single_turn_max_prod_files,
+    "p2_light_work_max_items": p2_light_work_max_items,
     "p2_single_turn_max_bytes": p2_single_turn_max_bytes,
     "p2_single_turn_prod_max_bytes": p2_single_turn_prod_max_bytes,
     "recheck_standards_max_chars": recheck_standards_max_chars,
@@ -2600,6 +2704,28 @@ if p2_fix_mode:
         )
     avail_p2 = list(last_rev.get("p2_issues") or [])
     selected_p2_items = _resolve_selected_p2_issues(avail_p2, p2_fix_all, p2_fix_items)
+
+p2_work_downgraded = False
+if (
+    p2_fix_mode
+    and p2_light_work_max_items > 0
+    and len(selected_p2_items) <= p2_light_work_max_items
+    and profile != "quality"
+    and (not bool(_extract_model_overrides(args).get("implementer")))
+    and models.get("implementer") == "Gemini Helium (High)"
+):
+    models["implementer"] = "Gemini Helium (Medium)"
+    wf_models = _resolve_workflow_models(models)
+    state["model_display_names"] = models
+    state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
+    state["workflow_model_tiers"] = wf_models
+    p2_work_downgraded = True
+    log(
+        f"[P2 Work Downgrade] p2_work_downgraded=True selected_count={len(selected_p2_items)} "
+        f"(max={p2_light_work_max_items}) profile={profile} "
+        f"implementer: Gemini Helium (High) -> Gemini Helium (Medium)"
+    )
+state["p2_work_downgraded"] = p2_work_downgraded
 
 log(
     f"[Pre-Flight] task_id={task_id} tier={tier} profile={profile} policy={blocking_policy} "
@@ -2786,6 +2912,11 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
     diff_bundle_c = _capture_task_diff_bundle(workspace_root, initial_dirty)
     task_files = list(diff_bundle_c.get("changed_files") or [])
     untracked_files = list(diff_bundle_c.get("untracked_files") or [])
+    closeout_meta = {
+        "branch": str(diff_bundle_c.get("branch") or "").strip(),
+        "changed_files": list(task_files),
+        "diff_stat_summary": _summarize_diff_stat(diff_bundle_c),
+    }
 
     if not task_files:
         clean_info = _cleanup_task_handoff(workspace_root, task_id) if auto_cleanup else {"cleaned": False}
@@ -2795,6 +2926,7 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
             "commit_sha": "",
             "push_status": "SKIPPED_NO_CHANGES",
             "cleaned": bool(clean_info.get("cleaned", False)),
+            **closeout_meta,
             "updated_at": _utc_now(),
         }
         if not auto_cleanup:
@@ -2813,6 +2945,7 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
             "push_status": "SKIPPED_BLOCKED",
             "cleaned": False,
             "error": f"Refusing to commit potential secret file(s): {', '.join(secret_hits)}",
+            **closeout_meta,
             "updated_at": _utc_now(),
         }
         state["closeout"] = res
@@ -2827,6 +2960,7 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
             "commit_sha": "",
             "push_status": "SKIPPED_DISABLED",
             "cleaned": False,
+            **closeout_meta,
             "updated_at": _utc_now(),
         }
         state["closeout"] = res
@@ -2894,6 +3028,7 @@ Diff 统计：
                 workspace="inherit",
                 model=commit_model,
             )
+            one_shot_counters["calls"] += 1
             commit_data = await cm_handle
         except Exception as exc:
             err_low = str(exc).lower()
@@ -2910,6 +3045,7 @@ Diff 统计：
                         workspace="inherit",
                         model=fallback_cm,
                     )
+                    one_shot_counters["calls"] += 1
                     commit_data = await cm_handle
                 except Exception as exc2:
                     log(f"[Committer Fallback Failed] using 0-token template: {exc2}")
@@ -2962,6 +3098,7 @@ Diff 统计：
             "error": f"git add failed: {err_msg}",
             "commit_message": commit_msg,
             "commit_model": used_commit_model,
+            **closeout_meta,
             "updated_at": _utc_now(),
         }
         state["closeout"] = res
@@ -2983,6 +3120,7 @@ Diff 统计：
             "error": f"git commit failed: {err_msg}",
             "commit_message": commit_msg,
             "commit_model": used_commit_model,
+            **closeout_meta,
             "updated_at": _utc_now(),
         }
         state["closeout"] = res
@@ -3039,6 +3177,7 @@ Diff 统计：
         "cleaned": bool(clean_info.get("cleaned", False)),
         "cleanup_detail": clean_info,
         "committed_files": task_files,
+        **closeout_meta,
         "updated_at": _utc_now(),
     }
     if not auto_cleanup:
@@ -3128,6 +3267,7 @@ try:
                 for item in scout_tasks
             ]
             t_scouts = time.monotonic()
+            one_shot_counters["calls"] += len(scout_handles)
             scout_results = await parallel(scout_handles, lambda h: h)
             scouts_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             for sh in scout_handles:
@@ -3195,6 +3335,7 @@ try:
             workspace="inherit",
             model=planner_exec_model,
         )
+        one_shot_counters["calls"] += 1
         plan_res = await plan_handle
         _record_session_id(state["sessions"], "planner_session_id", plan_handle, multi=False)
         phase_metrics["planner"] = _format_usage_metrics(
@@ -3238,6 +3379,7 @@ try:
                 workspace="inherit",
                 model=critic_exec_model,
             )
+            one_shot_counters["calls"] += 1
             critique_res = await critique_handle
             _record_session_id(state["sessions"], "plan_critic_session_id", critique_handle, multi=False)
             phase_metrics["plan_critic"] = _format_usage_metrics(
@@ -3304,6 +3446,7 @@ try:
     standards_reviewer = None
     spec_reviewer = None
     review_mode = ""
+    review_routing_metrics: dict = {}
     prev_patch_text = ""
     prev_changed_files: set[str] = set()
     prev_standards_passed = False
@@ -3358,6 +3501,7 @@ try:
                 for g in parallel_groups
             ]
             t_par = time.monotonic()
+            one_shot_counters["calls"] += len(grp_handles)
             grp_results = await parallel(grp_handles, lambda h: h)
             par_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             for gh in grp_handles:
@@ -3651,6 +3795,7 @@ try:
                     workspace="inherit",
                     model=surgeon_exec_model,
                 )
+                one_shot_counters["calls"] += 1
                 surgeon_res = await surgeon_handle
                 _record_session_id(state["sessions"], "surgeon_session_ids", surgeon_handle, multi=True)
                 phase_metrics[f"surgeon_gate_r{round_num}_{consecutive_gate_fails}"] = _format_usage_metrics(
@@ -3987,6 +4132,24 @@ try:
 5. 返回 JSON（顶层必填 `standards` 与 `spec` 两个独立对象，分别设 `axis="standards"` 与 `axis="spec"`）。"""
 
 
+    def _build_r1_combined_tail(
+        round_num: int,
+        oop_files: list[str],
+    ) -> str:
+        oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
+        return f"""---
+### 评审任务指令（单 Turn 独立双轴合并评审 · Standards 轴 + Spec 轴 · Round {round_num}）
+本轮为 **Tier S 轻载荷首轮单 Turn 双轴合并评审**，请在本回合内分别独立完成 **Standards 轴** 与 **Spec 轴** 两份核验并写入各自顶层字段（`standards` 与 `spec`），**严禁两轴互相掩盖**：
+{oop_line}
+要求：
+1. **Standards 轴（写入 `standards`，`axis="standards"`）**：重点排查违反仓库文档规范、逻辑 Bug、安全漏洞、数据损坏、并发竞态、破坏性接口变更及下述启发式基线（跳过已由 linter/formatter 强制检查的纯格式项）：
+{STANDARDS_SMELL_BASELINE}
+2. **Spec 轴（写入 `spec`，`axis="spec"`）**：对照上方 `Plan Handoff` 中的 `AC-*` 与需求范围，逐项核验完成度、越界改动与遗漏测试。
+3. **证据门槛与返回格式约束**：两轴各自的 {_p01_object_format_note}
+{_reviewer_noise_guard}
+4. 返回 JSON（顶层必填 `standards` 与 `spec` 两个独立对象，分别设 `axis="standards"` 与 `axis="spec"`）。"""
+
+
     for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1)):
         # Save round diff patch deterministically
         diffs_dir = task_dir / "diffs"
@@ -4049,16 +4212,23 @@ try:
             std_rev_model = p2_rev_model if p2_fix_mode else models["standards_reviewer"]
             spec_rev_model = p2_rev_model if p2_fix_mode else models["spec_reviewer"]
             changed_file_count = len(curr_changed_files)
-            multi_file_dual = (
-                (not p2_fix_mode)
-                and is_first_loop_round
-                and changed_file_count >= dual_session_min_files
-                and routing_patch_bytes >= dual_session_min_files_patch_bytes
-            )
+            prod_changed_files = [p for p in curr_changed_files if _is_prod_code_path(p)]
+            prod_changed_file_count = len(prod_changed_files)
             inc_prod_bytes = (
                 _compute_prod_incremental_bytes(prev_patch_text, curr_patch_text)
                 if use_recheck_cold_prefix
                 else 0
+            )
+            prod_patch_bytes = (
+                inc_prod_bytes
+                if use_recheck_cold_prefix
+                else len(_extract_prod_patch_text(curr_patch_text, exclude_docs=True).encode("utf-8"))
+            )
+            multi_file_dual = (
+                (not p2_fix_mode)
+                and is_first_loop_round
+                and prod_changed_file_count >= dual_session_min_files
+                and prod_patch_bytes >= dual_session_min_files_prod_patch_bytes
             )
             effective_prod_max_bytes = min(p2_single_turn_prod_max_bytes, p2_single_turn_max_bytes)
             p2_combined_size_ok = (
@@ -4077,8 +4247,20 @@ try:
                 and has_real_inc_diff
                 and p2_combined_size_ok
             )
+            use_r1_single_turn_combined = (
+                (not p2_fix_mode)
+                and is_first_loop_round
+                and (not force_dual_session_review)
+                and tier == "S"
+                and r1_single_turn_max_bytes > 0
+                and 0 < routing_patch_bytes <= r1_single_turn_max_bytes
+                and prod_changed_file_count <= r1_single_turn_max_prod_files
+                and payload_tokens <= single_session_review_max_tokens
+                and (not multi_file_dual)
+            )
+            use_single_turn_combined = use_p2_single_turn_combined or use_r1_single_turn_combined
             use_dual_sessions = (
-                (not use_p2_single_turn_combined)
+                (not use_single_turn_combined)
                 and (
                     force_dual_session_review
                     or tier == "L"
@@ -4106,17 +4288,17 @@ try:
                     display_model=spec_rev_model,
                 )
                 reviewer_label = f"Standards={std_rev_model}, Spec={spec_rev_model}"
-            elif use_p2_single_turn_combined:
+            elif use_single_turn_combined:
                 review_mode = "single-session-single-turn-combined"
                 single_reviewer = ManagedSession(
-                    role_base=f"Dual-Axis Reviewer ({p2_rev_model})",
+                    role_base=f"Dual-Axis Reviewer ({single_rev_model})",
                     type_name="self",
-                    model=p2_rev_model,
+                    model=single_rev_model,
                     ttl_seconds=cache_ttl_seconds,
                     watermark_tokens=context_watermark_tokens,
-                    display_model=p2_rev_model,
+                    display_model=single_rev_model,
                 )
-                reviewer_label = p2_rev_model
+                reviewer_label = single_rev_model
             else:
                 review_mode = "single-session-two-turn"
                 single_reviewer = ManagedSession(
@@ -4128,10 +4310,20 @@ try:
                     display_model=single_rev_model,
                 )
                 reviewer_label = single_rev_model
+            review_routing_metrics = {
+                "mode": review_mode,
+                "total_files": changed_file_count,
+                "prod_files": prod_changed_file_count,
+                "routing_patch_bytes": routing_patch_bytes,
+                "prod_patch_bytes": prod_patch_bytes,
+            }
             log(
                 f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) "
                 f"patch_bytes={routing_patch_bytes} (threshold={dual_session_patch_bytes}) "
                 f"files={changed_file_count} (min_files={dual_session_min_files}) "
+                f"prod_files={prod_changed_file_count} prod_patch_bytes={prod_patch_bytes} "
+                f"(min_prod_patch={dual_session_min_files_prod_patch_bytes}) "
+                f"r1_single_turn_max_bytes={r1_single_turn_max_bytes} "
                 f"p2_single_turn_max_bytes={p2_single_turn_max_bytes} "
                 f"p2_single_turn_prod_max_bytes={p2_single_turn_prod_max_bytes} "
                 f"inc_prod_bytes={inc_prod_bytes} "
@@ -4160,12 +4352,18 @@ try:
         if review_mode == "single-session-single-turn-combined":
             assert single_reviewer is not None
             # active_cold_prefix already carries the full gate_summary; omit duplicate gate_block in tail.
-            combined_tail = _build_p2_combined_tail(
-                round_num,
-                inc_diff,
-                oop_files,
-                selected_p2_items,
-            )
+            if p2_fix_mode:
+                combined_tail = _build_p2_combined_tail(
+                    round_num,
+                    inc_diff,
+                    oop_files,
+                    selected_p2_items,
+                )
+            else:
+                combined_tail = _build_r1_combined_tail(
+                    round_num,
+                    oop_files,
+                )
             combined_prompt = active_cold_prefix + "\n\n" + combined_tail
             combined_res, _ = await single_reviewer.run_turn(
                 combined_prompt,
@@ -4401,6 +4599,7 @@ try:
                 workspace="inherit",
                 model=surgeon_exec_model,
             )
+            one_shot_counters["calls"] += 1
             s_res = await s_handle
             _record_session_id(state["sessions"], "surgeon_session_ids", s_handle, multi=True)
             phase_metrics[f"surgeon_p0_r{next_round}"] = _format_usage_metrics(
@@ -4605,6 +4804,7 @@ try:
     for bucket in by_model.values():
         tot_in = bucket["input_tokens"] + bucket["cache_read_tokens"]
         bucket["cache_hit_rate"] = round(bucket["cache_read_tokens"] / tot_in, 4) if tot_in > 0 else 0.0
+        bucket["eff_in"] = _calc_eff_in(bucket["input_tokens"], bucket["cache_read_tokens"])
     by_model_str = _format_by_model_summary(by_model)
 
     wf_usage_fn = globals().get("tokens_used")
@@ -4631,12 +4831,79 @@ try:
             wf_usage_raw = None
             wf_usage_str = ""
 
+    wf_eff_in = (
+        _calc_eff_in(wf_usage_raw["input_tokens"], wf_usage_raw["cache_read_tokens"])
+        if wf_usage_raw
+        else sum(int(b.get("eff_in") or 0) for b in by_model.values())
+    )
+    all_cids = _collect_session_ids(sessions_map)
+    tx_calls = 0
+    tx_cold_start_in = 0
+    tx_hits = 0
+    for cid in all_cids:
+        cs = _read_transcript_call_stats(cid)
+        if cs is not None:
+            tx_hits += 1
+            tx_calls += int(cs.get("calls") or 0)
+            tx_cold_start_in += int(cs.get("cold_start_in") or 0)
+    fallback_calls = (
+        work_session.turns
+        + (single_reviewer.turns if single_reviewer is not None else 0)
+        + (standards_reviewer.turns if standards_reviewer is not None else 0)
+        + (spec_reviewer.turns if spec_reviewer is not None else 0)
+        + int(one_shot_counters["calls"])
+    )
+    if tx_hits > 0:
+        total_calls = tx_calls
+        calls_source = "transcript"
+        cold_start_in = tx_cold_start_in
+    else:
+        total_calls = fallback_calls
+        calls_source = "fallback"
+        cold_start_in = 0
+
+    last_impl_meta = state.get("last_impl") if isinstance(state.get("last_impl"), dict) else {}
+    summary_branch = str(
+        diff_bundle.get("branch")
+        or closeout_result.get("branch")
+        or last_impl_meta.get("branch")
+        or ""
+    ).strip()
+    if not summary_branch:
+        rc_sb, sb_out = _run_git(workspace_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+        summary_branch = sb_out.strip() if rc_sb == 0 else ""
+    summary_changed_files = list(
+        diff_bundle.get("changed_files")
+        or closeout_result.get("changed_files")
+        or last_impl_meta.get("changed_files")
+        or []
+    )
+    change_overview_str = _format_change_overview(summary_changed_files)
+    diff_stat_summary = (
+        _summarize_diff_stat(diff_bundle)
+        or str(closeout_result.get("diff_stat_summary") or "")
+        or str(last_impl_meta.get("diff_stat_summary") or "")
+    )
+    change_summary = {
+        "branch": summary_branch,
+        "changed_files": summary_changed_files,
+        "changed_file_count": len(summary_changed_files),
+        "overview": change_overview_str,
+        "diff_stat_summary": diff_stat_summary,
+    }
+
     total_wf_dur = time.monotonic() - wf_start_ts
     state["metrics"] = {
         "total_duration_seconds": round(max(0.0, total_wf_dur), 2),
         "work_reboots": work_session.reboots,
         "review_reboots": rev_reboots,
         "workflow_total": _format_usage_metrics(wf_usage_raw, total_wf_dur) if wf_usage_raw else None,
+        "calls": total_calls,
+        "calls_source": calls_source,
+        "cold_start_in": cold_start_in,
+        "eff_in": wf_eff_in,
+        "review_routing": review_routing_metrics,
+        "change_summary": change_summary,
         "phases": phase_metrics,
         "by_model": by_model,
     }
@@ -4659,7 +4926,9 @@ try:
         f"work_reboots={work_session.reboots}, review_reboots={rev_reboots}, "
         f"closeout_status={closeout_result['status']}, commit_sha={closeout_result.get('commit_sha', '')}, "
         f"push_status={closeout_result.get('push_status', 'SKIPPED')}, cleaned={closeout_result.get('cleaned', False)}, "
-        f"review={final_review.get('review_path', '')}{wf_usage_str}{by_model_str}"
+        f"branch={summary_branch}, changed_files={change_overview_str}, "
+        f"review={final_review.get('review_path', '')}{wf_usage_str}{by_model_str}, "
+        f"obs(calls={total_calls}, cold_start_in={cold_start_in}, eff_in={wf_eff_in})"
     )
     if final_p2 and not ((p2_fix_mode or closeout_only) and closeout_result.get("cleaned")):
         log("OPTIONAL_P2_ISSUES:\n" + "\n".join(f"- P2-{idx}: {item}" for idx, item in enumerate(final_p2, start=1)))

@@ -208,6 +208,19 @@ def validate_structure() -> list[str]:
             "recheck_standards_max_chars",
             "dual_session_min_files",
             "same_session_turn2",
+            "_is_doc_path",
+            "_is_prod_code_path",
+            "dual_session_min_files_prod_patch_bytes",
+            "r1_single_turn_max_bytes",
+            "r1_single_turn_max_prod_files",
+            "p2_light_work_max_items",
+            "_read_transcript_call_stats",
+            "_calc_eff_in",
+            "_collect_session_ids",
+            "_summarize_diff_stat",
+            "_format_change_overview",
+            "_build_r1_combined_tail",
+            "p2_work_downgraded",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -231,6 +244,11 @@ def validate_structure() -> list[str]:
             "local_gate_fix_watermark_tokens",
             "dual_session_min_files",
             "recheck_standards_max_chars",
+            "_is_doc_path",
+            "dual_session_min_files_prod_patch_bytes",
+            "r1_single_turn_max_bytes",
+            "r1_single_turn_max_prod_files",
+            "p2_light_work_max_items",
         ):
             if mcp_tok not in mcp_src:
                 errors.append(f"handoff_mcp_server.py missing v2.1.3 token: {mcp_tok}")
@@ -3563,7 +3581,7 @@ def run_workflow_p0_p1_cache_governance_tests() -> None:
         "_HIGH_PRIORITY_STD_NAMES", "_HIGH_PRIORITY_STD_PREFIXES", "_HIGH_PRIORITY_STD_TOKENS",
         "_HIGH_PRIORITY_STD_SUBSTRS", "_LOW_PRIORITY_STD_PREFIXES", "_LOW_PRIORITY_STD_NAMES",
         "_ROUTED_MD_LINK_RE", "_ROUTED_MD_TICK_RE",
-        "_resolve_antigravity_app_data_dir", "_read_transcript_active_context_tokens",
+        "_resolve_antigravity_app_data_dir", "_read_transcript_planner_stats", "_read_transcript_active_context_tokens",
         "_classify_standards_priority", "_extract_routed_markdown_paths",
         "_extract_markdown_toc_after", "_collect_standards_excerpt",
     }
@@ -4871,6 +4889,436 @@ def run_workflow_v215_p0_p1_optimizations_tests() -> None:
     assert json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.1.4"
 
 
+def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
+    """Scenario 18: 4 P0/P1 cost & observability opts (R1 prod routing, Tier S R1 combined, B2/Phase 6 docs, obs metrics & P2 Work downgrade)."""
+    import os
+
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_v216_s18", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    wf_tree = ast.parse(wf_src, filename="agy_pdd_workflow.py", type_comments=False)
+    ns: dict = {
+        "re": re,
+        "os": os,
+        "json": json,
+        "Path": Path,
+    }
+    wanted = {
+        "TIER_MODEL_MATRIX",
+        "TEST_PATH_RE",
+        "DOC_PATH_EXTENSIONS",
+        "_is_test_path",
+        "_is_doc_path",
+        "_is_prod_code_path",
+        "_extract_prod_patch_text",
+        "_build_commit_message_fallback",
+        "_summarize_diff_stat",
+        "_format_change_overview",
+        "_resolve_antigravity_app_data_dir",
+        "_calc_eff_in",
+        "_read_transcript_planner_stats",
+        "_read_transcript_call_stats",
+        "_collect_session_ids",
+        "_format_usage_metrics",
+        "_format_by_model_summary",
+        "_extract_model_overrides",
+    }
+    for node in wf_tree.body:
+        name = None
+        if isinstance(node, ast.FunctionDef):
+            name = node.name
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        if name in wanted:
+            seg = ast.get_source_segment(wf_src, node)
+            assert seg, f"Unable to extract {name}"
+            exec(compile(seg, "agy_pdd_workflow.py", "exec"), ns)
+
+    def _setup_s18_repo(
+        ws: Path,
+        tid: str,
+        tier: str = "M",
+        profile: str = "balanced",
+        status: str = "READY_FOR_IMPL",
+        p2_items: list[str] | None = None,
+        extra_files: dict[str, str] | None = None,
+    ) -> Path:
+        _init_temp_git_repo(ws)
+        for rel, content in (extra_files or {}).items():
+            fp = ws / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        if extra_files:
+            subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add s18 baseline files"], cwd=str(ws), check=True)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        models = dict(ns["TIER_MODEL_MATRIX"][profile][tier])
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "s18 test",
+                "requirement": "验证 4 项 P0/P1 成本与观测优化",
+                "tier": tier,
+                "profile": profile,
+                "status": status,
+                "model_display_names": models,
+                "models": models,
+                "git_baseline": {"is_git_repo": True, "base_head": base_head, "branch": branch, "initial_dirty_files": ["pre_dirty.txt"]},
+                "plan_contract": {
+                    "planned_files": ["app.py", *(extra_files or {}).keys()],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": ["python3 -c 'print(1)'"],
+                    "ac_ids": ["AC-1"],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+                "last_review": (
+                    {"round": 1, "verdict": "APPROVED", "p0_count": 0, "p1_count": 0, "p2_count": len(p2_items or []), "p2_issues": list(p2_items or [])}
+                    if status == "APPROVED"
+                    else None
+                ),
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: ok.\n", encoding="utf-8")
+        return tdir
+
+    # 18a (AC-1): _is_doc_path / _is_prod_code_path / _extract_prod_patch_text(exclude_docs) / commit fallback
+    for doc_p in ("README.md", "docs/a.markdown", "guide.mdx", "notes.txt", "spec.rst", "doc.adoc", "doc.asciidoc"):
+        assert ns["_is_doc_path"](doc_p), doc_p
+        assert not ns["_is_prod_code_path"](doc_p), doc_p
+        assert mcp_mod._is_doc_path(doc_p), doc_p
+    assert ns["_is_prod_code_path"]("src/service.py")
+    assert not ns["_is_prod_code_path"]("tests/test_service.py")
+    assert ns["_build_commit_message_fallback"]("更新说明", ["docs/a.mdx", "notes.adoc"], "t1")["commit_type"] == "docs"
+    assert mcp_mod._build_commit_message_fallback("更新说明", ["docs/a.mdx", "notes.adoc"], "t1")["commit_type"] == "docs"
+
+    sample_patch = "\n".join([
+        "### Unstaged Diff (-U6)",
+        "diff --git a/src/app.py b/src/app.py",
+        "+print('prod')",
+        "diff --git a/docs/readme.md b/docs/readme.md",
+        "+doc line",
+        "diff --git a/tests/test_app.py b/tests/test_app.py",
+        "+test line",
+    ])
+    kept_default = ns["_extract_prod_patch_text"](sample_patch)
+    kept_no_docs = ns["_extract_prod_patch_text"](sample_patch, exclude_docs=True)
+    assert "docs/readme.md" in kept_default and "tests/test_app.py" not in kept_default
+    assert "src/app.py" in kept_no_docs and "docs/readme.md" not in kept_no_docs and "tests/test_app.py" not in kept_no_docs
+
+    # 18a E2E Case 1: 3 prod + 2 test + 2 doc (7 files >= 6, total patch ~26KB >= 20KB, prod patch < 20KB) -> stays single-session-two-turn
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s18-prod-filter"
+        extras = {
+            "p0.py": "# p0\n",
+            "p1.py": "# p1\n",
+            "p2.py": "# p2\n",
+            "tests/test_a.py": "# ta\n",
+            "tests/test_b.py": "# tb\n",
+            "docs/guide.md": "# doc\n",
+            "docs/notes.txt": "# notes\n",
+        }
+        tdir = _setup_s18_repo(ws, tid, tier="M", extra_files=extras)
+        for p in ("p0.py", "p1.py", "p2.py"):
+            (ws / p).write_text(f"VAL = '{'x' * 1800}'\n", encoding="utf-8")
+        for t in ("tests/test_a.py", "tests/test_b.py"):
+            (ws / t).write_text(f"TEST_PAD = '{'t' * 5200}'\n", encoding="utf-8")
+        for d in ("docs/guide.md", "docs/notes.txt"):
+            (ws / d).write_text(f"# {'d' * 5200}\n", encoding="utf-8")
+
+        class SevenMixedAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    axis = "standards" if "Standards" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs_7 = _exec_workflow({"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, SevenMixedAgent)
+        st_7 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert any("mode=single-session-two-turn" in l and "files=7 (min_files=6)" in l and "prod_files=3" in l for l in logs_7), logs_7
+        assert st_7["metrics"]["review_routing"]["mode"] == "single-session-two-turn"
+        assert st_7["metrics"]["review_routing"]["total_files"] == 7
+        assert st_7["metrics"]["review_routing"]["prod_files"] == 3
+        assert st_7["metrics"]["review_routing"]["prod_patch_bytes"] < 20_000
+
+    # 18a E2E Case 2: 6 prod files + prod_patch_bytes >= 20KB -> dual-session-parallel
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s18-prod-dual"
+        extras = {f"m{i}.py": "# init\n" for i in range(6)}
+        tdir = _setup_s18_repo(ws, tid, tier="M", extra_files=extras)
+        for i in range(6):
+            (ws / f"m{i}.py").write_text(f"DATA_{i} = [\n" + ("    'prod_dual_routing_pad',\n" * 130) + "]\n", encoding="utf-8")
+
+        class SixProdAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    axis = "standards" if "Standards Reviewer" in self.role else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs_6 = _exec_workflow({"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, SixProdAgent)
+        st_6 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert any("mode=dual-session-parallel" in l and "prod_files=6" in l for l in logs_6), logs_6
+        assert st_6["metrics"]["review_routing"]["prod_files"] == 6
+        assert st_6["metrics"]["review_routing"]["prod_patch_bytes"] >= 20_000
+
+    # 18b (AC-2): Tier S R1 single-turn combined + R2 transition + boundaries
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s18-tier-s-comb"
+        tdir = _setup_s18_repo(ws, tid, tier="S")
+        (ws / "app.py").write_text("x = 123\n", encoding="utf-8")
+        rev_calls = [0]
+
+        class TierSCombAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.conversation_id = f"s18-comb-{'w' if 'Work' in role else 'r'}"
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        if "Fix" in prompt or "打回" in prompt or "P1" in prompt:
+                            (ws / "app.py").write_text("x = 456\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "fixed", "summary": "fixed"}
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    rev_calls[0] += 1
+                    if rev_calls[0] == 1:
+                        assert isinstance(schema, dict) and "standards" in (schema.get("required") or [])
+                        return {
+                            "standards": {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": [{"location": "app.py:1", "title": "need fix", "evidence": "ev", "fix_criteria": "fc"}], "p2_issues": [], "markdown_report": "r1", "summary": "r1"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    axis = "standards" if "Standards" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                return _turn()
+
+        _, logs_sc = _exec_workflow({"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, TierSCombAgent)
+        st_sc = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert any("mode=single-session-single-turn-combined" in l for l in logs_sc), logs_sc
+        assert any("transition single-session-single-turn-combined -> single-session-two-turn" in l for l in logs_sc), logs_sc
+        assert st_sc["status"] == "APPROVED" and st_sc["metrics"]["review_reboots"] == 0
+
+    for case_name, tier_val, n_prod, extra_args, expect_mode in (
+        ("disabled", "S", 1, {"r1_single_turn_max_bytes": 0}, "single-session-two-turn"),
+        ("gt_3_prod", "S", 4, {}, "single-session-two-turn"),
+        ("force_dual", "S", 1, {"force_dual_session_review": True}, "dual-session-parallel"),
+        ("tier_m", "M", 1, {}, "single-session-two-turn"),
+    ):
+        with tempfile.TemporaryDirectory() as ws_tmp:
+            ws = Path(ws_tmp)
+            tid = f"20261224-s18-b-{case_name}"
+            extras = {f"u{i}.py": "# u\n" for i in range(n_prod)}
+            _setup_s18_repo(ws, tid, tier=tier_val, extra_files=extras)
+            for i in range(n_prod):
+                (ws / f"u{i}.py").write_text(f"V_{i} = {i + 1}\n", encoding="utf-8")
+
+            class BoundaryAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        axis = "standards" if "Standards" in self.role or "Standards" in prompt else "spec"
+                        return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                    return _turn()
+
+            _, logs_b = _exec_workflow({"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False, **extra_args}, ws, BoundaryAgent)
+            assert any(f"mode={expect_mode}" in l for l in logs_b), (case_name, logs_b)
+
+    # 18c & 18g (AC-3, AC-7): Docs sync & version untouched
+    skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
+    readme_md = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "B2 复用硬判定清单" in skill_md and "预计改动文件 `≤ 10` 个" in skill_md and "无需大规模全仓未知探索" in skill_md
+    assert "> 150k" in skill_md and "/compact" in skill_md
+    assert "AWAITING_P2_DECISION" in skill_md and "禁止再重复执行 `git status` / `git diff` / `git log`" in skill_md
+    assert "PUSH_FAILED" in skill_md and "COMMIT_FAILED" in skill_md and "BLOCKED_SECRET_FILE" in skill_md
+    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README.md", readme_md)):
+        for tok in ("dual_session_min_files_prod_patch_bytes", "r1_single_turn_max_bytes", "r1_single_turn_max_prod_files", "p2_light_work_max_items"):
+            assert tok in txt, (label, tok)
+    assert json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.1.4"
+
+    # 18d & 18e (AC-4, AC-5): change_summary, transcript calls/cold_start_in/eff_in, fallback calls & closeout_only
+    assert ns["_calc_eff_in"](1000, 2500) == 1250
+    assert ns["_collect_session_ids"]({"a": "c1", "b": ["c1", "c2", None], "c": ""}) == ["c1", "c2"]
+    assert ns["_format_change_overview"]([]) == "0"
+    assert ns["_format_change_overview"](["a.py", "b.py"]) == "2[a.py, b.py]"
+    assert ns["_format_change_overview"]([f"f{i}.py" for i in range(7)]) == "7[f0.py, f1.py, f2.py, f3.py, f4.py, +2 more]"
+
+    with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as app_tmp:
+        ws, app_dir = Path(ws_tmp), Path(app_tmp)
+        tid = "20261224-s18-obs-tx"
+        tdir = _setup_s18_repo(ws, tid, tier="M")
+        (ws / "app.py").write_text("x = 99\n", encoding="utf-8")
+        old_env = os.environ.get("AGY_APP_DATA_DIR")
+        os.environ["AGY_APP_DATA_DIR"] = str(app_dir)
+        try:
+            def _write_tx(cid: str, rows: list[tuple[int, int]]) -> None:
+                p = app_dir / "brain" / cid / ".system_generated" / "logs"
+                p.mkdir(parents=True, exist_ok=True)
+                p_file = p / "transcript.jsonl"
+                p_file.write_text(
+                    "\n".join(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": i, "cache_read_tokens": c}) for i, c in rows) + "\n",
+                    encoding="utf-8",
+                )
+
+            _write_tx("tx-w1", [(3000, 0), (1000, 4000)])
+            _write_tx("tx-r1", [(2500, 0), (500, 3000)])
+            usage_map = {"tx-w1": (4000, 4000, 200), "tx-r1": (3000, 3000, 150)}
+
+            class ObsTxAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.conversation_id = "tx-w1" if "Work" in role else "tx-r1"
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "done"}
+                        axis = "standards" if "Standards" in prompt else "spec"
+                        return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                    return _turn()
+
+            def _fake_tok(handle=None):
+                if handle is None:
+                    return {"input_tokens": 7000, "cache_read_tokens": 7000, "output_tokens": 350, "total_tokens": 14350}
+                i, c, o = usage_map.get(getattr(handle, "conversation_id", ""), (0, 0, 0))
+                return {"input_tokens": i, "cache_read_tokens": c, "output_tokens": o, "total_tokens": i + c + o}
+
+            _, logs_tx = _exec_workflow({"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, ObsTxAgent, fake_tokens_used=_fake_tok)
+            st_tx = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            fin_tx = [l for l in logs_tx if l.startswith("FINAL_SUMMARY:")][0]
+            assert st_tx["metrics"]["calls"] == 4 and st_tx["metrics"]["calls_source"] == "transcript"
+            assert st_tx["metrics"]["cold_start_in"] == 5500
+            assert st_tx["metrics"]["eff_in"] == 7700
+            assert all("eff_in" in b for b in st_tx["metrics"]["by_model"].values())
+            assert st_tx["last_impl"]["branch"] and st_tx["last_impl"]["diff_stat_summary"]
+            assert st_tx["metrics"]["change_summary"]["changed_files"] == ["app.py"]
+            assert "branch=" in fin_tx and "changed_files=1[app.py]" in fin_tx
+            assert "tokens(new_in=7000, cache=7000 [50.0%], out=350), by_model(" in fin_tx
+            assert ", obs(calls=4, cold_start_in=5500, eff_in=7700)" in fin_tx
+
+            # Closeout-only reuses persisted branch & changed_files from last_impl
+            st_tx["status"] = "APPROVED"
+            st_tx["last_review"] = {"round": 1, "verdict": "APPROVED", "p0_count": 0, "p1_count": 0, "p2_count": 0, "p2_issues": [], "review_path": ""}
+            (tdir / "state.json").write_text(json.dumps(st_tx, ensure_ascii=False), encoding="utf-8")
+            _, logs_co = _exec_workflow({"task_id": tid, "closeout_only": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, ObsTxAgent, fake_tokens_used=_fake_tok)
+            fin_co = [l for l in logs_co if l.startswith("FINAL_SUMMARY:")][0]
+            assert f"branch={st_tx['last_impl']['branch']}" in fin_co and "changed_files=1[app.py]" in fin_co
+
+            # Closeout-only without last_impl falls back to closeout_result metadata from diff_bundle_c
+            expected_branch = st_tx["last_impl"]["branch"]
+            st_no_impl = dict(st_tx)
+            st_no_impl.pop("last_impl", None)
+            (tdir / "state.json").write_text(json.dumps(st_no_impl, ensure_ascii=False), encoding="utf-8")
+            _, logs_co2 = _exec_workflow({"task_id": tid, "closeout_only": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, ObsTxAgent, fake_tokens_used=_fake_tok)
+            st_co2 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            fin_co2 = [l for l in logs_co2 if l.startswith("FINAL_SUMMARY:")][0]
+            assert st_co2["closeout"]["branch"] == expected_branch and st_co2["closeout"]["changed_files"] == ["app.py"] and st_co2["closeout"]["diff_stat_summary"]
+            assert f"branch={expected_branch}" in fin_co2 and "changed_files=1[app.py]" in fin_co2
+            assert st_co2["metrics"]["change_summary"]["changed_files"] == ["app.py"] and st_co2["metrics"]["change_summary"]["diff_stat_summary"]
+        finally:
+            if old_env is None:
+                os.environ.pop("AGY_APP_DATA_DIR", None)
+            else:
+                os.environ["AGY_APP_DATA_DIR"] = old_env
+
+    # 18e fallback (no transcript.jsonl -> calls_source="fallback")
+    with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as app_tmp:
+        ws, app_dir = Path(ws_tmp), Path(app_tmp)
+        tid = "20261224-s18-obs-fb"
+        tdir = _setup_s18_repo(ws, tid, tier="M")
+        old_env = os.environ.get("AGY_APP_DATA_DIR")
+        os.environ["AGY_APP_DATA_DIR"] = str(app_dir)
+        try:
+            class ObsFbAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.conversation_id = "missing-w" if "Work" in role else "missing-r"
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "done"}
+                        axis = "standards" if "Standards" in prompt else "spec"
+                        return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                    return _turn()
+
+            _exec_workflow({"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, ObsFbAgent)
+            st_fb = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            assert st_fb["metrics"]["calls_source"] == "fallback" and st_fb["metrics"]["calls"] == 3 and st_fb["metrics"]["cold_start_in"] == 0
+        finally:
+            if old_env is None:
+                os.environ.pop("AGY_APP_DATA_DIR", None)
+            else:
+                os.environ["AGY_APP_DATA_DIR"] = old_env
+
+    # 18f (AC-6): Lightweight P2 Work Agent auto-downgrade & guards
+    for cname, p2_list, prof, extra_args, expect_down, expect_model in (
+        ("downgrade_2", ["app.py:1 — a", "app.py:2 — b"], "balanced", {}, True, "Gemini Helium (Medium)"),
+        ("skip_3", ["app.py:1 — a", "app.py:2 — b", "app.py:3 — c"], "balanced", {}, False, "Gemini Helium (High)"),
+        ("skip_disabled", ["app.py:1 — a"], "balanced", {"p2_light_work_max_items": 0}, False, "Gemini Helium (High)"),
+        ("skip_quality", ["app.py:1 — a"], "quality", {}, False, "Gemini Helium (High)"),
+        ("skip_override", ["app.py:1 — a"], "balanced", {"implementer_model": "Gemini Helium (High)"}, False, "Gemini Helium (High)"),
+    ):
+        with tempfile.TemporaryDirectory() as ws_tmp:
+            ws = Path(ws_tmp)
+            tid = f"20261224-s18-p2d-{cname}"
+            tdir = _setup_s18_repo(ws, tid, tier="M", profile=prof, status="APPROVED", p2_items=p2_list)
+            seen_work_models: list[str] = []
+
+            class P2DownAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    if "Work Agent" in role:
+                        seen_work_models.append(str(model))
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text(f"# {cname}\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+
+                    return _turn()
+
+            _exec_workflow({"task_id": tid, "p2_fix_all": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False, **extra_args}, ws, P2DownAgent)
+            st_p2 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            assert st_p2["p2_work_downgraded"] is expect_down, (cname, st_p2.get("p2_work_downgraded"))
+            assert seen_work_models == [expect_model], (cname, seen_work_models)
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -4927,6 +5375,9 @@ def main() -> None:
 
     run_workflow_v215_p0_p1_optimizations_tests()
     print("17. Workflow E2E (5 P0/P1 opts: unittest -k guard, 135k LocalGateFix & R1 self-heal/blacklist, Standards Reviewer speed, cross-axis merge, ±40L cold-fix excerpts, 30KB/18KB prod P2 routing & low-budget standards quota): PASS")
+
+    run_workflow_v216_routing_obs_p2_opt_tests()
+    print("18. Workflow E2E (4 P0/P1 opts: R1 prod-file dual routing, Tier S single-turn combined & R2 transition, B2/Phase 6 docs, obs calls/cold_start_in/eff_in & change_summary, lightweight P2 Work downgrade): PASS")
 
 
 if __name__ == "__main__":

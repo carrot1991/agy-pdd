@@ -67,13 +67,14 @@
             │
             ▼
 [Phase 4: 缓存优先 + 水位受控独立双轴评审 + 0-Token Python Gatekeeper]
+  ├── Tier S 轻载荷首轮（0<patch<=15KB 且 prod_files<=3）：单 Turn 独立双轴合并（R2+ 平滑回退双 Turn 暖复用）
   ├── 载荷 ≤35k 且非 L 级：单独立持久会话两轮（Turn 1 Standards -> Turn 2 Spec，~90%+ 前缀缓存复用）
-  ├── 载荷 >35k、L 级、原始补丁 >35KB 或首轮 files>=6 且补丁>=20KB：双独立持久会话并行（Layer 1+2 静态前缀字节对齐）
-  ├── 0-Token Python Gatekeeper：跨轴同位置 (<=5行) [Standards+Spec] 确定性并集合并、渲染 03-review-r<N>.md、落盘 sessions/metrics
+  ├── 载荷 >35k、L 级、原始补丁 >35KB 或首轮 prod_files>=6 且 prod_patch_bytes>=20KB：双独立持久会话并行（Layer 1+2 静态前缀字节对齐）
+  ├── 0-Token Python Gatekeeper：跨轴同位置 (<=5行) [Standards+Spec] 确定性并集合并、渲染 03-review-r<N>.md、落盘 sessions/metrics（含 calls/cold_start_in/eff_in & branch/changed_files）
   ├── 存在阻断项（默认 P0+P1）──► Phase 5 增量修复（TTL<270s 且活跃上下文<140k 热复用，LocalGateFix 水位 135k，否则 Checkpoint Clean Reboot 并预注入 ±40 行源码摘录）
   │                              ──► R2+ 复用同一独立评审会话（已 PASS 轴跳过 + Scope Lock + 增量 Diff）
   ├── APPROVED 且 P2 > 0        ──► 暂停收尾保留现场（AWAITING_P2_DECISION），供用户三选一：
-  │                                  • 修复全部/指定 P2 (p2_fix_all / p2_fix_items) -> 顺延轮次（透传/保底全任务 suggested_commit）-> Phase 3.5 -> 范围锁定双轴复审（<=30KB 或生产增量<=18KB 单 Turn 合并，超限或 R+1 回退双 Turn）-> Phase 6
+  │                                  • 修复全部/指定 P2 (p2_fix_all / p2_fix_items，<=2 项默认降档 Helium Medium 锁模) -> 顺延轮次（透传/保底全任务 suggested_commit）-> Phase 3.5 -> 范围锁定双轴复审（<=30KB 或生产增量<=18KB 单 Turn 合并，超限或 R+1 回退双 Turn）-> Phase 6
   │                                  • 跳过 P2 直接收尾 (closeout_only=True) -> Phase 6
   └── APPROVED 且 P0=P1=P2=0    ──► [Phase 6: 极省模型自动收尾]
                                      优先 0-Token 复用 Work Agent `suggested_commit` (`0-token-work-agent`)
@@ -92,9 +93,9 @@
 |---|---|---|---|---|
 | **Scout 只读摸底** | — | — | `Gemini Helium (Low)` ×2 并行 | `flash_lite` |
 | **Planner 架构规划** | `Gemini Helium (High)` | `Gemini Neon (Medium)` | `Gemini Neon (High)` + `Neon (Medium)` 挑刺 | S: `flash` / M,L: `pro` |
-| **Work Agent 实施** | `Gemini Helium (Medium)`（全程锁模） | `Gemini Helium (High)`（全程锁模） | `Gemini Helium (High)`（全程锁模） | `flash` |
+| **Work Agent 实施** | `Gemini Helium (Medium)`（全程锁模） | `Gemini Helium (High)`（轻量 P2 ≤2 项自动降档 `Helium Medium` 锁模） | `Gemini Helium (High)`（轻量 P2 ≤2 项同左） | `flash` |
 | **Surgeon 卡壳诊断** | `Gemini Neon (Medium)` | `Gemini Neon (High)` | `Gemini Neon (High)` | `pro` |
-| **Dual-Axis Reviewer** | `Gemini Neon (Medium)`（单会话两轮） | `Gemini Neon (High)`（≤35k 单会话两轮 / >35k 双并行） | `Gemini Neon (High)` ×2 并行 | `pro` |
+| **Dual-Axis Reviewer** | `Gemini Neon (Medium)`（轻载荷单 Turn 合并 / 单会话两轮） | `Gemini Neon (High)`（≤35k 单会话两轮 / >35k 或生产多文件双并行） | `Gemini Neon (High)` ×2 并行 | `pro` |
 | **P2 复审 (`p2_reviewer`)** | `Gemini Helium (High)` | `Gemini Neon (Medium)` | `Gemini Neon (Medium)` | S: `flash` / M,L: `pro` |
 | **Committer 极省收尾** | 优先 `0-token-work-agent`，回退 `Gemini Helium (Low)` | 优先 `0-token-work-agent`，回退 `Gemini Helium (Low)` | 优先 `0-token-work-agent`，回退 `Gemini Helium (Low)` | `flash_lite` |
 | **Gatekeeper 汇总** | **0 Token Python** | **0 Token Python** | **0 Token Python** | 0 Token |
@@ -175,7 +176,11 @@ python3 scripts/release.py check
 | | `local_gate_fix_watermark_tokens` | `135000` | Phase 3.5 `LocalGateFix` 水位阈值（避开 `>150k` 缓存驱逐悬崖，不被 `140k` 覆盖） |
 | | `same_round_turn2_watermark_tokens` | `180000` | 单会话同轮 Turn 2 水位豁免阈值（跨轮仍按 `140000` 约束） |
 | | `dual_session_patch_bytes` | `35000` | 原始 `patch_bytes` 超阈值时 R1 自动分流双会话并行评审 |
-| | `dual_session_min_files` | `6` | 非 `p2_fix_mode` 首轮文件数达阈值且补丁 `>= 20000` 时自动分流双会话 |
+| | `dual_session_min_files` | `6` | 非 `p2_fix_mode` 首轮**生产文件**数达阈值且生产补丁 `>= dual_session_min_files_prod_patch_bytes` 时自动分流双会话（排除测试与纯文档） |
+| | `dual_session_min_files_prod_patch_bytes` | `20000` | 非 `p2_fix_mode` 首轮多生产文件分流的生产补丁字节阈值 |
+| | `r1_single_turn_max_bytes` | `15000` | Tier S 首轮 `0 < patch <= 15KB` 且 `prod_files <= r1_single_turn_max_prod_files` 时走单 Turn 独立双轴合并（`<= 0` 关闭） |
+| | `r1_single_turn_max_prod_files` | `3` | Tier S R1 单 Turn 合并的最大生产文件数阈值 |
+| | `p2_light_work_max_items` | `2` | 轻量 `p2_fix_mode` 续跑（选修 `<= 2` 项、非 `quality`、无显式覆盖）自动降档 `Helium Medium` 锁模（`<= 0` 关闭） |
 | | `recheck_standards_max_chars` | `4000` | 复审轻量化与 `p2_fix_mode` 冷启动前缀的紧凑规范摘要字符预算（低预算按文件配额裁剪，低优文档单行索引） |
 | **P2 与收尾** | `p2_fix_all` / `p2_fix_items` | `False` / `[]` | P2 顺手修复续跑闭环（支持 1-based 序号、`P2-N` 与文本匹配） |
 | | `p2_reviewer_model` | `""` | 可选覆盖 P2 复审 `p2_reviewer` 独立降档模型（默认按矩阵路由） |

@@ -489,8 +489,16 @@ TEST_PATH_RE = re.compile(
 )
 
 
+DOC_PATH_EXTENSIONS = (".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc", ".asciidoc")
+
+
 def _is_test_path(rel_path: str) -> bool:
     return bool(TEST_PATH_RE.search(rel_path.replace("\\", "/")))
+
+
+def _is_doc_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip().lower()
+    return norm.endswith(DOC_PATH_EXTENSIONS)
 
 
 def _build_commit_message_fallback(requirement: str, changed_files: list[str], task_id: str) -> dict[str, str]:
@@ -498,7 +506,7 @@ def _build_commit_message_fallback(requirement: str, changed_files: list[str], t
     req_low = (requirement or "").lower()
     if any(k in req_low for k in ("fix", "bug", "修复", "问题", "报错", "异常")):
         ctype = "fix"
-    elif changed_files and all(f.lower().endswith((".md", ".rst", ".txt")) for f in changed_files):
+    elif changed_files and all(_is_doc_path(f) for f in changed_files):
         ctype = "docs"
     elif changed_files and all(_is_test_path(f) for f in changed_files):
         ctype = "test"
@@ -1192,6 +1200,10 @@ def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
             "single_session_review_max_tokens": 35000,
             "dual_session_patch_bytes": 35000,
             "dual_session_min_files": 6,
+            "dual_session_min_files_prod_patch_bytes": 20000,
+            "r1_single_turn_max_bytes": 15000,
+            "r1_single_turn_max_prod_files": 3,
+            "p2_light_work_max_items": 2,
             "p2_single_turn_max_bytes": 30000,
             "p2_single_turn_prod_max_bytes": 18000,
             "recheck_standards_max_chars": 4000,

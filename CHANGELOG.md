@@ -9,6 +9,28 @@
 
 ## [Unreleased]
 
+## [v2.1.5] - 2026-12-24
+
+### 新增
+- **R1 首轮单 Turn 独立双轴合并（Tier S + Tier M 轻生产改动）**：新增 `r1_single_turn_max_bytes`（15KB）、`r1_single_turn_max_prod_files`（3）、`r1_tier_m_single_turn_max_prod_bytes`（20KB）与 `r1_tier_m_single_turn_max_payload_tokens`（25k），对轻载荷首轮评审直接合并为单会话单 Turn 独立双轴输出，遇阻断打回时在 R2+ 自动平滑回退至 `single-session-two-turn` 暖复用。
+- **P2 顺手修复首轮单 Turn 合并与轻量降档**：新增 `p2_single_turn_max_bytes`（30KB）与 `p2_single_turn_prod_max_bytes`（18KB）支持低载荷 P2 复审单 Turn 独立双轴合并（缺失双轴载荷按 P0 策略 fail-closed，R+1 平滑回退双 Turn 暖复用与已 PASS 轴跳过）；新增 `p2_light_work_max_items`（2）与 `p2_light_work_localized_max_items`（4）及 `_is_localized_p2_batch()`，对 `<=2` 项或 `3–4` 项具备精确行号/单处 `<=30` 行/生产文件 `<=3`/无高危重构词的单点微调 P2（非 `quality` 无覆盖）自动降档 Work Agent 至 `Gemini Helium (Medium)` 全程锁模。
+- **冷重启 `±40` 行源码摘录预注入与可观测性口径补齐**：为 P0/P1 与 P2 续跑冷启注入带行号安全源码摘录（过滤越界行号，禁止对预注入文件无界整文件读取）；`FINAL_SUMMARY` 与 `state["metrics"]` 补齐 `branch`、`changed_files` 概览及 `obs(calls, cold_start_in, eff_in)` 指标（`calls` 优先从本地 `transcript.jsonl` 精确统计，并在 `closeout_only` 缺 `last_impl` 时复用 `closeout_result` 元数据）。
+
+### 优化
+- **R1 双会话分流全面按生产代码判定**：`dual_session_patch_bytes`（35KB）改为判定生产代码补丁 `prod_patch_bytes`（排除测试与纯文档），新增总原始补丁高水位兜底 `dual_session_raw_patch_bytes`（80KB）；多文件分流同步仅统计生产文件与生产补丁（`prod_files >= 6 && prod_patch_bytes >= 20KB`），杜绝大体积单测/文档误拆双会话带来的多余冷启动成本。
+- **实测 `transcript.jsonl` 活跃上下文水位与 140k/135k 熔断**：优先读取本地 `transcript.jsonl` 最后一条有效 `PLANNER_RESPONSE` 活跃上下文水位（`[measured_transcript]`），默认水位调整为 `140k`，Phase 3.5 `LocalGateFix` 下调至 `135k`（避开 `>150k` 缓存驱逐悬崖且不被 `140k` 覆盖）。
+- **评审提速、定向读取与高信噪比输出收敛**：Standards Reviewer 禁止重复执行 `git`/`ls`/已通过门禁并强引导单轮并行批量读取（目标 `<200s` 保全 Work Agent `270s` TTL）；注入 Turn 2 复用约束与 `quick_outline`/`read_slices`（>300 行）定向读取引导；在 `_reviewer_noise_guard`、`AXIS_REVIEW_SCHEMA` 与 `agents/planner-reviewer.md` 注入高信噪比输出收敛约束，压降 `Neon High` 高价输出。
+- **规范分级路由与低预算按文件配额裁剪**：分级路由编码/安全规范与业务知识文档，收紧 `knowledge/` 泛化词抬升；在低预算紧凑模式（`recheck_standards_max_chars=4000`）下按文件分配动态配额并对低优文档输出紧凑单行索引。
+- **B2 高水位止损纪律、Phase 6 去冗余与 MCP 契约前置**：`SKILL.md` 补充 B2 复用三条硬判定清单、`>150k` 高水位止损约束（含 B2 路径 `<=1` 轮补读即落盘）及 Phase 6 禁止重复冗余 shell 校验规则；MCP `save_plan_handoff` schema 显式前置 `AC-1, AC-2...`、`new:` 与可执行命令契约要求。
+
+### 修复
+- **本地门禁命令防呆与自愈防护**：静态拦截 `unittest -k` 非法 pytest 布尔表达式（`not`/`and`/`or`，含紧贴 `-k<expr>`）；防护非门禁修复回合覆盖 `full_verify_commands`，支持 R1 自愈回传与任务级 `failed_verify_cmd_sigs` 黑名单/解封机制。
+- **Gatekeeper 跨轴同位置去重合并与 P2 继承修复**：规范化解析 `location`，实现同文件邻近（`<=5` 行）及异轴同键条目的 `[Standards+Spec]` 合并与跨严重度提升，修复跨轮 P2 继承遗漏 `[Standards+Spec]` 统计问题。
+- **`p2_fix_mode` 提交信息合并与保底保留**：修复 P2 续跑透传前序任务摘要与 `suggested_commit` 合并要求，缺失或非法时保底保留前序合法 `suggested_commit`。
+
+### 工程化
+- **回归测试扩展至 19 组 E2E**：`scripts/validate_plugin.py` 新增 Scenarios 15–19，完整覆盖缓存水位、规范分级、P2/R1 单 Turn 合并、门禁自愈、跨轴合并、源码摘录预注入、生产补丁分流、观测指标、轻量 P2 单点降档与 MCP 契约提示。
+
 ## [v2.1.4] - 2026-12-23
 
 ### 优化
@@ -95,7 +117,8 @@
 ### 新增
 - 重构为 Cache-First、Tier-Routed（S/M/L）、0-Token 本地门禁与 0-Token Python Gatekeeper 双轴评审闭环架构。
 
-[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.1.4...main
+[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.1.5...main
+[v2.1.5]: https://github.com/carrot1991/agy-pdd/compare/v2.1.4...v2.1.5
 [v2.1.4]: https://github.com/carrot1991/agy-pdd/compare/v2.1.3...v2.1.4
 [v2.1.3]: https://github.com/carrot1991/agy-pdd/compare/v2.1.2...v2.1.3
 [v2.1.2]: https://github.com/carrot1991/agy-pdd/compare/v2.1.1...v2.1.2

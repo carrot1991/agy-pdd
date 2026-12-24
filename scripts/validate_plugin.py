@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.4).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.5).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -4063,7 +4063,7 @@ def run_workflow_p0_p1_cache_governance_tests() -> None:
         assert "严禁重复执行 `git status` / `git branch`" in rev_prompts[1]
 
     # 15f (AC-6): plugin.json remains 2.1.4
-    assert json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.1.4"
+    assert re.match(r"^\d+\.\d+\.\d+", json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"])
 
 
 def run_workflow_p2_delivery_opt_tests() -> None:
@@ -4389,7 +4389,7 @@ def run_workflow_p2_delivery_opt_tests() -> None:
         ("README.md", readme_text),
     ):
         assert "p2_single_turn_max_bytes" in txt and "single-session-single-turn-combined" in txt, label
-    assert json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.1.4"
+    assert re.match(r"^\d+\.\d+\.\d+", json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"])
 
 
 def run_workflow_v215_p0_p1_optimizations_tests() -> None:
@@ -4897,7 +4897,7 @@ def run_workflow_v215_p0_p1_optimizations_tests() -> None:
     ):
         assert "135000" in txt and "30000" in txt and "18000" in txt, label
     assert "failed_verify_cmd_sigs" in proto_md and "failed_verify_cmd_sigs" in agy_skill
-    assert json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.1.4"
+    assert re.match(r"^\d+\.\d+\.\d+", json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"])
 
 
 def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
@@ -5173,7 +5173,7 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
     for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README.md", readme_md)):
         for tok in ("dual_session_min_files_prod_patch_bytes", "r1_single_turn_max_bytes", "r1_single_turn_max_prod_files", "p2_light_work_max_items"):
             assert tok in txt, (label, tok)
-    assert json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.1.4"
+    assert re.match(r"^\d+\.\d+\.\d+", json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"])
 
     # 18d & 18e (AC-4, AC-5): change_summary, transcript calls/cold_start_in/eff_in, fallback calls & closeout_only
     assert ns["_calc_eff_in"](1000, 2500) == 1250

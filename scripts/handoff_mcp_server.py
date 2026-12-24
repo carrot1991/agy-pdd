@@ -19,6 +19,7 @@ import datetime as dt
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -705,6 +706,52 @@ def capture_git_summary(workspace: Path, initial_dirty_files: list[str] | None =
     return result
 
 
+def _check_invalid_unittest_k_expr(cmd: str) -> str | None:
+    """Reject pytest-style boolean expressions (not/and/or) passed to Python unittest -k."""
+    if not cmd or not re.search(r"\bunittest\b", cmd):
+        return None
+    exprs: list[str] = []
+    try:
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+        segments: list[list[str]] = [[]]
+        for tok in tokens:
+            if tok and all(ch in ";&|" for ch in tok):
+                segments.append([])
+            else:
+                segments[-1].append(tok)
+        for seg in segments:
+            if not any(re.search(r"\bunittest\b", t) for t in seg):
+                continue
+            i = 0
+            while i < len(seg):
+                tok = seg[i]
+                if tok == "-k" and i + 1 < len(seg):
+                    exprs.append(seg[i + 1])
+                    i += 2
+                    continue
+                if tok.startswith("-k="):
+                    exprs.append(tok[3:])
+                elif tok.startswith("-k") and len(tok) > 2:
+                    exprs.append(tok[2:])
+                i += 1
+    except ValueError:
+        for seg in re.split(r"\s*(?:&&|\|\||;|\|)\s*", cmd):
+            if not re.search(r"\bunittest\b", seg):
+                continue
+            for m in re.finditer(r"(?:^|\s)-k(?:=|\s+)?(?:\"([^\"]+)\"|'([^']+)'|(\S+))", seg):
+                exprs.append(m.group(1) or m.group(2) or m.group(3) or "")
+    for expr in exprs:
+        if re.search(r"(?:^|\s)not\s+|\s+(?:and|or)\s+", expr, flags=re.IGNORECASE):
+            return (
+                f"Invalid unittest -k expression {expr!r} in command {cmd!r}: Python unittest -k only "
+                f"supports substring/fnmatch patterns, not pytest boolean operators (not/and/or). "
+                f"Use explicit test module/file paths or switch to pytest."
+            )
+    return None
+
+
 def validate_plan_contract(
     workspace: Path,
     content: str,
@@ -720,15 +767,27 @@ def validate_plan_contract(
     if not ac_ids:
         warnings.append("Plan Handoff missing numbered acceptance criteria (expected AC-1, AC-2, ...).")
 
-    all_verify = [
-        cmd.strip()
-        for cmd in [*(fast_verify_commands or []), *(full_verify_commands or []), *(verify_commands or [])]
-        if isinstance(cmd, str) and cmd.strip()
-    ]
     placeholder_patterns = ("<command>", "<test command>", "<lint", "运行测试", "运行相关测试", "tbd", "todo")
-    for cmd in all_verify:
-        if any(pat in cmd.lower() for pat in placeholder_patterns):
-            warnings.append(f"Verification command looks like a placeholder: {cmd!r}")
+
+    def _filter_cmds(raw_cmds: list[str] | None) -> list[str]:
+        kept: list[str] = []
+        for raw in raw_cmds or []:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            cmd = raw.strip()
+            if any(pat in cmd.lower() for pat in placeholder_patterns):
+                warnings.append(f"Verification command looks like a placeholder: {cmd!r}")
+                continue
+            err = _check_invalid_unittest_k_expr(cmd)
+            if err:
+                warnings.append(err)
+                continue
+            kept.append(cmd)
+        return kept
+
+    clean_verify = _filter_cmds(verify_commands)
+    clean_fast = _filter_cmds(fast_verify_commands)
+    clean_full = _filter_cmds(full_verify_commands)
 
     norm_planned: list[str] = []
     missing_existing: list[str] = []
@@ -778,11 +837,202 @@ def validate_plan_contract(
         "ac_ids": ac_ids,
         "planned_files": sorted(set(norm_planned)),
         "missing_existing_files": missing_existing,
-        "verify_commands": [c.strip() for c in (verify_commands or []) if isinstance(c, str) and c.strip()],
-        "fast_verify_commands": [c.strip() for c in (fast_verify_commands or []) if isinstance(c, str) and c.strip()],
-        "full_verify_commands": [c.strip() for c in (full_verify_commands or []) if isinstance(c, str) and c.strip()],
+        "verify_commands": clean_verify,
+        "fast_verify_commands": clean_fast,
+        "full_verify_commands": clean_full,
         "parallel_groups": valid_parallel_groups,
     }
+
+
+_ISSUE_LOC_RE = re.compile(
+    r"(?<![:/\w])`?((?:\./|\.\\)*[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]+):L?(\d+)(?:(?:-|\.\.|–)L?(\d+)(?![A-Za-z0-9_]))?`?"
+)
+_ISSUE_AXIS_PREFIX_RE = re.compile(r"^(?:\[(?:Standards\+Spec|Standards|Spec)\]\s*)+")
+_ISSUE_ID_STOPWORDS = frozenset({
+    "standards", "spec", "file", "line", "error", "fix", "evidence", "title",
+    "true", "false", "none", "null", "the", "and", "for", "with", "not", "this",
+    "that", "from", "should", "must", "need", "needs", "check", "use", "using",
+    "via", "when", "into", "add", "missing", "issue", "issues", "warning",
+    "fail", "failed", "pass", "passed", "code", "test", "tests", "def", "class",
+    "return", "import", "var", "let", "const", "function", "method", "param",
+    "args", "kwargs", "value", "type", "str", "int", "bool", "dict", "list",
+    "set", "tuple", "criteria",
+})
+_ISSUE_CJK_STOPWORDS = frozenset({
+    "证据", "修复", "标准", "问题", "建议", "代码", "文件", "行号", "需要",
+    "应该", "必须", "缺乏", "导致", "可能", "存在", "没有", "未做", "进行",
+    "通过", "修改", "添加", "增加", "删除", "避免", "使用", "确保", "检查",
+    "处理", "场景", "函数", "方法", "变量", "参数", "返回", "边界", "异常",
+    "逻辑", "实现", "模块", "当前", "这里", "该处", "上述", "以下",
+})
+
+
+def _strip_issue_axis_prefix(text: str) -> str:
+    return _ISSUE_AXIS_PREFIX_RE.sub("", str(text or "").strip()).strip()
+
+
+def _extract_issue_axes(text: str) -> set[str]:
+    s = str(text or "").strip()
+    if s.startswith("[Standards+Spec]"):
+        return {"Standards", "Spec"}
+    if s.startswith("[Standards]"):
+        return {"Standards"}
+    if s.startswith("[Spec]"):
+        return {"Spec"}
+    return set()
+
+
+def _normalize_issue_path(raw_path: str) -> str:
+    p = str(raw_path or "").strip().strip("`'\"").replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return re.sub(r"/+", "/", p)
+
+
+def _parse_issue_location(text: str) -> tuple[str, int, int] | None:
+    body = _strip_issue_axis_prefix(text)
+    if not body:
+        return None
+    m_lead = re.match(r"^`([^`]+)`(?:\s*(?:—|–|:|-)\s*|\s|$)", body)
+    candidates = [m_lead.group(1)] if m_lead else []
+    candidates.append(body)
+    for cand in candidates:
+        m = _ISSUE_LOC_RE.search(cand)
+        if not m:
+            continue
+        raw_p = m.group(1)
+        if "://" in raw_p:
+            continue
+        norm_p = _normalize_issue_path(raw_p)
+        if not norm_p:
+            continue
+        s = int(m.group(2))
+        e = int(m.group(3)) if m.group(3) else s
+        return (norm_p, min(s, e), max(s, e))
+    return None
+
+
+def _extract_issue_tokens(text: str, norm_path: str = "") -> tuple[set[str], set[str]]:
+    body = _strip_issue_axis_prefix(text)
+    body = _ISSUE_LOC_RE.sub(" ", body, count=1)
+    path_parts = {
+        tok.lower()
+        for tok in re.split(r"[/._\-]+", norm_path or "")
+        if len(tok) >= 3
+    }
+    identifiers: set[str] = set()
+    for tick_m in re.finditer(r"`([^`]+)`", body):
+        for id_m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]{2,}", tick_m.group(1)):
+            tok = id_m.group(0).lower()
+            if tok not in _ISSUE_ID_STOPWORDS and tok not in path_parts:
+                identifiers.add(tok)
+    for id_m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]{2,}", body):
+        tok = id_m.group(0).lower()
+        if tok not in _ISSUE_ID_STOPWORDS and tok not in path_parts:
+            identifiers.add(tok)
+    terms: set[str] = set(identifiers)
+    for cjk_m in re.finditer(r"[\u4e00-\u9fff]{2,}", body):
+        run = cjk_m.group(0)
+        for i in range(len(run) - 1):
+            bg = run[i : i + 2]
+            if bg not in _ISSUE_CJK_STOPWORDS:
+                terms.add(bg)
+    return identifiers, terms
+
+
+def _can_cross_axis_merge(
+    item_a: str,
+    item_b: str,
+    loc_a: tuple[str, int, int] | None,
+    loc_b: tuple[str, int, int] | None,
+) -> bool:
+    if not loc_a or not loc_b or loc_a[0] != loc_b[0]:
+        return False
+    axes_a = _extract_issue_axes(item_a)
+    axes_b = _extract_issue_axes(item_b)
+    if (axes_a | axes_b) != {"Standards", "Spec"} or axes_a == axes_b:
+        return False
+    dist = max(0, max(loc_a[1], loc_b[1]) - min(loc_a[2], loc_b[2]))
+    if dist > 5:
+        return False
+    id_a, term_a = _extract_issue_tokens(item_a, loc_a[0])
+    id_b, term_b = _extract_issue_tokens(item_b, loc_b[0])
+    id_overlap = len(id_a & id_b)
+    term_overlap = len(term_a & term_b)
+    denom = max(1, min(len(term_a), len(term_b)))
+    overlap_ratio = term_overlap / denom
+    if dist == 0:
+        return id_overlap >= 1 or term_overlap >= 2 or overlap_ratio >= 0.25
+    return id_overlap >= 1 or (term_overlap >= 2 and overlap_ratio >= 0.30)
+
+
+def _merge_cross_axis_items(
+    primary: str,
+    secondary: str,
+    loc_p: tuple[str, int, int],
+    loc_s: tuple[str, int, int],
+) -> str:
+    us = min(loc_p[1], loc_s[1])
+    ue = max(loc_p[2], loc_s[2])
+    union_loc = f"{loc_p[0]}:{us}" if us == ue else f"{loc_p[0]}:{us}-{ue}"
+    p_body = _strip_issue_axis_prefix(primary)
+    s_body = _strip_issue_axis_prefix(secondary)
+    p_body = _ISSUE_LOC_RE.sub(f"`{union_loc}`", p_body, count=1)
+
+    sec_label = "Spec" if _extract_issue_axes(secondary) == {"Spec"} else (
+        "Standards" if _extract_issue_axes(secondary) == {"Standards"} else "另一轴"
+    )
+    p_low = re.sub(r"\s+", " ", p_body).lower()
+    s_parts = [part.strip() for part in s_body.split(" | ") if part.strip()]
+    extras: list[str] = []
+    for part in s_parts:
+        clean_part = _ISSUE_LOC_RE.sub("", part, count=1).strip(" `—–:-")
+        if not clean_part:
+            continue
+        if re.sub(r"\s+", " ", clean_part).lower() in p_low:
+            continue
+        extras.append(part if (part.startswith("证据:") or part.startswith("修复标准:")) else f"{sec_label}: {clean_part}")
+    merged_body = p_body + (" | " + " | ".join(extras) if extras else "")
+    return f"[Standards+Spec] {merged_body}"
+
+
+def _merge_within_bucket(items: list[str]) -> list[str]:
+    merged: list[str] = []
+    locs: list[tuple[str, int, int] | None] = []
+    for item in items:
+        loc = _parse_issue_location(item)
+        hit_idx = -1
+        if loc is not None:
+            for idx, existing in enumerate(merged):
+                if _can_cross_axis_merge(existing, item, locs[idx], loc):
+                    hit_idx = idx
+                    break
+        if hit_idx >= 0 and locs[hit_idx] is not None and loc is not None:
+            merged[hit_idx] = _merge_cross_axis_items(merged[hit_idx], item, locs[hit_idx], loc)
+            locs[hit_idx] = (loc[0], min(locs[hit_idx][1], loc[1]), max(locs[hit_idx][2], loc[2]))
+        else:
+            merged.append(item)
+            locs.append(loc)
+    return merged
+
+
+def _promote_against_higher(higher: list[str], lower: list[str]) -> list[str]:
+    h_locs = [_parse_issue_location(x) for x in higher]
+    kept: list[str] = []
+    for item in lower:
+        loc = _parse_issue_location(item)
+        hit_idx = -1
+        if loc is not None:
+            for idx, h_item in enumerate(higher):
+                if _can_cross_axis_merge(h_item, item, h_locs[idx], loc):
+                    hit_idx = idx
+                    break
+        if hit_idx >= 0 and h_locs[hit_idx] is not None and loc is not None:
+            higher[hit_idx] = _merge_cross_axis_items(higher[hit_idx], item, h_locs[hit_idx], loc)
+            h_locs[hit_idx] = (loc[0], min(h_locs[hit_idx][1], loc[1]), max(h_locs[hit_idx][2], loc[2]))
+        else:
+            kept.append(item)
+    return kept
 
 
 def _normalize_issue_list(items: list[Any] | None, prefix: str | None = None) -> list[str]:
@@ -792,7 +1042,9 @@ def _normalize_issue_list(items: list[Any] | None, prefix: str | None = None) ->
         text = str(raw).strip()
         if not text:
             continue
-        if prefix and not (text.startswith("[Standards]") or text.startswith("[Spec]")):
+        if prefix and not (
+            text.startswith("[Standards]") or text.startswith("[Spec]") or text.startswith("[Standards+Spec]")
+        ):
             text = f"{prefix} {text}"
         key = re.sub(r"\s+", " ", text).lower()
         if key not in seen:
@@ -806,21 +1058,29 @@ def merge_dual_axis_issues(
     standards: list[Any] | None,
     spec: list[Any] | None,
 ) -> tuple[list[str], list[str], list[str]]:
-    """Deterministic union merge guaranteeing consistency between axis lists and total list."""
+    """Deterministic union + cross-axis same-location merge within a single severity."""
     std_clean = _normalize_issue_list(standards, "[Standards]")
     spec_clean = _normalize_issue_list(spec, "[Spec]")
     comb_clean = _normalize_issue_list(combined, None)
 
     merged: list[str] = []
-    seen: set[str] = set()
+    seen_key_to_idx: dict[str, int] = {}
 
     def _add(item: str) -> None:
         key = re.sub(r"\s+", " ", item).lower()
-        bare_key = re.sub(r"^\[(standards|spec)\]\s*", "", key)
-        if key not in seen and bare_key not in seen:
-            seen.add(key)
-            seen.add(bare_key)
-            merged.append(item)
+        bare_key = re.sub(r"^\[(?:standards\+spec|standards|spec)\]\s*", "", key)
+        hit_idx = seen_key_to_idx.get(bare_key)
+        if hit_idx is None:
+            hit_idx = seen_key_to_idx.get(key)
+        if hit_idx is not None:
+            existing = merged[hit_idx]
+            if (_extract_issue_axes(existing) | _extract_issue_axes(item)) == {"Standards", "Spec"}:
+                merged[hit_idx] = f"[Standards+Spec] {_strip_issue_axis_prefix(existing)}"
+            return
+        idx = len(merged)
+        merged.append(item)
+        seen_key_to_idx[key] = idx
+        seen_key_to_idx[bare_key] = idx
 
     for item in std_clean:
         _add(item)
@@ -831,11 +1091,40 @@ def merge_dual_axis_issues(
 
     # Backfill axis lists if caller only passed tagged items in combined list
     if not std_clean:
-        std_clean = [x for x in merged if x.startswith("[Standards]")]
+        std_clean = [x for x in merged if x.startswith("[Standards]") or x.startswith("[Standards+Spec]")]
     if not spec_clean:
-        spec_clean = [x for x in merged if x.startswith("[Spec]")]
+        spec_clean = [x for x in merged if x.startswith("[Spec]") or x.startswith("[Standards+Spec]")]
 
+    merged = _merge_within_bucket(merged)
     return merged, std_clean, spec_clean
+
+
+def merge_dual_axis_all_severities(
+    p0_inputs: tuple[list[Any] | None, list[Any] | None, list[Any] | None],
+    p1_inputs: tuple[list[Any] | None, list[Any] | None, list[Any] | None],
+    p2_inputs: tuple[list[Any] | None, list[Any] | None, list[Any] | None],
+) -> tuple[
+    tuple[list[str], list[str], list[str]],
+    tuple[list[str], list[str], list[str]],
+    tuple[list[str], list[str], list[str]],
+]:
+    """Cross-axis and cross-severity (P0 > P1 > P2) merge preserving per-axis raw lists."""
+    p0_merged, std_p0, spec_p0 = merge_dual_axis_issues(*p0_inputs)
+    p1_merged, std_p1, spec_p1 = merge_dual_axis_issues(*p1_inputs)
+    p2_merged, std_p2, spec_p2 = merge_dual_axis_issues(*p2_inputs)
+
+    p1_merged = _promote_against_higher(p0_merged, p1_merged)
+    p2_merged = _promote_against_higher(p0_merged, p2_merged)
+    p2_merged = _promote_against_higher(p1_merged, p2_merged)
+    p0_merged = _merge_within_bucket(p0_merged)
+    p1_merged = _merge_within_bucket(p1_merged)
+    p2_merged = _merge_within_bucket(p2_merged)
+
+    return (
+        (p0_merged, std_p0, spec_p0),
+        (p1_merged, std_p1, spec_p1),
+        (p2_merged, std_p2, spec_p2),
+    )
 
 
 def resolve_task_id(workspace: Path, task_id: str | None) -> str:
@@ -899,16 +1188,19 @@ def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
         "context_policy": {
             "cache_ttl_seconds": 270,
             "context_watermark_tokens": 140000,
-            "local_gate_fix_watermark_tokens": 160000,
+            "local_gate_fix_watermark_tokens": 135000,
             "single_session_review_max_tokens": 35000,
             "dual_session_patch_bytes": 35000,
             "dual_session_min_files": 6,
+            "p2_single_turn_max_bytes": 30000,
+            "p2_single_turn_prod_max_bytes": 18000,
             "recheck_standards_max_chars": 4000,
             "inline_diff_max_bytes": 25000,
         },
         "git_baseline": git_baseline,
         "standards_files": standards_files,
         "plan_contract": None,
+        "failed_verify_cmd_sigs": [],
         "sessions": {
             "planner_session_id": None,
             "implementer_session_id": None,
@@ -1101,33 +1393,35 @@ def tool_save_review_report(args: dict[str, Any]) -> dict[str, Any]:
     round_num = int(args.get("round") or state.get("round") or 1)
     max_rounds = int(state.get("max_rounds") or 3)
 
-    p0_issues, standards_p0, spec_p0 = merge_dual_axis_issues(
-        args.get("p0_issues"),
-        args.get("standards_p0_issues"),
-        args.get("spec_p0_issues"),
-    )
-    p1_issues, standards_p1, spec_p1 = merge_dual_axis_issues(
-        args.get("p1_issues"),
-        args.get("standards_p1_issues"),
-        args.get("spec_p1_issues"),
-    )
-    p2_issues, standards_p2, spec_p2 = merge_dual_axis_issues(
-        args.get("p2_issues"),
-        args.get("standards_p2_issues"),
-        args.get("spec_p2_issues"),
-    )
+    p2_combined = args.get("p2_issues")
+    p2_std_in = args.get("standards_p2_issues")
+    p2_spec_in = args.get("spec_p2_issues")
     inherit_arg = args.get("inherit_previous_p2")
     inherit_previous_p2 = (round_num >= 2) if inherit_arg is None else bool(inherit_arg)
     if inherit_previous_p2:
         prev_p2 = list((state.get("last_review") or {}).get("p2_issues") or [])
         if prev_p2:
-            prev_std_p2 = [x for x in prev_p2 if str(x).strip().startswith("[Standards]")]
-            prev_spec_p2 = [x for x in prev_p2 if str(x).strip().startswith("[Spec]")]
-            p2_issues, standards_p2, spec_p2 = merge_dual_axis_issues(
-                [*prev_p2, *p2_issues],
-                [*prev_std_p2, *standards_p2],
-                [*prev_spec_p2, *spec_p2],
-            )
+            prev_std_p2 = [
+                x for x in prev_p2
+                if str(x).strip().startswith(("[Standards]", "[Standards+Spec]"))
+            ]
+            prev_spec_p2 = [
+                x for x in prev_p2
+                if str(x).strip().startswith(("[Spec]", "[Standards+Spec]"))
+            ]
+            p2_combined = [*prev_p2, *(p2_combined or [])]
+            p2_std_in = [*prev_std_p2, *(p2_std_in or [])]
+            p2_spec_in = [*prev_spec_p2, *(p2_spec_in or [])]
+
+    (
+        (p0_issues, standards_p0, spec_p0),
+        (p1_issues, standards_p1, spec_p1),
+        (p2_issues, standards_p2, spec_p2),
+    ) = merge_dual_axis_all_severities(
+        (args.get("p0_issues"), args.get("standards_p0_issues"), args.get("spec_p0_issues")),
+        (args.get("p1_issues"), args.get("standards_p1_issues"), args.get("spec_p1_issues")),
+        (p2_combined, p2_std_in, p2_spec_in),
+    )
 
     requested_verdict = str(args.get("verdict", "")).strip().upper()
     if blocking_policy == "P0":

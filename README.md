@@ -69,11 +69,11 @@
 [Phase 4: 缓存优先 + 水位受控独立双轴评审 + 0-Token Python Gatekeeper]
   ├── 载荷 ≤35k 且非 L 级：单独立持久会话两轮（Turn 1 Standards -> Turn 2 Spec，~90%+ 前缀缓存复用）
   ├── 载荷 >35k、L 级、原始补丁 >35KB 或首轮 files>=6 且补丁>=20KB：双独立持久会话并行（Layer 1+2 静态前缀字节对齐）
-  ├── 0-Token Python Gatekeeper：确定性并集合并、证据保留、渲染 03-review-r<N>.md、落盘 sessions/metrics
-  ├── 存在阻断项（默认 P0+P1）──► Phase 5 增量修复（TTL<270s 且活跃上下文<140k 热复用，LocalGateFix 豁免 160k，否则 Checkpoint Clean Reboot）
+  ├── 0-Token Python Gatekeeper：跨轴同位置 (<=5行) [Standards+Spec] 确定性并集合并、渲染 03-review-r<N>.md、落盘 sessions/metrics
+  ├── 存在阻断项（默认 P0+P1）──► Phase 5 增量修复（TTL<270s 且活跃上下文<140k 热复用，LocalGateFix 水位 135k，否则 Checkpoint Clean Reboot 并预注入 ±40 行源码摘录）
   │                              ──► R2+ 复用同一独立评审会话（已 PASS 轴跳过 + Scope Lock + 增量 Diff）
   ├── APPROVED 且 P2 > 0        ──► 暂停收尾保留现场（AWAITING_P2_DECISION），供用户三选一：
-  │                                  • 修复全部/指定 P2 (p2_fix_all / p2_fix_items) -> 顺延轮次（透传/保底全任务 suggested_commit）-> Phase 3.5 -> 范围锁定双轴复审（<=15KB 单 Turn 合并，超限或 R+1 回退双 Turn）-> Phase 6
+  │                                  • 修复全部/指定 P2 (p2_fix_all / p2_fix_items) -> 顺延轮次（透传/保底全任务 suggested_commit）-> Phase 3.5 -> 范围锁定双轴复审（<=30KB 或生产增量<=18KB 单 Turn 合并，超限或 R+1 回退双 Turn）-> Phase 6
   │                                  • 跳过 P2 直接收尾 (closeout_only=True) -> Phase 6
   └── APPROVED 且 P0=P1=P2=0    ──► [Phase 6: 极省模型自动收尾]
                                      优先 0-Token 复用 Work Agent `suggested_commit` (`0-token-work-agent`)
@@ -172,14 +172,15 @@ python3 scripts/release.py check
 | | `local_gate_timeout_seconds` | `90` | 单条门禁命令超时秒数（含实时进度日志、防死锁与命令自愈） |
 | | `inline_diff_max_bytes` | `45000` | 内联 Diff 上限（超限时优先内联生产代码） |
 | | `context_watermark_tokens` | `140000` | 持久会话常规活跃上下文水位阈值（优先读取本地 `transcript.jsonl`） |
-| | `local_gate_fix_watermark_tokens` | `160000` | Phase 3.5 `LocalGateFix` 豁免水位阈值 |
+| | `local_gate_fix_watermark_tokens` | `135000` | Phase 3.5 `LocalGateFix` 水位阈值（避开 `>150k` 缓存驱逐悬崖，不被 `140k` 覆盖） |
 | | `same_round_turn2_watermark_tokens` | `180000` | 单会话同轮 Turn 2 水位豁免阈值（跨轮仍按 `140000` 约束） |
 | | `dual_session_patch_bytes` | `35000` | 原始 `patch_bytes` 超阈值时 R1 自动分流双会话并行评审 |
 | | `dual_session_min_files` | `6` | 非 `p2_fix_mode` 首轮文件数达阈值且补丁 `>= 20000` 时自动分流双会话 |
-| | `recheck_standards_max_chars` | `4000` | 复审轻量化与 `p2_fix_mode` 冷启动前缀的紧凑规范摘要字符预算 |
+| | `recheck_standards_max_chars` | `4000` | 复审轻量化与 `p2_fix_mode` 冷启动前缀的紧凑规范摘要字符预算（低预算按文件配额裁剪，低优文档单行索引） |
 | **P2 与收尾** | `p2_fix_all` / `p2_fix_items` | `False` / `[]` | P2 顺手修复续跑闭环（支持 1-based 序号、`P2-N` 与文本匹配） |
 | | `p2_reviewer_model` | `""` | 可选覆盖 P2 复审 `p2_reviewer` 独立降档模型（默认按矩阵路由） |
-| | `p2_single_turn_max_bytes` | `15000` | `p2_fix_mode` 首轮真实增量 diff ≤15KB 时走 `single-session-single-turn-combined` 单 Turn 合并双轴复审，超限或 R+1 回退平滑切换 `single-session-two-turn` |
+| | `p2_single_turn_max_bytes` | `30000` | `p2_fix_mode` 首轮真实增量 diff ≤30KB 或生产增量 ≤`p2_single_turn_prod_max_bytes` 时走 `single-session-single-turn-combined` 单 Turn 合并双轴复审，超限或 R+1 回退平滑切换 `single-session-two-turn` |
+| | `p2_single_turn_prod_max_bytes` | `18000` | `p2_fix_mode` 首轮生产代码净增量字节阈值（避免大体积单测补丁误推入双会话） |
 | | `closeout_only` | `False` | 跳过 P2 一键直达 Phase 6 极省收尾（要求状态已 `APPROVED`） |
 | | `commit_mode` | `"auto"` | `"auto"`（优先 `0-token-work-agent`）/ `"llm"` / `"template"` |
 | | `commit_model` | `""` | 可选覆盖 Phase 6 `committer` 模型（默认 `Gemini Helium (Low)`） |

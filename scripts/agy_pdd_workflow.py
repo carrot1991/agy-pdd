@@ -42,6 +42,7 @@ import difflib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -976,31 +977,47 @@ def _collect_standards_excerpt(ws: Path, max_total_chars: int = 18000) -> tuple[
     found: list[str] = []
     chunks: list[str] = []
     used = 0
-    for rel, body in ordered_entries:
+    is_low_budget = max_total_chars <= 6000
+    for idx, (rel, body) in enumerate(ordered_entries):
         found.append(rel)
         if not body.strip():
             continue
         remaining = max_total_chars - used
         prio = _classify_standards_priority(rel)
-        if prio == 2 and (max_total_chars <= 6000 or remaining <= 200 or len(body) > remaining):
-            toc = _extract_markdown_toc_after(body, 0)
-            toc_block = ("\n章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
-            chunk = f"### `{rel}` (业务/领域知识文档，按需定向 `read_file`){toc_block}"
+        if prio == 2 and (is_low_budget or remaining <= 200 or len(body) > remaining):
+            if is_low_budget:
+                chunk = f"### `{rel}` (业务/领域知识文档，按需定向 `read_file`)"
+            else:
+                toc = _extract_markdown_toc_after(body, 0)
+                toc_block = ("\n章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
+                chunk = f"### `{rel}` (业务/领域知识文档，按需定向 `read_file`){toc_block}"
             chunks.append(chunk)
             used += len(chunk)
             continue
         if remaining <= 200:
-            toc = _extract_markdown_toc_after(body, 0)
-            toc_block = ("\n剩余章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
-            chunk = f"### `{rel}` (路径已发现，超内联预算，请仅按需定向 `read_file`){toc_block}"
+            if is_low_budget:
+                chunk = f"### `{rel}` (路径已发现，超内联预算，请仅按需定向 `read_file`)"
+            else:
+                toc = _extract_markdown_toc_after(body, 0)
+                toc_block = ("\n剩余章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
+                chunk = f"### `{rel}` (路径已发现，超内联预算，请仅按需定向 `read_file`){toc_block}"
             chunks.append(chunk)
             used += len(chunk)
             continue
-        clipped = body[:remaining]
-        if len(body) > remaining:
-            toc = _extract_markdown_toc_after(body, remaining)
-            toc_block = ("\n剩余章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
-            clipped += f"\n... [truncated; full file at `{rel}`, 请仅按需定向 `read_file`]{toc_block}"
+        remaining_high = sum(
+            1 for r, b in ordered_entries[idx:] if b.strip() and _classify_standards_priority(r) == 0
+        )
+        file_budget = remaining
+        if is_low_budget and prio == 0 and remaining_high > 1:
+            file_budget = min(remaining, max(600, remaining // remaining_high))
+        clipped = body[:file_budget]
+        if len(body) > file_budget:
+            if is_low_budget:
+                clipped += f"\n... [truncated; full file at `{rel}`, 请仅按需定向 `read_file`]"
+            else:
+                toc = _extract_markdown_toc_after(body, file_budget)
+                toc_block = ("\n剩余章节索引:\n" + "\n".join(f"- {h}" for h in toc)) if toc else ""
+                clipped += f"\n... [truncated; full file at `{rel}`, 请仅按需定向 `read_file`]{toc_block}"
         chunk = f"### `{rel}`\n{clipped}"
         chunks.append(chunk)
         used += len(clipped)
@@ -1243,6 +1260,81 @@ def _capture_task_diff_bundle(ws: Path, initial_dirty: list[str]) -> dict:
     }
 
 
+def _extract_prod_patch_text(patch_text: str) -> str:
+    """Keep only non-test file sections from a task diff bundle patch string."""
+    if not patch_text or not patch_text.strip():
+        return ""
+    prod_parts: list[str] = []
+    cur_lines: list[str] = []
+    cur_is_test = False
+    in_section = False
+    seen_header = False
+
+    def _flush() -> None:
+        if in_section and cur_lines and not cur_is_test:
+            prod_parts.append("\n".join(cur_lines))
+
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            _flush()
+            seen_header = True
+            in_section = True
+            m = re.match(r"^diff --git a/(.+?) b/(.+)$", line)
+            rel = m.group(2).strip('"') if m else "unknown"
+            cur_is_test = _is_test_path(rel)
+            cur_lines = [line]
+        elif line.startswith("### New Untracked File: "):
+            _flush()
+            seen_header = True
+            in_section = True
+            rel = line[len("### New Untracked File: "):].strip()
+            cur_is_test = _is_test_path(rel)
+            cur_lines = [line]
+        elif line.startswith("### New Binary File: "):
+            _flush()
+            seen_header = True
+            in_section = True
+            rel = re.sub(r"\s*\(\d+\s*bytes\)$", "", line[len("### New Binary File: "):].strip())
+            cur_is_test = _is_test_path(rel)
+            cur_lines = [line]
+        elif line.startswith("### Staged Diff") or line.startswith("### Unstaged Diff"):
+            _flush()
+            seen_header = True
+            in_section = False
+            cur_lines = []
+        elif in_section:
+            cur_lines.append(line)
+    _flush()
+    if not seen_header:
+        return patch_text
+    return "\n".join(prod_parts)
+
+
+def _compute_prod_incremental_bytes(prev_patch: str, curr_patch: str) -> int:
+    """Compute UTF-8 byte size of incremental unified diff across production files only."""
+    prev_prod = _extract_prod_patch_text(prev_patch)
+    curr_prod = _extract_prod_patch_text(curr_patch)
+    if not prev_prod and not curr_prod:
+        return 0
+    if not prev_prod:
+        return len(curr_prod.encode("utf-8"))
+    if not curr_prod:
+        return len(prev_prod.encode("utf-8"))
+    delta = "\n".join(
+        difflib.unified_diff(
+            prev_prod.splitlines(),
+            curr_prod.splitlines(),
+            fromfile="prev-prod.patch",
+            tofile="curr-prod.patch",
+            n=3,
+            lineterm="",
+        )
+    )
+    if not delta.strip():
+        return 0
+    return len(delta.encode("utf-8"))
+
+
 def _compute_incremental_patch_with_bytes(
     prev_patch: str, curr_patch: str, max_chars: int = 16000
 ) -> tuple[str, int]:
@@ -1301,6 +1393,7 @@ def _run_local_quality_gate(
     warnings: list[str] = []
     cmd_results: list[dict] = []
     timed_out_commands: list[str] = []
+    failed_commands: list[str] = []
 
     if not impl_tests_passed:
         failures.append("Work Agent reported `tests_passed=False`. All tests/checks must pass before Review.")
@@ -1360,6 +1453,7 @@ def _run_local_quality_gate(
                 })
                 log(f"[Local Gate R{round_num} Try {attempt}] cmd {idx}/{total_cmds} -> {'PASS' if rc == 0 else f'FAIL(exit={rc})'} ({elapsed:.1f}s)")
                 if rc != 0:
+                    failed_commands.append(cmd)
                     failures.append(
                         f"Verification command failed (exit={rc}): `{cmd}`\n"
                         f"Log: `{log_file.relative_to(ws)}`\n{summary}"
@@ -1367,6 +1461,7 @@ def _run_local_quality_gate(
             except subprocess.TimeoutExpired as exc:
                 elapsed = time.monotonic() - t_cmd
                 timed_out_commands.append(cmd)
+                failed_commands.append(cmd)
                 partial_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
                 partial_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
                 raw_log = partial_out + ("\n--- STDERR ---\n" + partial_err if partial_err else "")
@@ -1388,6 +1483,7 @@ def _run_local_quality_gate(
                     f"`updated_full_verify_commands` 中为该命令补全显式退出如 `process.exit(0)`)"
                 )
             except Exception as exc:
+                failed_commands.append(cmd)
                 failures.append(f"Verification command error `{cmd}`: {exc}")
 
     return {
@@ -1397,6 +1493,7 @@ def _run_local_quality_gate(
         "out_of_plan_files": out_of_plan,
         "cmd_results": cmd_results,
         "timed_out_commands": timed_out_commands,
+        "failed_commands": failed_commands,
     }
 
 
@@ -1466,6 +1563,56 @@ def _format_structured_issues(items: list, axis_tag: str) -> list[str]:
     return out
 
 
+def _normalize_verify_cmd_sig(cmd: str) -> str:
+    return re.sub(r"\s+", " ", str(cmd or "").strip())
+
+
+def _check_invalid_unittest_k_expr(cmd: str) -> str | None:
+    """Reject pytest-style boolean expressions (not/and/or) passed to Python unittest -k."""
+    if not cmd or not re.search(r"\bunittest\b", cmd):
+        return None
+    exprs: list[str] = []
+    try:
+        lexer = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+        segments: list[list[str]] = [[]]
+        for tok in tokens:
+            if tok and all(ch in ";&|" for ch in tok):
+                segments.append([])
+            else:
+                segments[-1].append(tok)
+        for seg in segments:
+            if not any(re.search(r"\bunittest\b", t) for t in seg):
+                continue
+            i = 0
+            while i < len(seg):
+                tok = seg[i]
+                if tok == "-k" and i + 1 < len(seg):
+                    exprs.append(seg[i + 1])
+                    i += 2
+                    continue
+                if tok.startswith("-k="):
+                    exprs.append(tok[3:])
+                elif tok.startswith("-k") and len(tok) > 2:
+                    exprs.append(tok[2:])
+                i += 1
+    except ValueError:
+        for seg in re.split(r"\s*(?:&&|\|\||;|\|)\s*", cmd):
+            if not re.search(r"\bunittest\b", seg):
+                continue
+            for m in re.finditer(r"(?:^|\s)-k(?:=|\s+)?(?:\"([^\"]+)\"|'([^']+)'|(\S+))", seg):
+                exprs.append(m.group(1) or m.group(2) or m.group(3) or "")
+    for expr in exprs:
+        if re.search(r"(?:^|\s)not\s+|\s+(?:and|or)\s+", expr, flags=re.IGNORECASE):
+            return (
+                f"Invalid unittest -k expression {expr!r} in command {cmd!r}: Python unittest -k only "
+                f"supports substring/fnmatch patterns, not pytest boolean operators (not/and/or). "
+                f"Use explicit test module/file paths or switch to pytest."
+            )
+    return None
+
+
 def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fast_cmds: list[str], full_cmds: list[str], parallel_groups: list[dict]) -> dict:
     ac_ids = sorted(set(re.findall(r"\bAC-\d+\b", plan_md)))
     warnings: list[str] = []
@@ -1487,8 +1634,26 @@ def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fa
         warnings.append(f"Planned existing file(s) missing: {', '.join(missing_existing)}")
 
     placeholder = ("<command>", "<test command>", "<lint", "运行测试", "运行相关测试", "tbd", "todo")
-    clean_fast = [c.strip() for c in (fast_cmds or []) if isinstance(c, str) and c.strip() and not any(p in c.lower() for p in placeholder)]
-    clean_full = [c.strip() for c in (full_cmds or []) if isinstance(c, str) and c.strip() and not any(p in c.lower() for p in placeholder)]
+    clean_fast: list[str] = []
+    for c in (fast_cmds or []):
+        if not isinstance(c, str) or not c.strip() or any(p in c.lower() for p in placeholder):
+            continue
+        cmd = c.strip()
+        err = _check_invalid_unittest_k_expr(cmd)
+        if err:
+            warnings.append(err)
+            continue
+        clean_fast.append(cmd)
+    clean_full: list[str] = []
+    for c in (full_cmds or []):
+        if not isinstance(c, str) or not c.strip() or any(p in c.lower() for p in placeholder):
+            continue
+        cmd = c.strip()
+        err = _check_invalid_unittest_k_expr(cmd)
+        if err:
+            warnings.append(err)
+            continue
+        clean_full.append(cmd)
 
     valid_groups: list[dict] = []
     seen_files: set[str] = set()
@@ -1590,6 +1755,250 @@ def _write_impl_handoff(
     return rel
 
 
+_ISSUE_LOC_RE = re.compile(
+    r"(?<![:/\w])`?((?:\./|\.\\)*[A-Za-z0-9_.\-/\\]+\.[A-Za-z0-9]+):L?(\d+)(?:(?:-|\.\.|–)L?(\d+)(?![A-Za-z0-9_]))?`?"
+)
+_ISSUE_AXIS_PREFIX_RE = re.compile(r"^(?:\[(?:Standards\+Spec|Standards|Spec)\]\s*)+")
+_ISSUE_ID_STOPWORDS = frozenset({
+    "standards", "spec", "file", "line", "error", "fix", "evidence", "title",
+    "true", "false", "none", "null", "the", "and", "for", "with", "not", "this",
+    "that", "from", "should", "must", "need", "needs", "check", "use", "using",
+    "via", "when", "into", "add", "missing", "issue", "issues", "warning",
+    "fail", "failed", "pass", "passed", "code", "test", "tests", "def", "class",
+    "return", "import", "var", "let", "const", "function", "method", "param",
+    "args", "kwargs", "value", "type", "str", "int", "bool", "dict", "list",
+    "set", "tuple", "criteria",
+})
+_ISSUE_CJK_STOPWORDS = frozenset({
+    "证据", "修复", "标准", "问题", "建议", "代码", "文件", "行号", "需要",
+    "应该", "必须", "缺乏", "导致", "可能", "存在", "没有", "未做", "进行",
+    "通过", "修改", "添加", "增加", "删除", "避免", "使用", "确保", "检查",
+    "处理", "场景", "函数", "方法", "变量", "参数", "返回", "边界", "异常",
+    "逻辑", "实现", "模块", "当前", "这里", "该处", "上述", "以下",
+})
+
+
+def _strip_issue_axis_prefix(text: str) -> str:
+    return _ISSUE_AXIS_PREFIX_RE.sub("", str(text or "").strip()).strip()
+
+
+def _extract_issue_axes(text: str) -> set[str]:
+    s = str(text or "").strip()
+    if s.startswith("[Standards+Spec]"):
+        return {"Standards", "Spec"}
+    if s.startswith("[Standards]"):
+        return {"Standards"}
+    if s.startswith("[Spec]"):
+        return {"Spec"}
+    return set()
+
+
+def _normalize_issue_path(raw_path: str) -> str:
+    p = str(raw_path or "").strip().strip("`'\"").replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = re.sub(r"/+", "/", p)
+    return p
+
+
+def _parse_issue_location(text: str) -> tuple[str, int, int] | None:
+    body = _strip_issue_axis_prefix(text)
+    if not body:
+        return None
+    # Check structured leading backtick location first for high precision
+    m_lead = re.match(r"^`([^`]+)`(?:\s*(?:—|–|:|-)\s*|\s|$)", body)
+    candidates = [m_lead.group(1)] if m_lead else []
+    candidates.append(body)
+    for cand in candidates:
+        m = _ISSUE_LOC_RE.search(cand)
+        if not m:
+            continue
+        raw_p = m.group(1)
+        if "://" in raw_p:
+            continue
+        norm_p = _normalize_issue_path(raw_p)
+        if not norm_p:
+            continue
+        s = int(m.group(2))
+        e = int(m.group(3)) if m.group(3) else s
+        return (norm_p, min(s, e), max(s, e))
+    return None
+
+
+def _extract_issue_tokens(text: str, norm_path: str = "") -> tuple[set[str], set[str]]:
+    body = _strip_issue_axis_prefix(text)
+    # Remove matched location token so matching ignores identical filenames/line numbers
+    body = _ISSUE_LOC_RE.sub(" ", body, count=1)
+    path_parts = {
+        tok.lower()
+        for tok in re.split(r"[/._\-]+", norm_path or "")
+        if len(tok) >= 3
+    }
+    identifiers: set[str] = set()
+    for tick_m in re.finditer(r"`([^`]+)`", body):
+        for id_m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]{2,}", tick_m.group(1)):
+            tok = id_m.group(0).lower()
+            if tok not in _ISSUE_ID_STOPWORDS and tok not in path_parts:
+                identifiers.add(tok)
+    for id_m in re.finditer(r"[A-Za-z_][A-Za-z0-9_]{2,}", body):
+        tok = id_m.group(0).lower()
+        if tok not in _ISSUE_ID_STOPWORDS and tok not in path_parts:
+            identifiers.add(tok)
+    terms: set[str] = set(identifiers)
+    for cjk_m in re.finditer(r"[\u4e00-\u9fff]{2,}", body):
+        run = cjk_m.group(0)
+        for i in range(len(run) - 1):
+            bg = run[i : i + 2]
+            if bg not in _ISSUE_CJK_STOPWORDS:
+                terms.add(bg)
+    return identifiers, terms
+
+
+def _can_cross_axis_merge(
+    item_a: str,
+    item_b: str,
+    loc_a: tuple[str, int, int] | None,
+    loc_b: tuple[str, int, int] | None,
+) -> bool:
+    if not loc_a or not loc_b or loc_a[0] != loc_b[0]:
+        return False
+    axes_a = _extract_issue_axes(item_a)
+    axes_b = _extract_issue_axes(item_b)
+    if (axes_a | axes_b) != {"Standards", "Spec"} or axes_a == axes_b:
+        return False
+    dist = max(0, max(loc_a[1], loc_b[1]) - min(loc_a[2], loc_b[2]))
+    if dist > 5:
+        return False
+    id_a, term_a = _extract_issue_tokens(item_a, loc_a[0])
+    id_b, term_b = _extract_issue_tokens(item_b, loc_b[0])
+    id_overlap = len(id_a & id_b)
+    term_overlap = len(term_a & term_b)
+    denom = max(1, min(len(term_a), len(term_b)))
+    overlap_ratio = term_overlap / denom
+    if dist == 0:
+        return id_overlap >= 1 or term_overlap >= 2 or overlap_ratio >= 0.25
+    return id_overlap >= 1 or (term_overlap >= 2 and overlap_ratio >= 0.30)
+
+
+def _merge_cross_axis_items(
+    primary: str,
+    secondary: str,
+    loc_p: tuple[str, int, int],
+    loc_s: tuple[str, int, int],
+) -> str:
+    us = min(loc_p[1], loc_s[1])
+    ue = max(loc_p[2], loc_s[2])
+    union_loc = f"{loc_p[0]}:{us}" if us == ue else f"{loc_p[0]}:{us}-{ue}"
+    p_body = _strip_issue_axis_prefix(primary)
+    s_body = _strip_issue_axis_prefix(secondary)
+    p_body = _ISSUE_LOC_RE.sub(f"`{union_loc}`", p_body, count=1)
+
+    sec_label = "Spec" if _extract_issue_axes(secondary) == {"Spec"} else (
+        "Standards" if _extract_issue_axes(secondary) == {"Standards"} else "另一轴"
+    )
+    p_low = re.sub(r"\s+", " ", p_body).lower()
+    s_parts = [part.strip() for part in s_body.split(" | ") if part.strip()]
+    extras: list[str] = []
+    for part in s_parts:
+        clean_part = _ISSUE_LOC_RE.sub("", part, count=1).strip(" `—–:-")
+        if not clean_part:
+            continue
+        if re.sub(r"\s+", " ", clean_part).lower() in p_low:
+            continue
+        extras.append(part if (part.startswith("证据:") or part.startswith("修复标准:")) else f"{sec_label}: {clean_part}")
+    merged_body = p_body + (" | " + " | ".join(extras) if extras else "")
+    return f"[Standards+Spec] {merged_body}"
+
+
+def _extract_issue_source_excerpts(
+    ws: Path,
+    issues: list[str],
+    context_lines: int = 40,
+    max_file_chars: int = 6000,
+    max_total_chars: int = 16000,
+) -> str:
+    """0-Token extraction of merged ±context_lines numbered source snippets for issue locations."""
+    ws_root = ws.resolve()
+    intervals_by_file: dict[str, list[tuple[int, int]]] = {}
+    for item in issues or []:
+        loc = _parse_issue_location(str(item))
+        if not loc:
+            continue
+        rel_raw, start, end = loc
+        rel_path = _normalize_issue_path(rel_raw)
+        if not rel_path or rel_path.startswith("/") or re.match(r"^[A-Za-z]:", rel_path):
+            continue
+        if ".." in Path(rel_path).parts:
+            continue
+        if _is_secret_file_path(rel_path):
+            continue
+        cand = ws_root / rel_path
+        if not cand.is_file():
+            continue
+        try:
+            resolved = cand.resolve()
+            resolved.relative_to(ws_root)
+        except Exception:
+            continue
+        intervals_by_file.setdefault(rel_path, []).append((start, end))
+
+    if not intervals_by_file:
+        return ""
+
+    blocks: list[str] = []
+    total_used = 0
+    for rel_path in sorted(intervals_by_file.keys()):
+        if total_used >= max_total_chars:
+            blocks.append(f"... [source excerpts truncated at total budget {max_total_chars} chars]")
+            break
+        fpath = (ws_root / rel_path).resolve()
+        try:
+            raw = fpath.read_bytes()
+            if b"\x00" in raw[:1024]:
+                continue
+            lines = raw.decode("utf-8", errors="replace").splitlines()
+        except Exception:
+            continue
+        if not lines:
+            continue
+        total_lines = len(lines)
+        expanded = sorted(
+            (rs, re_)
+            for s, e in intervals_by_file[rel_path]
+            if s <= total_lines
+            for rs, re_ in [(max(1, s - context_lines), min(total_lines, e + context_lines))]
+            if rs <= re_
+        )
+        if not expanded:
+            continue
+        merged_ranges: list[tuple[int, int]] = []
+        for s, e in expanded:
+            if merged_ranges and s <= merged_ranges[-1][1] + 1:
+                merged_ranges[-1] = (merged_ranges[-1][0], max(merged_ranges[-1][1], e))
+            else:
+                merged_ranges.append((s, e))
+
+        file_budget = min(max_file_chars, max_total_chars - total_used)
+        file_parts: list[str] = []
+        file_used = 0
+        for s, e in merged_ranges:
+            snippet_lines = [f"{ln:4d} | {lines[ln - 1]}" for ln in range(s, e + 1)]
+            section = f"### `{rel_path}` (L{s}-L{e})\n```text\n" + "\n".join(snippet_lines) + "\n```"
+            if file_used + len(section) > file_budget:
+                remain = max(0, file_budget - file_used - 80)
+                if remain > 120:
+                    file_parts.append(section[:remain] + f"\n... [truncated; `{rel_path}`]\n```")
+                break
+            file_parts.append(section)
+            file_used += len(section)
+        if file_parts:
+            block = "\n\n".join(file_parts)
+            blocks.append(block)
+            total_used += len(block)
+
+    return "\n\n".join(blocks)
+
+
 def _deterministic_gatekeeper_merge(
     ws: Path,
     tid: str,
@@ -1614,12 +2023,20 @@ def _deterministic_gatekeeper_merge(
 
     def _dedup(xs: list[str]) -> list[str]:
         out: list[str] = []
-        seen: set[str] = set()
+        seen_to_idx: dict[str, int] = {}
         title_to_idx: dict[str, tuple[int, bool]] = {}
         for x in xs:
-            body = re.sub(r"\s+", " ", re.sub(r"^\[(Standards|Spec)\]\s*", "", x)).strip()
+            body = re.sub(r"\s+", " ", _strip_issue_axis_prefix(x)).strip()
             k = body.lower()
-            if k in seen:
+            if k in seen_to_idx:
+                prev_idx = seen_to_idx[k]
+                prev_item = out[prev_idx]
+                pm = _ISSUE_AXIS_PREFIX_RE.match(prev_item.strip())
+                cm = _ISSUE_AXIS_PREFIX_RE.match(x.strip())
+                prev_axes = set(re.findall(r"standards|spec", pm.group(0).lower())) if pm else set()
+                cur_axes = set(re.findall(r"standards|spec", cm.group(0).lower())) if cm else set()
+                if (prev_axes | cur_axes) == {"standards", "spec"}:
+                    out[prev_idx] = f"[Standards+Spec] {_strip_issue_axis_prefix(prev_item)}"
                 continue
             is_structured = bool(re.match(r"^`[^`]+`\s*—\s*", body)) or (" | 证据:" in body) or (" | 修复标准:" in body)
             title_part = re.sub(r"^`[^`]+`\s*—\s*", "", body).split(" | 证据:", 1)[0].split(" | 修复标准:", 1)[0].strip().lower()
@@ -1628,21 +2045,61 @@ def _deterministic_gatekeeper_merge(
                 if is_structured and not prev_structured:
                     out[prev_idx] = x
                     title_to_idx[title_part] = (prev_idx, True)
-                    seen.add(k)
+                    seen_to_idx[k] = prev_idx
                     continue
                 if not is_structured:
                     continue
-            seen.add(k)
             idx = len(out)
             out.append(x)
+            seen_to_idx[k] = idx
             if title_part and title_part not in title_to_idx:
                 title_to_idx[title_part] = (idx, is_structured)
         return out
 
+    def _merge_within_bucket(items: list[str]) -> list[str]:
+        merged: list[str] = []
+        locs: list[tuple[str, int, int] | None] = []
+        for item in items:
+            loc = _parse_issue_location(item)
+            hit_idx = -1
+            if loc is not None:
+                for idx, existing in enumerate(merged):
+                    if _can_cross_axis_merge(existing, item, locs[idx], loc):
+                        hit_idx = idx
+                        break
+            if hit_idx >= 0 and locs[hit_idx] is not None and loc is not None:
+                merged[hit_idx] = _merge_cross_axis_items(merged[hit_idx], item, locs[hit_idx], loc)
+                locs[hit_idx] = (loc[0], min(locs[hit_idx][1], loc[1]), max(locs[hit_idx][2], loc[2]))
+            else:
+                merged.append(item)
+                locs.append(loc)
+        return merged
+
+    def _promote_against_higher(higher: list[str], lower: list[str]) -> list[str]:
+        h_locs = [_parse_issue_location(x) for x in higher]
+        kept: list[str] = []
+        for item in lower:
+            loc = _parse_issue_location(item)
+            hit_idx = -1
+            if loc is not None:
+                for idx, h_item in enumerate(higher):
+                    if _can_cross_axis_merge(h_item, item, h_locs[idx], loc):
+                        hit_idx = idx
+                        break
+            if hit_idx >= 0 and h_locs[hit_idx] is not None and loc is not None:
+                higher[hit_idx] = _merge_cross_axis_items(higher[hit_idx], item, h_locs[hit_idx], loc)
+                h_locs[hit_idx] = (loc[0], min(h_locs[hit_idx][1], loc[1]), max(h_locs[hit_idx][2], loc[2]))
+            else:
+                kept.append(item)
+        return kept
+
     prev_p2 = list((state.get("last_review") or {}).get("p2_issues") or []) if inherit_prev_p2 else []
-    p0_issues = _dedup([*std_p0, *spec_p0])
-    p1_issues = _dedup([*std_p1, *spec_p1])
-    p2_issues = _dedup([*prev_p2, *std_p2, *spec_p2])
+    p0_issues = _merge_within_bucket(_dedup([*std_p0, *spec_p0]))
+    p1_raw = _promote_against_higher(p0_issues, _dedup([*std_p1, *spec_p1]))
+    p1_issues = _merge_within_bucket(p1_raw)
+    p2_raw = _promote_against_higher(p0_issues, _dedup([*prev_p2, *std_p2, *spec_p2]))
+    p2_raw = _promote_against_higher(p1_issues, p2_raw)
+    p2_issues = _merge_within_bucket(p2_raw)
 
     if blocking_policy == "P0":
         blocking_count = len(p0_issues)
@@ -1968,13 +2425,14 @@ profile = str(args.get("profile") or "balanced").strip().lower()
 blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
 cache_ttl_seconds = int(args.get("cache_ttl_seconds", 270))
 context_watermark_tokens = int(args.get("context_watermark_tokens", 140_000))
-local_gate_fix_watermark_tokens = int(args.get("local_gate_fix_watermark_tokens", 160_000))
+local_gate_fix_watermark_tokens = int(args.get("local_gate_fix_watermark_tokens", 135_000))
 same_round_turn2_watermark_tokens = int(args.get("same_round_turn2_watermark_tokens", 180_000))
 single_session_review_max_tokens = int(args.get("single_session_review_max_tokens", 35_000))
 dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 35_000))
 dual_session_min_files = int(args.get("dual_session_min_files", 6))
 dual_session_min_files_patch_bytes = 20_000
-p2_single_turn_max_bytes = int(args.get("p2_single_turn_max_bytes", 15_000))
+p2_single_turn_max_bytes = int(args.get("p2_single_turn_max_bytes", 30_000))
+p2_single_turn_prod_max_bytes = int(args.get("p2_single_turn_prod_max_bytes", 18_000))
 recheck_standards_max_chars = int(args.get("recheck_standards_max_chars", 4000))
 inline_diff_max_bytes = int(args.get("inline_diff_max_bytes", 45_000))
 force_dual_session_review = bool(args.get("force_dual_session_review", False))
@@ -2075,6 +2533,7 @@ else:
         "git_baseline": git_baseline,
         "standards_files": standards_files,
         "plan_contract": None,
+        "failed_verify_cmd_sigs": [],
         "sessions": {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []},
         "artifacts": {"plan_handoff": None, "impl_handoffs": [], "reviews": [], "diffs": []},
         "last_review": None,
@@ -2100,6 +2559,10 @@ state["model_display_names"] = models
 state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
 state["workflow_model_tiers"] = wf_models
 state["workflow_agent_type"] = "self"
+state.setdefault("failed_verify_cmd_sigs", [])
+failed_verify_cmd_sigs: set[str] = {
+    _normalize_verify_cmd_sig(c) for c in (state.get("failed_verify_cmd_sigs") or []) if _normalize_verify_cmd_sig(c)
+}
 state.setdefault("sessions", {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []})
 state["context_policy"] = {
     "cache_ttl_seconds": cache_ttl_seconds,
@@ -2110,6 +2573,7 @@ state["context_policy"] = {
     "dual_session_patch_bytes": dual_session_patch_bytes,
     "dual_session_min_files": dual_session_min_files,
     "p2_single_turn_max_bytes": p2_single_turn_max_bytes,
+    "p2_single_turn_prod_max_bytes": p2_single_turn_prod_max_bytes,
     "recheck_standards_max_chars": recheck_standards_max_chars,
     "inline_diff_max_bytes": inline_diff_max_bytes,
     "local_gate_timeout_seconds": local_gate_timeout_seconds,
@@ -2719,7 +3183,7 @@ try:
 输出要求：
 1. `plan_markdown` 必须包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`；对每个既有目标文件与待改测试文件须提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
 2. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）。
-3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令；写入 `full_verify_commands` 前应尽量做一次快速可执行性核验，若发现开发机环境依赖导致的既有失败用例，应输出当前环境可稳定通过的确定性测试命令或明确区分环境依赖项）。
+3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令；**严禁在 Python `unittest -k` 中混用 pytest 布尔表达式如 `not`/`and`/`or`**（应显式指定模块/文件路径或改用 `pytest`）；写入 `full_verify_commands` 前应尽量做一次快速可执行性核验，若发现开发机环境依赖导致的既有失败用例或已知破损基线目录，**禁止将其保留在 `full_verify_commands` 中**，应输出当前环境可稳定通过的确定性测试命令或明确区分环境依赖项）。
 4. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。"""
 
         t_plan = time.monotonic()
@@ -2973,13 +3437,19 @@ try:
                 prev_commit_lines.append("- **已持久化前序 `suggested_commit`**: (无，请依据核心需求摘要与本轮净变更合成完整任务提交信息)")
             prev_commit_context_block = "\n".join(prev_commit_lines)
             selected_p2_bullets = "\n".join(f"- P2-{i}: {item}" for i, item in enumerate(selected_p2_items, start=1))
+            p2_issue_excerpts = _extract_issue_source_excerpts(workspace_root, selected_p2_items)
+            p2_excerpt_block = (
+                f"\n\n## 待修复 P2 问题源码摘录（0-Token 预注入 ±40 行；严禁对已预注入文件执行无界整文件 `read_file`）\n{p2_issue_excerpts}"
+                if p2_issue_excerpts
+                else ""
+            )
             phase(f"2-3. Work Agent P2 Fix Continuation ({models['implementer']} · Round {start_round})")
             p2_fix_prompt = f"""{p2_work_static_prefix}
 
 {prev_commit_context_block}
 
 ## 当前仓库净变更概览（保留原 git_baseline）
-{prev_diff_bundle.get("diff_stat") or prev_diff_bundle.get("status") or "(clean)"}{active_full_verify_note}
+{prev_diff_bundle.get("diff_stat") or prev_diff_bundle.get("status") or "(clean)"}{active_full_verify_note}{p2_excerpt_block}
 
 ---
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，**P2 顺手修复续跑 Round {start_round}**）：
@@ -2987,7 +3457,7 @@ try:
 {selected_p2_bullets}
 
 要求：
-1. **严格仅修复上述选定的 P2 项**，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
+1. **严格仅修复上述选定的 P2 项**，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读；**已预注入源码摘录的文件严禁执行无界整文件 `read_file`**，仅在确需追踪调用方/外部定义时按精确行号区间或 `read_slices` 读取），不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
 2. {_render_verify_instruction_fix()}
 3. 结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`。
 4. 返回 JSON 结构结果（`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，`commit_type`、`scope`、`subject` ≤72 字符、`body`；**禁止仅描述本轮 P2 局部补丁**；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
@@ -3016,7 +3486,7 @@ try:
 ---
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：
 1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），**禁止随意扩大改动范围**。
-2. {verify_instruction_r1}
+2. {verify_instruction_r1}（若实测发现规划的 `full_verify_commands` 自身存在语法或环境缺陷，可在返回 JSON 的可选字段 `updated_full_verify_commands` 中回传已实测通过的替代命令列表，引擎将在 Phase 3.5 前核验黑名单与语法后采纳；**严禁回传已知失败命令**。）
 3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（`round=1`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
@@ -3033,12 +3503,34 @@ try:
         latest_impl = current_impl_res
         prev_timeout_sig: tuple[str, tuple[str, ...]] | None = None
         while True:
-            # Support self-healing verify commands returned by Work Agent OR hot-edited in state.json
+            # Support self-healing verify commands returned by Work Agent (R1 initial impl or gate-fix bounce-back)
+            # guarded by syntax check and task-level failed_verify_cmd_sigs blacklist.
             updated_cmds = [str(c).strip() for c in (latest_impl.get("updated_full_verify_commands") or []) if str(c).strip()]
-            allow_adopt_updated_cmds = (consecutive_gate_fails > 0) or (not full_verify_cmds)
+            is_r1_initial_impl = (round_num == 1 and not p2_fix_mode and not skip_impl and consecutive_gate_fails == 0)
+            allow_adopt_updated_cmds = is_r1_initial_impl or (consecutive_gate_fails > 0) or (not full_verify_cmds)
             adopted = False
             if updated_cmds and updated_cmds != full_verify_cmds:
-                if allow_adopt_updated_cmds:
+                invalid_syntax_msgs = [msg for c in updated_cmds if (msg := _check_invalid_unittest_k_expr(c))]
+                active_sigs = {
+                    _normalize_verify_cmd_sig(c)
+                    for c in full_verify_cmds
+                    if _normalize_verify_cmd_sig(c)
+                }
+                blacklisted_cmds = [
+                    c for c in updated_cmds
+                    if (sig := _normalize_verify_cmd_sig(c)) in failed_verify_cmd_sigs and sig not in active_sigs
+                ]
+                if invalid_syntax_msgs:
+                    log(
+                        f"[Local Gate R{round_num}] rejected updated_full_verify_commands due to invalid syntax: "
+                        f"{invalid_syntax_msgs!r}"
+                    )
+                elif blacklisted_cmds:
+                    log(
+                        f"[Local Gate R{round_num}] rejected updated_full_verify_commands containing blacklisted "
+                        f"failed command(s): {blacklisted_cmds!r}"
+                    )
+                elif allow_adopt_updated_cmds:
                     full_verify_cmds[:] = updated_cmds
                     state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
                     _persist_state(workspace_root, task_id, state)
@@ -3098,6 +3590,22 @@ try:
                 execute_commands=run_local_gate,
                 cmd_timeout=local_gate_timeout_seconds,
             )
+            passed_sigs = {
+                _normalize_verify_cmd_sig(cr.get("command") or "")
+                for cr in (gate_res.get("cmd_results") or [])
+                if cr.get("exit_code") == 0 and _normalize_verify_cmd_sig(cr.get("command") or "")
+            }
+            new_failed_sigs = {
+                _normalize_verify_cmd_sig(fc)
+                for fc in (gate_res.get("failed_commands") or [])
+                if _normalize_verify_cmd_sig(fc)
+            }
+            prev_failed_sigs = set(failed_verify_cmd_sigs)
+            failed_verify_cmd_sigs.difference_update(passed_sigs)
+            failed_verify_cmd_sigs.update(new_failed_sigs)
+            if failed_verify_cmd_sigs != prev_failed_sigs:
+                state["failed_verify_cmd_sigs"] = sorted(failed_verify_cmd_sigs)
+                _persist_state(workspace_root, task_id, state)
             if gate_res["passed"]:
                 impl_rel = _write_impl_handoff(
                     workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res,
@@ -3179,7 +3687,7 @@ try:
                 cold_gate_fix,
                 IMPL_SCHEMA,
                 f"LocalGateFix R{round_num}.{consecutive_gate_fails}",
-                watermark_override=max(context_watermark_tokens, local_gate_fix_watermark_tokens),
+                watermark_override=local_gate_fix_watermark_tokens,
             )
 
 
@@ -3255,6 +3763,10 @@ try:
         "- **定向读取防窗口膨胀**：优先基于内联 Diff；探索未知长度或 >300 行较大文件时优先使用 "
         "`quick_outline` / `read_slices`（可用时）定位符号与行号，再执行有界 `read_file(StartLine, EndLine)` "
         "仅读取变更涉及的函数或类完整上下文，**严禁对大文件（>800 行）逐段整文件通读**；\n"
+        "- **严禁重复探测与单轮并行批量读取**：变更文件清单、Diff 快照与 Phase 3.5 已通过门禁结果均已前置注入，"
+        "**严禁重复执行 `git status`、`git branch`、`git log`、`ls` 或已通过门禁命令**；"
+        "请将所有必需的只读源码核验（`read_file`/`read_slices`/`quick_outline`）**合并在单轮内并行批量发出，严禁多轮单工具串行**，"
+        "将 R1 评审耗时压至 `<200s` 以保全 Work Agent `270s` TTL；\n"
         "- **复用本地门禁结果**：上方已提供 Phase 3.5 本地门禁已通过的命令、耗时与日志路径，"
         "**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（必要时仅查日志或跑最小定向单点验证）。"
     )
@@ -3298,7 +3810,7 @@ try:
             return f"""---
 ### 评审任务指令（Standards 轴 · 代码规范与工程质量）
 你是全新独立上下文的 **Standards 轴代码审查员**（严禁修改业务代码），负责第 {round_num} 轮评审：
-1. 基于上述静态规范与净变更 Diff 审查代码；**对存在复杂逻辑/并发/资源生命周期的改动块，务必有界读取所在完整函数体/类上下文**，绝不仅凭孤立几行 Diff 下结论。
+1. 基于上述已前置注入的静态规范、变更文件清单、净变更 Diff 与 Phase 3.5 已通过门禁结果直接审查代码；**严禁重复执行 `git status` / `git branch` / `git log` / `ls` 或已通过门禁命令**；**将所有必需的只读源码核验合并在单轮内并行批量发出**（目标 `<200s` 保全 Work Agent `270s` TTL）；**对存在复杂逻辑/并发/资源生命周期的改动块，务必有界读取所在完整函数体/类上下文**，绝不仅凭孤立几行 Diff 下结论。
 {_reviewer_noise_guard}
 2. 重点排查：违反仓库文档规范、逻辑 Bug、安全漏洞（注入/越权/密钥泄露）、数据损坏、并发竞态、破坏性接口变更，以及下述启发式基线（跳过已由 linter/formatter 强制检查的纯格式项）：
 {STANDARDS_SMELL_BASELINE}
@@ -3543,22 +4055,37 @@ try:
                 and changed_file_count >= dual_session_min_files
                 and routing_patch_bytes >= dual_session_min_files_patch_bytes
             )
-            use_dual_sessions = (
-                force_dual_session_review
-                or tier == "L"
-                or payload_tokens > single_session_review_max_tokens
-                or routing_patch_bytes > dual_session_patch_bytes
-                or multi_file_dual
+            inc_prod_bytes = (
+                _compute_prod_incremental_bytes(prev_patch_text, curr_patch_text)
+                if use_recheck_cold_prefix
+                else 0
+            )
+            effective_prod_max_bytes = min(p2_single_turn_prod_max_bytes, p2_single_turn_max_bytes)
+            p2_combined_size_ok = (
+                p2_single_turn_max_bytes > 0
+                and (
+                    inc_diff_raw_bytes <= p2_single_turn_max_bytes
+                    or inc_prod_bytes <= effective_prod_max_bytes
+                )
             )
             use_p2_single_turn_combined = (
                 p2_fix_mode
                 and is_p2_first_recheck
                 and (not force_dual_session_review)
                 and tier != "L"
-                and (not use_dual_sessions)
+                and payload_tokens <= single_session_review_max_tokens
                 and has_real_inc_diff
-                and p2_single_turn_max_bytes > 0
-                and inc_diff_raw_bytes <= p2_single_turn_max_bytes
+                and p2_combined_size_ok
+            )
+            use_dual_sessions = (
+                (not use_p2_single_turn_combined)
+                and (
+                    force_dual_session_review
+                    or tier == "L"
+                    or payload_tokens > single_session_review_max_tokens
+                    or routing_patch_bytes > dual_session_patch_bytes
+                    or multi_file_dual
+                )
             )
             if use_dual_sessions:
                 review_mode = "dual-session-parallel"
@@ -3606,6 +4133,8 @@ try:
                 f"patch_bytes={routing_patch_bytes} (threshold={dual_session_patch_bytes}) "
                 f"files={changed_file_count} (min_files={dual_session_min_files}) "
                 f"p2_single_turn_max_bytes={p2_single_turn_max_bytes} "
+                f"p2_single_turn_prod_max_bytes={p2_single_turn_prod_max_bytes} "
+                f"inc_prod_bytes={inc_prod_bytes} "
                 f"tier={tier} -> mode={review_mode}"
                 + (f" p2_rev={p2_rev_model}" if p2_fix_mode else "")
                 + (f" prefix=recheck-light total_patch_bytes={cumulative_patch_bytes}" if use_recheck_cold_prefix else "")
@@ -3908,11 +4437,18 @@ try:
 3. 返回 JSON（`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
         p2_commit_reboot_block = f"\n\n{prev_commit_context_block}" if (p2_fix_mode and prev_commit_context_block) else ""
+        fix_target_issues = list(p0_issues) + (list(p1_issues) if blocking_policy != "P0" else [])
+        cold_issue_excerpts = _extract_issue_source_excerpts(workspace_root, fix_target_issues)
+        cold_excerpt_block = (
+            f"\n\n## 待修复阻断问题源码摘录（0-Token 预注入 ±40 行；严禁对已预注入文件执行无界整文件 `read_file`，仅在确需追踪调用方/外部定义时按精确行号区间或 `read_slices` 读取）\n{cold_issue_excerpts}"
+            if cold_issue_excerpts
+            else ""
+        )
         # Compact Checkpoint Reboot Prompt (only used if Work Agent cache TTL expired or context > watermark)
         cold_fix_prompt = f"""{p2_work_static_prefix if p2_fix_mode else work_static_prefix}{p2_commit_reboot_block}
 
 ## 当前仓库净变更概览（Checkpoint Clean Reboot）
-{diff_bundle.get("diff_stat") or diff_bundle.get("status")}
+{diff_bundle.get("diff_stat") or diff_bundle.get("status")}{cold_excerpt_block}
 
 ---
 {warm_fix_prompt}"""

@@ -227,6 +227,15 @@ def validate_structure() -> list[str]:
             "_format_change_overview",
             "_build_r1_combined_tail",
             "p2_work_downgraded",
+            "last_turn_start_ts",
+            "effective_ttl_seconds",
+            "cache_ttl_tiered",
+            "dual_session_raw_min_prod_patch_bytes",
+            "_normalize_issue_desc_no_loc",
+            "_can_same_axis_or_shifted_p2_merge",
+            "_dedup_p2_line_shifted",
+            "_scan_diff_for_secrets",
+            "严禁执行无界整文件",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -259,6 +268,8 @@ def validate_structure() -> list[str]:
             "r1_tier_m_single_turn_max_payload_tokens",
             "p2_light_work_max_items",
             "p2_light_work_localized_max_items",
+            "cache_ttl_tiered",
+            "dual_session_raw_min_prod_patch_bytes",
         ):
             if mcp_tok not in mcp_src:
                 errors.append(f"handoff_mcp_server.py missing v2.1.3 token: {mcp_tok}")
@@ -2165,7 +2176,7 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
             ws,
             DualRouteAgent,
         )
-        assert any("mode=dual-session-parallel" in l and "patch_bytes=" in l and "threshold=35000" in l for l in logs_dp), logs_dp
+        assert any("mode=dual-session-parallel" in l and "patch_bytes=" in l and "threshold=45000" in l for l in logs_dp), logs_dp
 
     # 11d. AC-4: Post-Phase-6 Committer tokens included in FINAL_SUMMARY + by_model + economy/template 0-token commit
     with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
@@ -2319,10 +2330,10 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
     struct_item_b = "[Standards] `other.py:3` — Legacy polish | 证据: other | 修复标准: fix other"
     assert _dedup_fn([struct_item, struct_item_b]) == [struct_item, struct_item_b]
 
-    # Verify SKILL.md documents patch_bytes > 35KB dual-session auto-routing in both table and param description
+    # Verify SKILL.md documents patch_bytes > 45KB dual-session auto-routing in both table and param description
     skill_lines = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8").splitlines()
-    assert any("Phase 4 R1" in l and "patch_bytes > 35KB" in l for l in skill_lines), "SKILL.md routing table missing patch_bytes > 35KB"
-    assert any("force_dual_session_review" in l and "patch_bytes > 35KB" in l for l in skill_lines), "SKILL.md force_dual_session_review missing patch_bytes > 35KB"
+    assert any("Phase 4 R1" in l and "patch_bytes > 45KB" in l for l in skill_lines), "SKILL.md routing table missing patch_bytes > 45KB"
+    assert any("force_dual_session_review" in l and "patch_bytes > 45KB" in l for l in skill_lines), "SKILL.md force_dual_session_review missing patch_bytes > 45KB"
 
 
 def run_workflow_v212_prompt_and_metrics_tests() -> None:
@@ -3327,21 +3338,21 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
         assert "剩余章节索引:" not in low_excerpt, low_excerpt
         assert "extra.md" in low_excerpt, low_excerpt
 
-    # 14d (P1-1): Default TTL=270 & dual_session_patch_bytes=35000 across workflow + MCP + 55KB routing
+    # 14d (P1-1): Default TTL=270 & dual_session_patch_bytes=45000 across workflow + MCP + 58KB routing
     with tempfile.TemporaryDirectory() as tmpdir:
         ws = Path(tmpdir)
         _init_temp_git_repo(ws)
         init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "check defaults"})
         st = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))
         assert st["context_policy"]["cache_ttl_seconds"] == 270
-        assert st["context_policy"]["dual_session_patch_bytes"] == 35000
+        assert st["context_policy"]["dual_session_patch_bytes"] == 45000
     assert "cache_ttl_seconds\", 270" in wf_src
-    assert "dual_session_patch_bytes\", 35_000" in wf_src
+    assert "dual_session_patch_bytes\", 45_000" in wf_src
     with tempfile.TemporaryDirectory() as tmpdir:
         ws = Path(tmpdir)
         tid = "20261223-perf14-55k"
         _setup_perf_repo(ws, tid)
-        # Generate ~58KB patch (>35KB)
+        # Generate ~58KB patch (>45KB)
         (ws / "app.py").write_text(
             "def greet() -> str:\n    return '58k'\nDATA = [\n"
             + ("    'line_between_50kb_and_80kb_threshold_check',\n" * 1150)
@@ -3367,7 +3378,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
             ws,
             Patch55kAgent,
         )
-        assert any("mode=dual-session-parallel" in l and "threshold=35000" in l for l in logs_55k), logs_55k
+        assert any("mode=dual-session-parallel" in l and "threshold=45000" in l for l in logs_55k), logs_55k
 
     # 14e (P1-2): TIER_MODEL_MATRIX parity (9 cells p2_reviewer), override, legacy fallback, single & dual P2 attribution
     assert helper_ns["TIER_MODEL_MATRIX"] == mcp_mod.TIER_MODEL_MATRIX
@@ -3557,9 +3568,9 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
     assert "file:start-end" in plan_skill and "符号签名" in plan_skill
     assert "file:start-end" in impl_skill and "严禁对 >800 行既有大文件无界逐段通读" in impl_skill and "TTL < 270s" in impl_skill
     assert "TTL" in rev_skill and "270s" in rev_skill and "可行动改进建议" in rev_skill
-    assert "< 270s" in proto_md and "35k" in proto_md and "140k" in proto_md and "135k" in proto_md and "18000" in proto_md
-    assert "p2_reviewer_model" in agy_skill and "35000" in agy_skill and "140000" in agy_skill and "135000" in agy_skill and "270s" in agy_skill
-    assert "p2_reviewer_model" in readme_text and "35000" in readme_text and "140000" in readme_text and "135000" in readme_text and "TTL<270s" in readme_text
+    assert "cache_ttl_seconds=270" in proto_md and "45k" in proto_md and "140k" in proto_md and "135k" in proto_md and "18000" in proto_md
+    assert "p2_reviewer_model" in agy_skill and "45000" in agy_skill and "140000" in agy_skill and "135000" in agy_skill and "270s" in agy_skill
+    assert "p2_reviewer_model" in readme_text and "45000" in readme_text and "140000" in readme_text and "135000" in readme_text and "TTL<270s" in readme_text
     cur_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
     assert f"badge/Release-v{cur_ver}" in readme_text and f"### v{cur_ver}" in readme_text
 
@@ -3684,7 +3695,7 @@ def run_workflow_p0_p1_cache_governance_tests() -> None:
         mcp_cp = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))["context_policy"]
         assert mcp_cp["context_watermark_tokens"] == 140000, mcp_cp
         assert mcp_cp["local_gate_fix_watermark_tokens"] == 135000, mcp_cp
-        assert mcp_cp["dual_session_patch_bytes"] == 35000, mcp_cp
+        assert mcp_cp["dual_session_patch_bytes"] == 45000, mcp_cp
         assert mcp_cp["dual_session_min_files"] == 6, mcp_cp
         assert mcp_cp["p2_single_turn_max_bytes"] == 30000, mcp_cp
         assert mcp_cp["p2_single_turn_prod_max_bytes"] == 18000, mcp_cp
@@ -4438,7 +4449,9 @@ def run_workflow_v215_p0_p1_optimizations_tests() -> None:
         "_normalize_verify_cmd_sig", "_check_invalid_unittest_k_expr", "_validate_plan_contract",
         "_strip_issue_axis_prefix", "_extract_issue_axes", "_normalize_issue_path",
         "_parse_issue_location", "_extract_issue_tokens", "_can_cross_axis_merge",
-        "_merge_cross_axis_items", "_format_structured_issues", "_deterministic_gatekeeper_merge",
+        "_merge_cross_axis_items", "_normalize_issue_desc_no_loc",
+        "_can_same_axis_or_shifted_p2_merge", "_dedup_p2_line_shifted",
+        "_format_structured_issues", "_deterministic_gatekeeper_merge",
         "_extract_issue_source_excerpts",
     }
     for node in wf_tree.body:
@@ -5439,10 +5452,10 @@ def run_workflow_v217_prod_patch_tier_m_and_contract_tests() -> None:
         st_comb = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
         rr = st_comb["metrics"]["review_routing"]
         assert rr["total_files"] == 9 and rr["prod_files"] == 2, rr
-        assert rr["routing_patch_bytes"] > 35_000 and rr["routing_patch_bytes"] < 80_000, rr
+        assert rr["routing_patch_bytes"] > 35_000 and rr["routing_patch_bytes"] < 120_000, rr
         assert rr["prod_patch_bytes"] <= 20_000, rr
         assert rr["mode"] == "single-session-single-turn-combined", (rr, logs_comb)
-        assert any("mode=single-session-single-turn-combined" in l and "raw_threshold=80000" in l for l in logs_comb), logs_comb
+        assert any("mode=single-session-single-turn-combined" in l and "raw_threshold=120000" in l for l in logs_comb), logs_comb
         assert len([r for r in AdaptiveMockAgent.spawned if "Reviewer" in r]) == 1, AdaptiveMockAgent.spawned
 
         # Re-run with Tier M combined disabled -> must stay single-session-two-turn (NOT dual-session-parallel!)
@@ -5464,33 +5477,33 @@ def run_workflow_v217_prod_patch_tier_m_and_contract_tests() -> None:
         assert any("mode=single-session-two-turn" in l for l in logs_2t), logs_2t
         assert len([r for r in AdaptiveMockAgent.spawned if "Reviewer" in r]) == 1, AdaptiveMockAgent.spawned
 
-    # 19a-3 (P0): prod_patch_bytes > 35KB -> dual-session-parallel; raw_patch > 80KB (test-only) -> dual-session-parallel
+    # 19a-3 (P0): prod_patch_bytes > 45KB -> dual-session-parallel; raw_patch > 120KB with prod >= 15KB -> dual-session-parallel
     with tempfile.TemporaryDirectory() as ws_tmp:
         ws = Path(ws_tmp)
-        tid = "20261224-s19-prod-40kb"
+        tid = "20261224-s19-prod-50kb"
         _setup_s19_repo(ws, tid, tier="M")
-        (ws / "app.py").write_text("DATA = [\n" + ("    'prod_over_35kb_line_for_dual_split',\n" * 1050) + "]\n", encoding="utf-8")
+        (ws / "app.py").write_text("DATA = [\n" + ("    'prod_over_45kb_line_for_dual_split',\n" * 1200) + "]\n", encoding="utf-8")
         AdaptiveMockAgent.spawned = []
         _, logs_p40 = _exec_workflow(
             {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             AdaptiveMockAgent,
         )
-        assert any("mode=dual-session-parallel" in l and "threshold=35000" in l for l in logs_p40), logs_p40
+        assert any("mode=dual-session-parallel" in l and "threshold=45000" in l for l in logs_p40), logs_p40
 
     with tempfile.TemporaryDirectory() as ws_tmp:
         ws = Path(ws_tmp)
-        tid = "20261224-s19-raw-85kb"
+        tid = "20261224-s19-raw-127kb"
         _setup_s19_repo(ws, tid, tier="M", extra_files={"tests/test_huge.py": "# h\n"})
-        (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
-        (ws / "tests/test_huge.py").write_text("T = [\n" + ("    'huge_test_line_exceeding_80kb_raw_safety_cap_padding',\n" * 1500) + "]\n", encoding="utf-8")
+        (ws / "app.py").write_text("P = [\n" + ("    'prod_min_15kb_line_for_raw_cap',\n" * 420) + "]\n", encoding="utf-8")
+        (ws / "tests/test_huge.py").write_text("T = [\n" + ("    'huge_test_line_exceeding_120kb_raw_safety_cap_padding',\n" * 2200) + "]\n", encoding="utf-8")
         AdaptiveMockAgent.spawned = []
         _, logs_r85 = _exec_workflow(
             {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             AdaptiveMockAgent,
         )
-        assert any("mode=dual-session-parallel" in l and "raw_threshold=80000" in l for l in logs_r85), logs_r85
+        assert any("mode=dual-session-parallel" in l and "raw_threshold=120000" in l for l in logs_r85), logs_r85
 
     # 19b (P1): Tier M R1 single-turn combined R2 bounce transition + boundary guards
     with tempfile.TemporaryDirectory() as ws_tmp:
@@ -5566,7 +5579,9 @@ def run_workflow_v217_prod_patch_tier_m_and_contract_tests() -> None:
         _init_temp_git_repo(ws)
         init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "check s19 context_policy"})
         cp = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))["context_policy"]
-        assert cp["dual_session_raw_patch_bytes"] == 80000, cp
+        assert cp["dual_session_raw_patch_bytes"] == 120000, cp
+        assert cp["dual_session_raw_min_prod_patch_bytes"] == 15000, cp
+        assert cp["cache_ttl_tiered"] is True, cp
         assert cp["r1_tier_m_single_turn_max_prod_bytes"] == 20000, cp
         assert cp["r1_tier_m_single_turn_max_payload_tokens"] == 25000, cp
 
@@ -5732,6 +5747,395 @@ def run_workflow_v217_prod_patch_tier_m_and_contract_tests() -> None:
             assert any("高信噪比输出收敛" in p for p in seen_rev_prompts), cname
 
 
+def run_workflow_v218_cache_routing_dedup_secret_tests() -> None:
+    """Scenario 20: AC-1~AC-7 covering turn_t0 tiered TTL, Tier M 45KB/120KB/15KB routing + reviewer read guard,
+    cross-round P2 line-shift dedup, and per-file secret scanning with test fixture downgrade."""
+    workflow_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = workflow_path.read_text(encoding="utf-8")
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    ns: dict = {
+        "log": lambda *a: None,
+        "agent": None,
+        "tokens_used": lambda _h: {},
+    }
+    exec(compile(prefix_src, str(workflow_path), "exec"), ns)
+
+    ManagedSession = ns["ManagedSession"]
+    _scan_diff_for_secrets = ns["_scan_diff_for_secrets"]
+    _run_local_quality_gate = ns["_run_local_quality_gate"]
+    _deterministic_gatekeeper_merge = ns["_deterministic_gatekeeper_merge"]
+    _dedup_p2_line_shifted = ns["_dedup_p2_line_shifted"]
+
+    # 20a (AC-1 & AC-2): ManagedSession turn_t0 prefix_age + tiered TTL + overrides + fallback refresh
+    sess = ManagedSession("Work Agent", "self", "Gemini Helium (High)", ttl_seconds=270, watermark_tokens=140_000)
+    sess.handle = object()
+    assert sess.effective_ttl_seconds(79_999) == 150
+    assert sess.effective_ttl_seconds(80_000) == 90
+    assert sess.effective_ttl_seconds(119_999) == 90
+    assert sess.effective_ttl_seconds(120_000) == 60
+    sess_low = ManagedSession("W", "self", "Gemini Helium (High)", ttl_seconds=40, watermark_tokens=140_000)
+    assert sess_low.effective_ttl_seconds(10_000) == 40
+    assert sess_low.effective_ttl_seconds(150_000) == 40
+    sess_flat = ManagedSession("W", "self", "Gemini Helium (High)", ttl_seconds=270, watermark_tokens=140_000, ttl_tiered=False)
+    assert sess_flat.effective_ttl_seconds(150_000) == 270
+    sess_custom = ManagedSession(
+        "W", "self", "Gemini Helium (High)", ttl_seconds=270, watermark_tokens=140_000,
+        ttl_context_tiers=((50_000, 180), (None, 75)),
+    )
+    assert sess_custom.effective_ttl_seconds(49_999) == 180
+    assert sess_custom.effective_ttl_seconds(50_000) == 75
+
+    # Previous turn took 95s, idle only 5s -> prefix_age=100s >= eff_ttl=90s (ctx=90k)
+    sess.est_tokens = 90_000
+    sess.last_turn_start_ts = 100.0
+    sess.last_active_ts = 195.0
+    ok, reason = sess.can_warm_reuse(200.0, 1_000)
+    assert ok is False and reason.startswith("ttl_expired("), reason
+    assert "prefix_age=100s" in reason and "idle=5s" in reason and "eff_ttl=90s" in reason, reason
+
+    # Warm reuse includes prefix_age / idle / eff_ttl
+    sess.est_tokens = 50_000
+    ok_warm, reason_warm = sess.can_warm_reuse(200.0, 1_000)
+    assert ok_warm is True and reason_warm.startswith("warm_reuse("), reason_warm
+    assert "prefix_age=100s" in reason_warm and "idle=5s" in reason_warm and "eff_ttl=150s" in reason_warm, reason_warm
+
+    # Smooth fallback to idle when last_turn_start_ts == 0.0
+    sess.last_turn_start_ts = 0.0
+    sess.last_active_ts = 195.0
+    sess.est_tokens = 90_000
+    ok_fb, reason_fb = sess.can_warm_reuse(200.0, 1_000)
+    assert ok_fb is True and "prefix_age=5s" in reason_fb and "idle=5s" in reason_fb and "eff_ttl=90s" in reason_fb, reason_fb
+
+    # Verify run_turn records turn_t0 before handle() and refreshes turn_t0 on fallback retry
+    fake_clock = [10.0]
+    orig_mono = ns["time"].monotonic
+    ns["time"].monotonic = lambda: fake_clock[0]
+    try:
+        class _ClockAgent:
+            def __init__(self, role="", type_name="self", workspace="inherit", model=None):
+                self.model = model
+                self.conversation_id = f"c-{model}"
+
+            def __call__(self, prompt, schema=None):
+                async def _go():
+                    if self.model == "Gemini Neon (High)":
+                        fake_clock[0] = 25.0
+                        raise RuntimeError("unsupported model entitlement")
+                    fake_clock[0] = 60.0
+                    return {"ok": True}
+                return _go()
+
+        ns["agent"] = _ClockAgent
+        ns["_resolve_model_fallback"] = lambda m: "pro" if m == "Gemini Neon (High)" else None
+        s_fb = ManagedSession("R", "self", "Gemini Neon (High)", ttl_seconds=270, watermark_tokens=140_000)
+        asyncio.run(s_fb.run_turn("w", "c", {"type": "object"}, "T1"))
+        assert s_fb.last_turn_start_ts == 25.0 and s_fb.last_active_ts == 60.0, (s_fb.last_turn_start_ts, s_fb.last_active_ts)
+    finally:
+        ns["time"].monotonic = orig_mono
+
+    # 20b (AC-3 & AC-4): Tier M Batch 3 (~41KB prod / ~82KB total) -> single-session-two-turn;
+    # test-heavy >120KB with <15KB prod -> single-session-two-turn; raw_min_prod=0 forces dual split;
+    # reviewer prompt includes strict no-unbounded-read-file guard for inlined diff.
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_v218_s20", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    def _setup_s20_repo(ws: Path, tid: str, extra_files: dict[str, str] | None = None) -> Path:
+        _init_temp_git_repo(ws)
+        for rel, content in (extra_files or {}).items():
+            fp = ws / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        if extra_files:
+            subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add s20 baseline"], cwd=str(ws), check=True)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        models = dict(mcp_mod.TIER_MODEL_MATRIX["balanced"]["M"])
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "s20 test",
+                "requirement": "verify v218 cache, routing, dedup, secret exemptions",
+                "tier": "M",
+                "profile": "balanced",
+                "status": "READY_FOR_IMPL",
+                "model_display_names": models,
+                "models": models,
+                "git_baseline": {"is_git_repo": True, "base_head": base_head, "branch": branch, "initial_dirty_files": ["pre_dirty.txt"]},
+                "plan_contract": {
+                    "planned_files": ["app.py", *(extra_files or {}).keys()],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": ["python3 -c 'print(1)'"],
+                    "ac_ids": ["AC-1"],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+                "last_review": None,
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: ok.\n", encoding="utf-8")
+        return tdir
+
+    rev_prompts_s20: list[str] = []
+
+    class _S20MockAgent:
+        def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+            self.role = role
+
+        def __call__(self, prompt, schema=None):
+            async def _turn():
+                if "Work Agent" in self.role:
+                    return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                rev_prompts_s20.append(prompt)
+                if isinstance(schema, dict) and "standards" in (schema.get("properties") or {}):
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+                axis = "standards" if ("Standards Reviewer" in self.role or "Standards" in prompt) else "spec"
+                return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+            return _turn()
+
+    # Batch 3 style: ~41KB prod + ~41KB test = ~82KB total -> single-session-two-turn
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s20-batch3"
+        tdir = _setup_s20_repo(ws, tid, extra_files={"tests/test_b3.py": "# b3\n"})
+        (ws / "app.py").write_text("P = [\n" + ("    'batch3_prod_line_41kb_padding_val',\n" * 1020) + "]\n", encoding="utf-8")
+        (ws / "tests/test_b3.py").write_text("T = [\n" + ("    'batch3_test_line_41kb_padding_val',\n" * 1020) + "]\n", encoding="utf-8")
+        rev_prompts_s20.clear()
+        _, logs_b3 = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            _S20MockAgent,
+        )
+        rr_b3 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))["metrics"]["review_routing"]
+        assert 35_000 < rr_b3["prod_patch_bytes"] <= 45_000, rr_b3
+        assert 75_000 < rr_b3["routing_patch_bytes"] <= 120_000, rr_b3
+        assert rr_b3["mode"] == "single-session-two-turn", (rr_b3, logs_b3)
+        assert any("raw_min_prod=15000" in l for l in logs_b3), logs_b3
+        assert any("严禁执行无界整文件" in p for p in rev_prompts_s20), rev_prompts_s20
+
+    # Pure test-heavy >120KB with <15KB prod -> stays NOT dual-session-parallel!
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s20-test-heavy"
+        tdir = _setup_s20_repo(ws, tid, extra_files={"tests/test_big.py": "# big\n"})
+        (ws / "app.py").write_text("val = 42\n", encoding="utf-8")
+        (ws / "tests/test_big.py").write_text("T = [\n" + ("    'test_only_over_120kb_no_dual_split_padding_check',\n" * 2300) + "]\n", encoding="utf-8")
+        _, logs_th = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            _S20MockAgent,
+        )
+        rr_th = json.loads((tdir / "state.json").read_text(encoding="utf-8"))["metrics"]["review_routing"]
+        assert rr_th["routing_patch_bytes"] > 120_000 and rr_th["prod_patch_bytes"] < 15_000, rr_th
+        assert rr_th["mode"] != "dual-session-parallel", (rr_th, logs_th)
+
+        # Explicitly setting raw_min_prod=0 restores unconditional raw cap
+        st_th = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        st_th["status"] = "READY_FOR_IMPL"
+        (tdir / "state.json").write_text(json.dumps(st_th, ensure_ascii=False), encoding="utf-8")
+        _, logs_th0 = _exec_workflow(
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "dual_session_raw_min_prod_patch_bytes": 0,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            _S20MockAgent,
+        )
+        assert any("mode=dual-session-parallel" in l and "raw_min_prod=0" in l for l in logs_th0), logs_th0
+
+    # 20c (AC-5): Cross-round P2 line-shift dedup in _deterministic_gatekeeper_merge
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s20-p2-dedup"
+        (ws / ".handoff" / tid).mkdir(parents=True, exist_ok=True)
+        st_dd = {
+            "blocking_policy": "P0+P1",
+            "artifacts": {"reviews": []},
+            "last_review": {
+                "p2_issues": [
+                    "[Standards] `src/auth.py:306-309` — 建议提取常量避免重复魔法值",
+                    "[Standards] `src/auth.py:320` — 建议为 `parse_token` 补充空字符串边界校验说明",
+                    "[Standards+Spec] `src/auth.py:400` — 建议统一错误日志前缀",
+                    "[Standards] `src/auth.py:500` — 建议缩短临时变量命名",
+                ],
+            },
+        }
+        std_res = {
+            "p0_issues": [],
+            "p1_issues": [],
+            "p2_issues": [
+                "src/auth.py:310-313 — 建议提取常量避免重复魔法值",
+                "src/auth.py:325 — 建议给 `parse_token` 增加空字符串边界校验注释说明",
+                "src/auth.py:406 — 建议统一错误日志前缀",
+                "src/auth.py:502 — 建议改用异步客户端批量拉取用户配置",
+            ],
+        }
+        spec_res = {
+            "p0_issues": [],
+            "p1_issues": [],
+            "p2_issues": [
+                "src/auth.py:600 — 建议补充超时重试指标",
+                "src/auth.py:602 — 建议记录缓存命中率直方图",
+            ],
+        }
+        out_dd = _deterministic_gatekeeper_merge(
+            ws, tid, 2, 3, st_dd, std_res, spec_res, "Dual-Axis", "single-session-two-turn", inherit_prev_p2=True
+        )
+        assert out_dd["p2_count"] == 7, out_dd
+        rev_md = (ws / out_dd["review_path"]).read_text(encoding="utf-8")
+        assert "310-313" in rev_md and "306-309" not in rev_md, rev_md
+        assert "325" in rev_md and "320" not in rev_md, rev_md
+        assert "[Standards+Spec] src/auth.py:406" in rev_md and "400" not in rev_md, rev_md
+        assert "500" in rev_md and "502" in rev_md, rev_md
+        assert "600" in rev_md and "602" in rev_md, rev_md
+
+        # Strictly disjoint axes within <=5 lines still cross-axis merge via _merge_within_bucket
+        merged_same_round = _deterministic_gatekeeper_merge(
+            ws, tid, 1, 3, {"blocking_policy": "P0+P1", "artifacts": {"reviews": []}},
+            {"p0_issues": [], "p1_issues": [], "p2_issues": ["src/x.py:10 — 提取 `calc_fee` 重复逻辑"]},
+            {"p0_issues": [], "p1_issues": [], "p2_issues": ["src/x.py:12 — `calc_fee` 计算需收敛"]},
+            "Dual-Axis", "single-session-two-turn", inherit_prev_p2=False,
+        )
+        assert merged_same_round["p2_count"] == 1, merged_same_round
+        assert "[Standards+Spec]" in (ws / merged_same_round["review_path"]).read_text(encoding="utf-8")
+
+        # Unit check on _dedup_p2_line_shifted preserving disjoint <=5 lines for _merge_within_bucket
+        pair = _dedup_p2_line_shifted([
+            "[Standards] src/x.py:10 — 命名建议 A",
+            "[Spec] src/x.py:12 — 命名建议 A",
+        ])
+        assert len(pair) == 2, pair
+
+    # 20d (AC-6): Per-file secret scanning with test fixture downgrade (use concatenation so source stays clean!)
+    fake_gen = "api" + "_key = '" + "TestFixtureSecretValue123456'"
+    fake_aws = "AKIA" + "0123456789ABCDEF"
+    fake_pem = "-----BEGIN RSA " + "PRIVATE KEY-----"
+
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        _init_temp_git_repo(ws)
+        tdir = ws / ".handoff" / "20261224-s20-sec"
+        tdir.mkdir(parents=True, exist_ok=True)
+
+        # Case 1: Generic Secret Assignment in test file -> warning only, passed=True
+        diff_test_gen = {
+            "changed_files": ["tests/test_auth.py"],
+            "full_patch": f"diff --git a/tests/test_auth.py b/tests/test_auth.py\n+++ b/tests/test_auth.py\n+{fake_gen}\n+{fake_gen}\n",
+        }
+        g1 = _run_local_quality_gate(ws, tdir, 1, 1, True, [], diff_test_gen, ["tests/test_auth.py"], execute_commands=False)
+        assert g1["passed"] is True, g1
+        assert len(g1["warnings"]) == 1 and "tests/test_auth.py" in g1["warnings"][0], g1
+
+        # Case 2: Generic Secret Assignment in prod file -> hard failure
+        diff_prod_gen = {
+            "changed_files": ["src/config.py"],
+            "full_patch": f"diff --git a/src/config.py b/src/config.py\n+++ b/src/config.py\n+{fake_gen}\n",
+        }
+        g2 = _run_local_quality_gate(ws, tdir, 1, 1, True, [], diff_prod_gen, ["src/config.py"], execute_commands=False)
+        assert g2["passed"] is False and any("Generic Secret Assignment" in f and "src/config.py" in f for f in g2["failures"]), g2
+
+        # Case 3: AWS Access Key in test file AND prod file -> hard failure in both
+        for fp in ("tests/test_auth.py", "src/config.py"):
+            diff_aws = {
+                "changed_files": [fp],
+                "full_patch": f"diff --git a/{fp} b/{fp}\n+++ b/{fp}\n+{fake_aws}\n",
+            }
+            g_aws = _run_local_quality_gate(ws, tdir, 1, 1, True, [], diff_aws, [fp], execute_commands=False)
+            assert g_aws["passed"] is False and any("AWS Access Key" in f and fp in f for f in g_aws["failures"]), (fp, g_aws)
+
+        # Case 4: Private Key Block in test file -> hard failure
+        diff_pem = {
+            "changed_files": ["tests/test_auth.py"],
+            "full_patch": f"diff --git a/tests/test_auth.py b/tests/test_auth.py\n+++ b/tests/test_auth.py\n+{fake_pem}\n",
+        }
+        g_pem = _run_local_quality_gate(ws, tdir, 1, 1, True, [], diff_pem, ["tests/test_auth.py"], execute_commands=False)
+        assert g_pem["passed"] is False and any("Private Key Block" in f for f in g_pem["failures"]), g_pem
+
+        # Case 5: Headerless fragment conservatively treated as non-test hard failure
+        f_hl, w_hl = _scan_diff_for_secrets({"full_patch": f"+{fake_gen}\n"})
+        assert len(f_hl) == 1 and len(w_hl) == 0, (f_hl, w_hl)
+
+        # Case 6: `+++ ...` inside hunk must NOT rewrite cur_path (prod spoofing test path / test losing exemption)
+        spoof_prod_patch = (
+            "diff --git a/src/config.py b/src/config.py\n"
+            "+++ b/src/config.py\n"
+            "@@ -1,1 +1,3 @@\n"
+            "+++ b/tests/test_x.py\n"
+            f"+{fake_gen}\n"
+        )
+        g_spoof = _run_local_quality_gate(
+            ws, tdir, 1, 1, True, [], {"changed_files": ["src/config.py"], "full_patch": spoof_prod_patch},
+            ["src/config.py"], execute_commands=False,
+        )
+        assert g_spoof["passed"] is False and any("src/config.py" in f for f in g_spoof["failures"]), g_spoof
+
+        note_test_patch = (
+            "diff --git a/tests/test_auth.py b/tests/test_auth.py\n"
+            "+++ b/tests/test_auth.py\n"
+            "@@ -1,1 +1,3 @@\n"
+            "+++ note\n"
+            f"+{fake_gen}\n"
+        )
+        g_note = _run_local_quality_gate(
+            ws, tdir, 1, 1, True, [], {"changed_files": ["tests/test_auth.py"], "full_patch": note_test_patch},
+            ["tests/test_auth.py"], execute_commands=False,
+        )
+        assert g_note["passed"] is True and len(g_note["warnings"]) == 1 and "tests/test_auth.py" in g_note["warnings"][0], g_note
+
+        # Case 7: Section headers (`### New Untracked File:`, `### Staged Diff`, `### Unstaged Diff`, `### New Binary File:`)
+        # must flush and update/reset cur_path so prior test path never leaks into subsequent prod sections
+        untracked_after_test_patch = (
+            "### Staged Diff (-U6)\n"
+            "diff --git a/tests/test_auth.py b/tests/test_auth.py\n"
+            "+++ b/tests/test_auth.py\n"
+            "@@ -1,1 +1,2 @@\n"
+            f"+{fake_gen}\n\n"
+            "### New Untracked File: src/new_cfg.py\n"
+            "+++ b/tests/test_fake.py\n"
+            f"+{fake_gen}\n"
+        )
+        f_ut, w_ut = _scan_diff_for_secrets({"full_patch": untracked_after_test_patch})
+        assert any("src/new_cfg.py" in f for f in f_ut), (f_ut, w_ut)
+        assert any("tests/test_auth.py" in w for w in w_ut), (f_ut, w_ut)
+
+        for hdr in ("### Unstaged Diff (-U6)", "### New Binary File: assets/a.bin (16 bytes)"):
+            reset_patch = (
+                "diff --git a/tests/test_auth.py b/tests/test_auth.py\n"
+                "+++ b/tests/test_auth.py\n"
+                "@@ -1,1 +1,2 @@\n"
+                "+# ok\n\n"
+                f"{hdr}\n"
+                f"+{fake_gen}\n"
+            )
+            f_rs, w_rs = _scan_diff_for_secrets({"full_patch": reset_patch})
+            assert len(f_rs) == 1 and len(w_rs) == 0, (hdr, f_rs, w_rs)
+
+    # 20e (AC-7): Docs & MCP parity check
+    skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
+    readme_md = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README.md", readme_md)):
+        for tok in ("cache_ttl_tiered", "dual_session_raw_min_prod_patch_bytes", "turn_t0"):
+            assert tok in txt, (label, tok)
+    for label, txt in (("SKILL.md", skill_md), ("README.md", readme_md)):
+        for tok in ("45000", "120000", "15000"):
+            assert tok in txt, (label, tok)
+    for tok in ("45k", "120k", "15k"):
+        assert tok in proto_md, ("handoff-protocol.md", tok)
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -5778,10 +6182,10 @@ def main() -> None:
     print("13. Workflow E2E (v2.1.3: frozen model attribution, p2_issues schema/prompt, Tier-L tighten, suggested_commit 0-token reuse, routed standards & Scout->Planner dedup): PASS")
 
     run_workflow_perf_and_cost_opt_tests()
-    print("14. Workflow E2E (P0-1~P1-3: recheck lightweight prefix, Turn-2 dedup, 18k standards TOC, TTL=270/35KB, p2_reviewer routing & anchor discipline): PASS")
+    print("14. Workflow E2E (P0-1~P1-3: recheck lightweight prefix, Turn-2 dedup, 18k standards TOC, TTL=270/45KB, p2_reviewer routing & anchor discipline): PASS")
 
     run_workflow_p0_p1_cache_governance_tests()
-    print("15. Workflow E2E (P0-1 transcript active context 140k/135k, P0-2 verify cmd guard, P1-1 standards priority & compact prefix, P1-2 35KB/6-files & Turn-2 reuse): PASS")
+    print("15. Workflow E2E (P0-1 transcript active context 140k/135k, P0-2 verify cmd guard, P1-1 standards priority & compact prefix, P1-2 45KB/6-files & Turn-2 reuse): PASS")
 
     run_workflow_p2_delivery_opt_tests()
     print("16. Workflow E2E (P2 delivery opt: suggested_commit merge/preserve, p2_single_turn_max_bytes combined review & R+1 transition, agy-fast guidance): PASS")
@@ -5793,7 +6197,10 @@ def main() -> None:
     print("18. Workflow E2E (4 P0/P1 opts: R1 prod-file dual routing, Tier S single-turn combined & R2 transition, B2/Phase 6 docs, obs calls/cold_start_in/eff_in & change_summary, lightweight P2 Work downgrade): PASS")
 
     run_workflow_v217_prod_patch_tier_m_and_contract_tests()
-    print("19. Workflow E2E (P0 prod-patch dual routing & 80KB raw cap, P1 Tier M light-prod R1 single-turn combined & guards, B2 >150k discipline & save_plan_handoff AC contract hints): PASS")
+    print("19. Workflow E2E (P0 prod-patch dual routing & 120KB raw cap, P1 Tier M light-prod R1 single-turn combined & guards, B2 >150k discipline & save_plan_handoff AC contract hints): PASS")
+
+    run_workflow_v218_cache_routing_dedup_secret_tests()
+    print("20. Workflow E2E (turn_t0 tiered TTL, Tier M 45KB/120KB/15KB routing & inline read guard, cross-round P2 line-shift dedup, per-file secret test fixture downgrade): PASS")
 
 
 if __name__ == "__main__":

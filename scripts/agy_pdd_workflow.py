@@ -1470,6 +1470,92 @@ def _compress_cmd_output(stdout: str, stderr: str, exit_code: int, max_err_chars
     return combined
 
 
+_DIFF_GIT_HEADER_RE = re.compile(r'^diff --git "?a/(.+?)"? "?b/(.+?)"?$')
+_TEST_EXEMPT_SECRET_LABELS = frozenset({"Generic Secret Assignment"})
+
+
+def _scan_diff_for_secrets(diff_bundle: dict) -> tuple[list[str], list[str]]:
+    """Scan added diff lines per file; downgrade Generic Secret Assignment in test paths to warnings."""
+    patch_text = str(diff_bundle.get("full_patch") or "")
+    sections: list[tuple[str, list[str]]] = []
+    cur_path = ""
+    cur_lines: list[str] = []
+    in_hunk = False
+    in_untracked = False
+
+    def _flush() -> None:
+        if cur_lines:
+            sections.append((cur_path, cur_lines.copy()))
+            cur_lines.clear()
+
+    for line in patch_text.splitlines():
+        if line.startswith("### New Untracked File: "):
+            _flush()
+            cur_path = line[len("### New Untracked File: "):].strip().strip('"').replace("\\", "/")
+            in_hunk = False
+            in_untracked = True
+            continue
+        if (
+            line.startswith("### Staged Diff")
+            or line.startswith("### Unstaged Diff")
+            or line.startswith("### New Binary File: ")
+        ):
+            _flush()
+            cur_path = ""
+            in_hunk = False
+            in_untracked = False
+            continue
+        m_git = _DIFF_GIT_HEADER_RE.match(line)
+        if m_git:
+            _flush()
+            cur_path = m_git.group(2).strip().strip('"').replace("\\", "/")
+            in_hunk = False
+            in_untracked = False
+            continue
+        if not in_untracked and line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk and not in_untracked and line.startswith("+++ "):
+            raw = line[4:].strip().strip('"')
+            if raw.startswith("b/"):
+                raw = raw[2:]
+            raw = raw.replace("\\", "/")
+            if raw != "/dev/null":
+                if cur_lines and raw != cur_path:
+                    _flush()
+                cur_path = raw
+            continue
+        if line.startswith("+") and (in_hunk or in_untracked or not line.startswith("+++")):
+            cur_lines.append(line[1:])
+    _flush()
+
+    failures: list[str] = []
+    warnings: list[str] = []
+    seen_failures: set[tuple[str, str]] = set()
+    seen_warnings: set[tuple[str, str]] = set()
+    for rel_path, lines in sections:
+        blob = "\n".join(lines)
+        for label, pattern in SECRET_PATTERNS:
+            if not pattern.search(blob):
+                continue
+            key = (label, rel_path)
+            if label in _TEST_EXEMPT_SECRET_LABELS and rel_path and _is_test_path(rel_path):
+                if key not in seen_warnings:
+                    seen_warnings.add(key)
+                    warnings.append(
+                        f"Potential hardcoded secret fixture in test file `{rel_path}` ({label}); "
+                        "downgraded to non-blocking warning."
+                    )
+            else:
+                if key not in seen_failures:
+                    seen_failures.add(key)
+                    loc_hint = f" in `{rel_path}`" if rel_path else ""
+                    failures.append(
+                        f"Potential hardcoded secret detected in diff{loc_hint} ({label}). Remove or externalize it."
+                    )
+    return failures, warnings
+
+
 def _run_local_quality_gate(
     ws: Path,
     tdir: Path,
@@ -1497,15 +1583,10 @@ def _run_local_quality_gate(
     if rc_chk not in (0, 127) and out_chk.strip():
         failures.append(f"`git diff --check` detected issues:\n{out_chk.strip()[:1500]}")
 
-    # 2. Hardcoded secret scan on added lines of net diff
-    added_lines = [
-        line[1:] for line in (diff_bundle.get("full_patch") or "").splitlines()
-        if line.startswith("+") and not line.startswith("+++")
-    ]
-    added_blob = "\n".join(added_lines)
-    for label, pattern in SECRET_PATTERNS:
-        if pattern.search(added_blob):
-            failures.append(f"Potential hardcoded secret detected in diff ({label}). Remove or externalize it.")
+    # 2. Hardcoded secret scan on added lines grouped by diff file path
+    secret_failures, secret_warnings = _scan_diff_for_secrets(diff_bundle)
+    failures.extend(secret_failures)
+    warnings.extend(secret_warnings)
 
     # 3. Out-of-plan files check (warning injected into Review & Impl Handoff)
     planned_set = set(planned_files or [])
@@ -2041,6 +2122,73 @@ def _merge_cross_axis_items(
     return f"[Standards+Spec] {merged_body}"
 
 
+def _normalize_issue_desc_no_loc(text: str) -> str:
+    body = _strip_issue_axis_prefix(text)
+    body = _ISSUE_LOC_RE.sub("", body, count=1)
+    body = body.strip(" `—–:-：")
+    return re.sub(r"\s+", " ", body).strip().lower()
+
+
+def _can_same_axis_or_shifted_p2_merge(
+    old_item: str,
+    new_item: str,
+    loc_old: tuple[str, int, int] | None,
+    loc_new: tuple[str, int, int] | None,
+    max_line_shift: int = 40,
+) -> bool:
+    if not loc_old or not loc_new or loc_old[0] != loc_new[0]:
+        return False
+    axes_old = _extract_issue_axes(old_item)
+    axes_new = _extract_issue_axes(new_item)
+    dist = max(0, max(loc_old[1], loc_new[1]) - min(loc_old[2], loc_new[2]))
+    desc_old = _normalize_issue_desc_no_loc(old_item)
+    desc_new = _normalize_issue_desc_no_loc(new_item)
+    strictly_disjoint = (axes_old == {"Standards"} and axes_new == {"Spec"}) or (
+        axes_old == {"Spec"} and axes_new == {"Standards"}
+    )
+    if strictly_disjoint:
+        if dist <= 5:
+            return False
+        return bool(desc_old and desc_old == desc_new)
+    if desc_old and desc_old == desc_new:
+        return True
+    shift = min(abs(loc_old[1] - loc_new[1]), dist)
+    if shift > max_line_shift:
+        return False
+    id_a, term_a = _extract_issue_tokens(old_item, loc_old[0])
+    id_b, term_b = _extract_issue_tokens(new_item, loc_new[0])
+    id_overlap = len(id_a & id_b)
+    term_overlap = len(term_a & term_b)
+    overlap_ratio = term_overlap / max(1, min(len(term_a), len(term_b)))
+    return overlap_ratio >= 0.55 and (term_overlap >= 3 or (id_overlap >= 1 and term_overlap >= 2))
+
+
+def _dedup_p2_line_shifted(items: list[str], max_line_shift: int = 40) -> list[str]:
+    out: list[str] = []
+    locs: list[tuple[str, int, int] | None] = []
+    for item in items:
+        loc = _parse_issue_location(item)
+        hit_idx = -1
+        if loc is not None:
+            for idx, existing in enumerate(out):
+                if _can_same_axis_or_shifted_p2_merge(
+                    existing, item, locs[idx], loc, max_line_shift=max_line_shift
+                ):
+                    hit_idx = idx
+                    break
+        if hit_idx >= 0:
+            axes_union = _extract_issue_axes(out[hit_idx]) | _extract_issue_axes(item)
+            chosen = item
+            if axes_union == {"Standards", "Spec"} and not chosen.strip().startswith("[Standards+Spec]"):
+                chosen = f"[Standards+Spec] {_strip_issue_axis_prefix(chosen)}"
+            out[hit_idx] = chosen
+            locs[hit_idx] = loc
+        else:
+            out.append(item)
+            locs.append(loc)
+    return out
+
+
 def _extract_issue_source_excerpts(
     ws: Path,
     issues: list[str],
@@ -2228,7 +2376,8 @@ def _deterministic_gatekeeper_merge(
     p0_issues = _merge_within_bucket(_dedup([*std_p0, *spec_p0]))
     p1_raw = _promote_against_higher(p0_issues, _dedup([*std_p1, *spec_p1]))
     p1_issues = _merge_within_bucket(p1_raw)
-    p2_raw = _promote_against_higher(p0_issues, _dedup([*prev_p2, *std_p2, *spec_p2]))
+    p2_deduped = _dedup_p2_line_shifted(_dedup([*prev_p2, *std_p2, *spec_p2]))
+    p2_raw = _promote_against_higher(p0_issues, p2_deduped)
     p2_raw = _promote_against_higher(p1_issues, p2_raw)
     p2_issues = _merge_within_bucket(p2_raw)
 
@@ -2347,12 +2496,12 @@ def _deterministic_gatekeeper_merge(
 
 
 class ManagedSession:
-    """Cache-Aware Persistent Agent Session enforcing TTL (<270s) + Context Watermark (<140k) guard.
+    """Cache-Aware Persistent Agent Session enforcing turn_t0 tiered TTL + Context Watermark (<140k) guard.
 
     Never switches model tier on a live session (which would invalidate 100% of prefix cache).
     Measures active context via local `transcript.jsonl` (`input_tokens + cache_read_tokens` of the
     last valid PLANNER_RESPONSE), falling back to `tokens_used(handle)` and then heuristic estimation,
-    and performs a Checkpoint Clean Reboot when TTL expires or watermark is reached.
+    and performs a Checkpoint Clean Reboot when prefix age exceeds tiered TTL or watermark is reached.
     """
 
     def __init__(
@@ -2363,6 +2512,8 @@ class ManagedSession:
         ttl_seconds: int,
         watermark_tokens: int,
         display_model: str | None = None,
+        ttl_tiered: bool = True,
+        ttl_context_tiers: tuple[tuple[int | None, int], ...] | None = None,
     ):
         self.role_base = role_base
         self.type_name = type_name
@@ -2370,9 +2521,12 @@ class ManagedSession:
         # Pass exact display model (or canonical tier) directly when using `type_name="self"`.
         self.model = (model or "inherit").strip()
         self.ttl_seconds = ttl_seconds
+        self.ttl_tiered = bool(ttl_tiered)
+        self.ttl_context_tiers = ttl_context_tiers
         self.watermark_tokens = watermark_tokens
         self.handle = None
         self.last_active_ts = 0.0
+        self.last_turn_start_ts = 0.0
         self.est_tokens = 0
         self.ctx_source = "estimated"
         self.last_usage: dict[str, int] | None = None
@@ -2406,6 +2560,23 @@ class ManagedSession:
             for k in self.retired_usage
         }
 
+    def effective_ttl_seconds(self, ctx_tokens: int | None = None) -> int:
+        base_ttl = int(self.ttl_seconds)
+        if not self.ttl_tiered:
+            return base_ttl
+        ctx = self.est_tokens if ctx_tokens is None else int(ctx_tokens)
+        tiers = self.ttl_context_tiers or (
+            (80_000, 150),
+            (120_000, 90),
+            (None, 60),
+        )
+        cap = base_ttl
+        for upper, tier_ttl in tiers:
+            if upper is None or ctx < upper:
+                cap = int(tier_ttl)
+                break
+        return min(base_ttl, cap)
+
     def can_warm_reuse(
         self,
         now_ts: float,
@@ -2414,14 +2585,24 @@ class ManagedSession:
     ) -> tuple[bool, str]:
         if self.handle is None:
             return False, "cold_start"
-        idle = now_ts - self.last_active_ts
-        if idle >= self.ttl_seconds:
-            return False, f"ttl_expired({idle:.0f}s>={self.ttl_seconds}s)"
+        idle = max(0.0, now_ts - self.last_active_ts)
+        prefix_age = max(0.0, now_ts - self.last_turn_start_ts) if self.last_turn_start_ts > 0 else idle
+        eff_ttl = self.effective_ttl_seconds()
+        if prefix_age >= eff_ttl:
+            return (
+                False,
+                f"ttl_expired(prefix_age={prefix_age:.0f}s>={eff_ttl}s, idle={idle:.0f}s, "
+                f"eff_ttl={eff_ttl}s, ctx={self.est_tokens})",
+            )
         effective_watermark = watermark_override if watermark_override is not None else self.watermark_tokens
         projected = self.est_tokens + incoming_tokens
         if projected >= effective_watermark:
             return False, f"watermark_exceeded({projected}>={effective_watermark}, {self.ctx_source})"
-        return True, f"warm_reuse(idle={idle:.0f}s, ctx={self.est_tokens} [{self.ctx_source}])"
+        return (
+            True,
+            f"warm_reuse(prefix_age={prefix_age:.0f}s, idle={idle:.0f}s, eff_ttl={eff_ttl}s, "
+            f"ctx={self.est_tokens} [{self.ctx_source}])",
+        )
 
     async def run_turn(
         self,
@@ -2452,6 +2633,7 @@ class ManagedSession:
             )
             self.est_tokens = 12000  # conservative system + tools baseline before tokens_used() is measured
             self.ctx_source = "estimated"
+            self.last_turn_start_ts = 0.0
             prompt_to_send = cold_prompt
 
         turn_t0 = time.monotonic()
@@ -2473,6 +2655,8 @@ class ManagedSession:
                 )
                 self.est_tokens = 12000
                 self.ctx_source = "estimated"
+                self.last_turn_start_ts = 0.0
+                turn_t0 = time.monotonic()
                 res = await self.handle(cold_prompt, schema=schema)
                 reason = f"fallback({fallback})"
             else:
@@ -2483,6 +2667,7 @@ class ManagedSession:
         self.total_duration_seconds += max(0.0, now_done - turn_t0)
         self._capture_conversation_id()
         self.last_active_ts = now_done
+        self.last_turn_start_ts = turn_t0
         self.turns += 1
         res_est = _est_tokens(json.dumps(res, ensure_ascii=False))
         usage = _read_agent_tokens(self.handle)
@@ -2555,12 +2740,14 @@ requested_tier = str(args.get("tier") or "auto").strip()
 profile = str(args.get("profile") or "balanced").strip().lower()
 blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
 cache_ttl_seconds = int(args.get("cache_ttl_seconds", 270))
+cache_ttl_tiered = bool(args.get("cache_ttl_tiered", True))
 context_watermark_tokens = int(args.get("context_watermark_tokens", 140_000))
 local_gate_fix_watermark_tokens = int(args.get("local_gate_fix_watermark_tokens", 135_000))
 same_round_turn2_watermark_tokens = int(args.get("same_round_turn2_watermark_tokens", 180_000))
 single_session_review_max_tokens = int(args.get("single_session_review_max_tokens", 35_000))
-dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 35_000))
-dual_session_raw_patch_bytes = int(args.get("dual_session_raw_patch_bytes", 80_000))
+dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 45_000))
+dual_session_raw_patch_bytes = int(args.get("dual_session_raw_patch_bytes", 120_000))
+dual_session_raw_min_prod_patch_bytes = int(args.get("dual_session_raw_min_prod_patch_bytes", 15_000))
 dual_session_min_files = int(args.get("dual_session_min_files", 6))
 dual_session_min_files_prod_patch_bytes = int(args.get("dual_session_min_files_prod_patch_bytes", 20_000))
 r1_single_turn_max_bytes = int(args.get("r1_single_turn_max_bytes", 15_000))
@@ -2705,12 +2892,14 @@ failed_verify_cmd_sigs: set[str] = {
 state.setdefault("sessions", {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []})
 state["context_policy"] = {
     "cache_ttl_seconds": cache_ttl_seconds,
+    "cache_ttl_tiered": cache_ttl_tiered,
     "context_watermark_tokens": context_watermark_tokens,
     "local_gate_fix_watermark_tokens": local_gate_fix_watermark_tokens,
     "same_round_turn2_watermark_tokens": same_round_turn2_watermark_tokens,
     "single_session_review_max_tokens": single_session_review_max_tokens,
     "dual_session_patch_bytes": dual_session_patch_bytes,
     "dual_session_raw_patch_bytes": dual_session_raw_patch_bytes,
+    "dual_session_raw_min_prod_patch_bytes": dual_session_raw_min_prod_patch_bytes,
     "dual_session_min_files": dual_session_min_files,
     "dual_session_min_files_prod_patch_bytes": dual_session_min_files_prod_patch_bytes,
     "r1_single_turn_max_bytes": r1_single_turn_max_bytes,
@@ -3489,6 +3678,7 @@ try:
         ttl_seconds=cache_ttl_seconds,
         watermark_tokens=context_watermark_tokens,
         display_model=models["implementer"],
+        ttl_tiered=cache_ttl_tiered,
     )
 
     start_round = 1
@@ -3962,9 +4152,10 @@ try:
 
 
     _reviewer_noise_guard = (
-        "- **定向读取防窗口膨胀**：优先基于内联 Diff；探索未知长度或 >300 行较大文件时优先使用 "
-        "`quick_outline` / `read_slices`（可用时）定位符号与行号，再执行有界 `read_file(StartLine, EndLine)` "
-        "仅读取变更涉及的函数或类完整上下文，**严禁对大文件（>800 行）逐段整文件通读**；\n"
+        "- **定向读取防窗口膨胀**：优先基于内联 Diff；**对上方已完整内联 Diff 的文件严禁执行无界整文件 `read_file`**，"
+        "仅在上下文不足需核验调用方或外围函数逻辑时按精确局部行号范围 `read_file(StartLine, EndLine)` 读取；"
+        "探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，"
+        "再执行有界 `read_file(StartLine, EndLine)` 仅读取变更涉及的函数或类完整上下文，**严禁对大文件（>800 行）逐段整文件通读**；\n"
         "- **严禁重复探测与单轮并行批量读取**：变更文件清单、Diff 快照与 Phase 3.5 已通过门禁结果均已前置注入，"
         "**严禁重复执行 `git status`、`git branch`、`git log`、`ls` 或已通过门禁命令**；"
         "请将所有必需的只读源码核验（`read_file`/`read_slices`/`quick_outline`）**合并在单轮内并行批量发出，严禁多轮单工具串行**，"
@@ -4310,6 +4501,7 @@ try:
             raw_patch_exceeds_cap = (
                 dual_session_raw_patch_bytes > 0
                 and routing_patch_bytes > dual_session_raw_patch_bytes
+                and prod_patch_bytes >= max(0, dual_session_raw_min_prod_patch_bytes)
             )
             prod_patch_exceeds_dual = (
                 dual_session_patch_bytes > 0
@@ -4360,6 +4552,7 @@ try:
                     ttl_seconds=cache_ttl_seconds,
                     watermark_tokens=context_watermark_tokens,
                     display_model=std_rev_model,
+                    ttl_tiered=cache_ttl_tiered,
                 )
                 spec_reviewer = ManagedSession(
                     role_base=f"Spec Reviewer ({spec_rev_model})",
@@ -4368,6 +4561,7 @@ try:
                     ttl_seconds=cache_ttl_seconds,
                     watermark_tokens=context_watermark_tokens,
                     display_model=spec_rev_model,
+                    ttl_tiered=cache_ttl_tiered,
                 )
                 reviewer_label = f"Standards={std_rev_model}, Spec={spec_rev_model}"
             elif use_single_turn_combined:
@@ -4379,6 +4573,7 @@ try:
                     ttl_seconds=cache_ttl_seconds,
                     watermark_tokens=context_watermark_tokens,
                     display_model=single_rev_model,
+                    ttl_tiered=cache_ttl_tiered,
                 )
                 reviewer_label = single_rev_model
             else:
@@ -4390,6 +4585,7 @@ try:
                     ttl_seconds=cache_ttl_seconds,
                     watermark_tokens=context_watermark_tokens,
                     display_model=single_rev_model,
+                    ttl_tiered=cache_ttl_tiered,
                 )
                 reviewer_label = single_rev_model
             review_routing_metrics = {
@@ -4401,7 +4597,7 @@ try:
             }
             log(
                 f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) "
-                f"patch_bytes={routing_patch_bytes} (raw_threshold={dual_session_raw_patch_bytes}) "
+                f"patch_bytes={routing_patch_bytes} (raw_threshold={dual_session_raw_patch_bytes}, raw_min_prod={dual_session_raw_min_prod_patch_bytes}) "
                 f"files={changed_file_count} (min_files={dual_session_min_files}) "
                 f"prod_files={prod_changed_file_count} prod_patch_bytes={prod_patch_bytes} "
                 f"(threshold={dual_session_patch_bytes}, min_prod_patch={dual_session_min_files_prod_patch_bytes}) "

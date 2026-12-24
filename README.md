@@ -61,7 +61,7 @@
             │
             ▼
 [Phase 3.5: 0-Token 确定性本地质量门禁（先于任何 LLM Review）]
-  检查 tests_passed + 统一执行一次 full_verify_commands + git diff --check + 密钥正则 + 越界文件预警
+  检查 tests_passed + 统一执行一次 full_verify_commands + git diff --check + 密钥分段扫描（测试 fixture 通用赋值降级 warning）+ 越界文件预警
   ├── 失败 -> 0 Review Token 直接打回 Work Agent（连续失败 2 次触发短上下文 Neon Surgeon 破局）
   └── 通过 -> 落盘 diffs/r<N>.patch，超 45KB 时优先内联生产代码 Diff、大单测按路径索引
             │
@@ -69,9 +69,9 @@
 [Phase 4: 缓存优先 + 水位受控独立双轴评审 + 0-Token Python Gatekeeper]
   ├── Tier S 轻载荷首轮（0<patch<=15KB 且 prod_files<=3）：单 Turn 独立双轴合并（R2+ 平滑回退双 Turn 暖复用）
   ├── 载荷 ≤35k 且非 L 级：单独立持久会话两轮（Turn 1 Standards -> Turn 2 Spec，~90%+ 前缀缓存复用）
-  ├── 载荷 >35k、L 级、原始补丁 >35KB 或首轮 prod_files>=6 且 prod_patch_bytes>=20KB：双独立持久会话并行（Layer 1+2 静态前缀字节对齐）
-  ├── 0-Token Python Gatekeeper：跨轴同位置 (<=5行) [Standards+Spec] 确定性并集合并、渲染 03-review-r<N>.md、落盘 sessions/metrics（含 calls/cold_start_in/eff_in & branch/changed_files）
-  ├── 存在阻断项（默认 P0+P1）──► Phase 5 增量修复（TTL<270s 且活跃上下文<140k 热复用，LocalGateFix 水位 135k，否则 Checkpoint Clean Reboot 并预注入 ±40 行源码摘录）
+  ├── 载荷 >35k、L 级、生产补丁 >45KB、（总补丁 >120KB 且生产补丁 >=15KB）或首轮 prod_files>=6 且 prod_patch_bytes>=20KB：双独立持久会话并行（Layer 1+2 静态前缀字节对齐）
+  ├── 0-Token Python Gatekeeper：跨轴同位置 (<=5行) [Standards+Spec] 与跨轮 P2 行号偏移去重合并、渲染 03-review-r<N>.md、落盘 sessions/metrics（含 calls/cold_start_in/eff_in & branch/changed_files）
+  ├── 存在阻断项（默认 P0+P1）──► Phase 5 增量修复（按 turn_t0 分段 TTL<270s 上限且活跃上下文<140k 热复用，LocalGateFix 水位 135k，否则 Checkpoint Clean Reboot 并预注入 ±40 行源码摘录）
   │                              ──► R2+ 复用同一独立评审会话（已 PASS 轴跳过 + Scope Lock + 增量 Diff）
   ├── APPROVED 且 P2 > 0        ──► 暂停收尾保留现场（AWAITING_P2_DECISION），供用户三选一：
   │                                  • 修复全部/指定 P2 (p2_fix_all / p2_fix_items，<=2 项默认降档 Helium Medium 锁模) -> 顺延轮次（透传/保底全任务 suggested_commit）-> Phase 3.5 -> 范围锁定双轴复审（<=30KB 或生产增量<=18KB 单 Turn 合并，超限或 R+1 回退双 Turn）-> Phase 6
@@ -172,11 +172,14 @@ python3 scripts/release.py check
 | **本地门禁与评审** | `run_local_gate` | `True` | 开启 Phase 3.5 确定性本地门禁 |
 | | `local_gate_timeout_seconds` | `90` | 单条门禁命令超时秒数（含实时进度日志、防死锁与命令自愈） |
 | | `inline_diff_max_bytes` | `45000` | 内联 Diff 上限（超限时优先内联生产代码） |
+| | `cache_ttl_seconds` | `270` | 持久会话 TTL 上限秒数（`0` 强制立即过期） |
+| | `cache_ttl_tiered` | `True` | 默认开启按 `turn_t0` 计龄并按活跃上下文水位分段收紧 TTL（`<80k:150s` / `80k~120k:90s` / `>=120k:60s`） |
 | | `context_watermark_tokens` | `140000` | 持久会话常规活跃上下文水位阈值（优先读取本地 `transcript.jsonl`） |
 | | `local_gate_fix_watermark_tokens` | `135000` | Phase 3.5 `LocalGateFix` 水位阈值（避开 `>150k` 缓存驱逐悬崖，不被 `140k` 覆盖） |
 | | `same_round_turn2_watermark_tokens` | `180000` | 单会话同轮 Turn 2 水位豁免阈值（跨轮仍按 `140000` 约束） |
-| | `dual_session_patch_bytes` | `35000` | **生产代码补丁** `prod_patch_bytes` 超阈值时自动分流双会话并行评审（排除测试与纯文档） |
-| | `dual_session_raw_patch_bytes` | `80000` | 总原始补丁 `patch_bytes`（含测试与文档）的高水位兜底分流阈值（`<= 0` 关闭） |
+| | `dual_session_patch_bytes` | `45000` | **生产代码补丁** `prod_patch_bytes` 超阈值时自动分流双会话并行评审（排除测试与纯文档） |
+| | `dual_session_raw_patch_bytes` | `120000` | 总原始补丁 `patch_bytes`（含测试与文档）的高水位兜底分流阈值（需同时满足 `prod_patch_bytes >= dual_session_raw_min_prod_patch_bytes`；`<= 0` 关闭） |
+| | `dual_session_raw_min_prod_patch_bytes` | `15000` | 触发总补丁兜底分流所需的最小生产补丁字节数（设为 `0` 退化为无条件兜底） |
 | | `dual_session_min_files` | `6` | 非 `p2_fix_mode` 首轮**生产文件**数达阈值且生产补丁 `>= dual_session_min_files_prod_patch_bytes` 时自动分流双会话（排除测试与纯文档） |
 | | `dual_session_min_files_prod_patch_bytes` | `20000` | 非 `p2_fix_mode` 首轮多生产文件分流的生产补丁字节阈值 |
 | | `r1_single_turn_max_bytes` | `15000` | Tier S 首轮 `0 < patch <= 15KB` 且 `prod_files <= r1_single_turn_max_prod_files` 时走单 Turn 独立双轴合并（`<= 0` 关闭） |

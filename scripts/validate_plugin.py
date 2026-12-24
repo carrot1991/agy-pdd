@@ -1545,6 +1545,11 @@ def run_workflow_v210_closeout_and_p2_tests() -> None:
                     (ws / "app.py").write_text("def greet() -> str:\n    return 'all fixed'\n", encoding="utf-8")
                     return {"round": 2, "tests_passed": True, "impl_markdown": "fixed all", "summary": "fixed both P2"}
                 if "Dual-Axis Reviewer" in self.role:
+                    if "单 Turn 独立双轴合并复审" in prompt_text:
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
                     axis = "standards" if "Standards 轴" in prompt_text else "spec"
                     return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
                 if "Committer" in self.role:
@@ -1974,6 +1979,11 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
                     (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Greet user.\"\"\"\n    return 'v2.1.1'\n", encoding="utf-8")
                     return {"round": 3, "tests_passed": True, "impl_markdown": "fixed p2", "summary": "p2 fixed"}
                 if "Dual-Axis Reviewer" in self.role:
+                    if "单 Turn 独立双轴合并复审" in prompt_text:
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
                     axis = "standards" if "Standards 轴" in prompt_text else "spec"
                     return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
                 if "Committer" in self.role:
@@ -2491,7 +2501,7 @@ def run_workflow_v212_prompt_and_metrics_tests() -> None:
                     return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
                 return _turn()
 
-        _exec_workflow({"task_id": tid, "p2_fix_all": True, "commit_mode": "template"}, ws, P2CheckAgent)
+        _exec_workflow({"task_id": tid, "p2_fix_all": True, "commit_mode": "template", "p2_single_turn_max_bytes": 0}, ws, P2CheckAgent)
         assert len(p2_prompts) == 2 and all("P2 顺手修复严格范围锁定" in p for p in p2_prompts)
         for p in p2_prompts:
             assert "严禁对大文件（>800 行）逐段整文件通读" in p
@@ -3381,13 +3391,21 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
                         p2_models_seen.append((self.role, self.model))
                         p2_prompts_seen.append(prompt)
                         p2_usage[self.iid] = {"input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 500}
+                        if isinstance(schema, dict) and "standards" in (schema.get("properties") or {}):
+                            return {
+                                "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                                "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            }
                         axis = "standards" if "Standards 轴" in prompt else "spec"
                         return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
 
                     return _turn()
 
             extra_args: dict = {"task_id": tid, "p2_fix_all": True, "commit_mode": "template", "auto_cleanup": False}
-            if mode_case == "dual-override":
+            if mode_case == "single":
+                # Keep explicit Turn-2 dedup coverage on single-session-two-turn
+                extra_args["p2_single_turn_max_bytes"] = 0
+            elif mode_case == "dual-override":
                 extra_args["force_dual_session_review"] = True
                 extra_args["p2_reviewer_model"] = "Gemini Helium (High)"
             _exec_workflow(extra_args, ws, RunP2ModelAgent, fake_tokens_used=lambda h: dict(p2_usage.get(getattr(h, "iid", -1), {})))
@@ -3404,11 +3422,13 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
                 assert st_after["metrics"]["phases"]["spec_reviewer"]["model"] == "Gemini Helium (High)"
                 assert st_after["metrics"]["by_model"]["Gemini Helium (High)"]["total_tokens"] == 1000
             else:
-                assert all(m == "Gemini Neon (Medium)" for _, m in p2_models_seen), p2_models_seen
+                assert len(p2_models_seen) == 1 and all(m == "Gemini Neon (Medium)" for _, m in p2_models_seen), p2_models_seen
+                assert st_after["round"] == 2, st_after
+                assert st_after["last_review"]["verdict"] == "APPROVED", st_after
             assert all("可行动改进建议" in p for p in p2_prompts_seen)
 
-    # 14g: recheck-light routes dual-session by inc_diff bytes (not cumulative baseline patch_bytes)
-    for inc_case in ("small-inc", "large-inc"):
+    # 14g: recheck-light routes single-turn-combined / two-turn / dual-session by inc_diff bytes (not cumulative baseline patch_bytes)
+    for inc_case in ("small-inc", "medium-inc", "large-inc"):
         with tempfile.TemporaryDirectory() as tmpdir:
             ws = Path(tmpdir)
             tid = f"20261223-perf14-recheck-bytes-{inc_case}"
@@ -3453,10 +3473,18 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
                         if "Work Agent" in self.role:
                             if inc_case == "small-inc":
                                 (ws / "app.py").write_text(big_base + "# tiny p2 tweak\n", encoding="utf-8")
+                            elif inc_case == "medium-inc":
+                                extra = "".join(f"    'medium_inc_diff_row_{i:04d}_padding_for_two_turn',\n" for i in range(420))
+                                (ws / "app.py").write_text(big_base + "MID = [\n" + extra + "]\n", encoding="utf-8")
                             else:
                                 extra = "".join(f"    'large_inc_diff_row_{i:04d}_padding_for_threshold',\n" for i in range(1200))
                                 (ws / "app.py").write_text(big_base + "EXTRA = [\n" + extra + "]\n", encoding="utf-8")
                             return {"round": 2, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        if isinstance(schema, dict) and "standards" in (schema.get("properties") or {}):
+                            return {
+                                "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                                "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            }
                         axis = "standards" if "Standards 轴" in prompt else "spec"
                         return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
 
@@ -3470,6 +3498,8 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
             routing_line = next((l for l in r2_logs if "[Review Routing]" in l), "")
             assert "prefix=recheck-light" in routing_line and "total_patch_bytes=" in routing_line, routing_line
             if inc_case == "small-inc":
+                assert "mode=single-session-single-turn-combined" in routing_line, routing_line
+            elif inc_case == "medium-inc":
                 assert "mode=single-session-two-turn" in routing_line, routing_line
             else:
                 assert "mode=dual-session-parallel" in routing_line, routing_line
@@ -3981,6 +4011,331 @@ def run_workflow_p0_p1_cache_governance_tests() -> None:
     assert json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.1.4"
 
 
+def run_workflow_p2_delivery_opt_tests() -> None:
+    """Scenario 16: 3 P2 cache & delivery optimizations —
+    (1) p2_fix_mode forward context + whole-task merged suggested_commit & preservation,
+    (2) p2_single_turn_max_bytes=15000 single-session-single-turn-combined + 0-token unpack + R+1 smooth transition,
+    (3) agy-fast quick_outline/read_slices (>300 lines) guidance & doc sync (version stays 2.1.4)."""
+
+    def _setup_s16_repo(ws: Path, rem: Path | None, tid: str, tier: str = "M") -> Path:
+        _init_temp_git_repo(ws)
+        if rem is not None:
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(rem)], check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(rem)], cwd=str(ws), check=True, capture_output=True)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'init'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "initial commit"], cwd=str(ws), check=True)
+        subprocess.run(["git", "branch", "-M", "main"], cwd=str(ws), check=True)
+        if rem is not None:
+            subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=str(ws), check=True)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n## 验收标准\n- AC-1: 实现登录鉴权\n", encoding="utf-8")
+        state = {
+            "task_id": tid,
+            "title": "实现登录鉴权主流程",
+            "requirement": "实现登录鉴权主流程与令牌校验",
+            "workspace_path": str(ws),
+            "status": "PLAN_READY",
+            "round": 1,
+            "max_rounds": 3,
+            "tier": tier,
+            "profile": "balanced",
+            "blocking_policy": "P0+P1",
+            "git_baseline": {"branch": "main", "base_head": base_head, "initial_dirty_files": []},
+            "standards_files": [],
+            "plan_contract": {
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -c \"print('fast ok')\""],
+                "full_verify_commands": ["python3 -c \"print('full ok')\""],
+            },
+            "sessions": {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []},
+            "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            "last_review": None,
+            "created_at": "2026-12-24T00:00:00Z",
+            "updated_at": "2026-12-24T00:00:00Z",
+        }
+        (tdir / "state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        return tdir
+
+    def _seed_r1_with_p2(ws: Path, tid: str, tdir: Path, seed_sc: dict | None, seed_summary: str = "实现登录鉴权主流程") -> None:
+        class SeedR1Agent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'auth-v1'\n", encoding="utf-8")
+                        res = {"round": 1, "tests_passed": True, "impl_markdown": "impl r1", "summary": seed_summary}
+                        if seed_sc is not None:
+                            res["suggested_commit"] = seed_sc
+                        return res
+                    if "Standards Reviewer" in self.role or "Standards 轴" in prompt:
+                        return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["Add docstring"], "markdown_report": "std ok", "summary": "std ok"}
+                    return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "spec ok", "summary": "spec ok"}
+
+                return _turn()
+
+        _exec_workflow({"task_id": tid, "skip_plan": True}, ws, SeedR1Agent)
+        st = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st["last_impl"].get("summary") == seed_summary, st["last_impl"]
+        if seed_sc is not None:
+            assert st["last_impl"].get("suggested_commit", {}).get("subject") == seed_sc["subject"], st["last_impl"]
+
+    # 16a-1 (AC-1, AC-2, AC-3): valid merged suggested_commit adopted 0-Token + single-turn combined review
+    with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as rem_tmp:
+        ws, rem = Path(ws_tmp), Path(rem_tmp)
+        tid = "20261224-s16-merged-sc"
+        tdir = _setup_s16_repo(ws, rem, tid)
+        seed_sc = {"commit_type": "feat", "scope": "auth", "subject": "实现登录鉴权主流程", "body": "含令牌签发与校验"}
+        _seed_r1_with_p2(ws, tid, tdir, seed_sc)
+        captured: dict = {"work_prompts": [], "rev_prompts": [], "rev_schemas": [], "commit_calls": 0}
+
+        class P2MergeAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        captured["work_prompts"].append(prompt)
+                        (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Auth greeting.\"\"\"\n    return 'auth-v1'\n", encoding="utf-8")
+                        return {
+                            "round": 2,
+                            "tests_passed": True,
+                            "impl_markdown": "fixed p2",
+                            "summary": "补充文档注释",
+                            "suggested_commit": {
+                                "commit_type": "feat",
+                                "scope": "auth",
+                                "subject": "实现登录鉴权主流程并补全函数文档注释",
+                                "body": "包含登录令牌校验与 P2 文档注释修复",
+                            },
+                        }
+                    if "Dual-Axis Reviewer" in self.role:
+                        captured["rev_prompts"].append(prompt)
+                        captured["rev_schemas"].append(schema)
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "std combined ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "spec combined ok", "summary": "ok"},
+                        }
+                    if "Committer" in self.role:
+                        captured["commit_calls"] += 1
+                        return {"commit_type": "chore", "subject": "不应被调用"}
+                    raise AssertionError(f"Unexpected role: {self.role}")
+
+                return _turn()
+
+        _, logs = _exec_workflow({"task_id": tid, "p2_fix_all": True, "commit_mode": "auto", "auto_cleanup": False}, ws, P2MergeAgent)
+        wp = captured["work_prompts"][0]
+        assert "前序主干任务摘要与已持久化 suggested_commit" in wp
+        assert "实现登录鉴权主流程" in wp and "含令牌签发与校验" in wp
+        assert "必须合并概括整个任务：前序核心改动 + 本轮 P2 修复" in wp
+        assert "禁止仅描述本轮 P2 局部补丁" in wp
+        assert len(captured["rev_prompts"]) == 1, f"Expected 1 combined turn, got {len(captured['rev_prompts'])}"
+        assert captured["rev_schemas"][0]["required"] == ["standards", "spec"]
+        rp = captured["rev_prompts"][0]
+        assert "严禁两轴互相掩盖" in rp and "P2 严格范围锁定" in rp and "可行动改进建议" in rp
+        assert "quick_outline" in rp and "read_slices" in rp and ">300 行" in rp
+        assert any("mode=single-session-single-turn-combined" in l and "p2_single_turn_max_bytes=15000" in l for l in logs), logs
+        st_after = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_after["context_policy"]["p2_single_turn_max_bytes"] == 15000
+        review_r2 = (tdir / "03-review-r2.md").read_text(encoding="utf-8")
+        assert "## 2. Standards 轴评审" in review_r2 and "## 3. Spec 轴评审" in review_r2
+        assert captured["commit_calls"] == 0
+        assert st_after["metrics"]["phases"]["committer"]["model"] == "0-token-work-agent", st_after["metrics"]["phases"]
+        assert any("0-token-work-agent" in l for l in logs), logs
+        head_msg = subprocess.run(["git", "log", "-1", "--pretty=%B"], cwd=str(ws), capture_output=True, text=True, check=True).stdout
+        assert "实现登录鉴权主流程并补全函数文档注释" in head_msg, head_msg
+
+    # 16a-2 & 16c (AC-2 & AC-4): preserve prev suggested_commit on missing/invalid + R+1 transition to two-turn warm session + Axis Skip
+    with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as rem_tmp:
+        ws, rem = Path(ws_tmp), Path(rem_tmp)
+        tid = "20261224-s16-preserve-and-transition"
+        tdir = _setup_s16_repo(ws, rem, tid)
+        seed_sc = {"commit_type": "feat", "scope": "auth", "subject": "实现登录鉴权主流程", "body": "前序核心实现"}
+        _seed_r1_with_p2(ws, tid, tdir, seed_sc)
+        seen_rev_ids: list[str] = []
+        seen_work_prompts: list[str] = []
+        commit_calls = [0]
+        rev_seq = [0]
+
+        class PreserveBounceAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.conversation_id = f"s16-rev-{id(self)}"
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        seen_work_prompts.append(prompt)
+                        if len(seen_work_prompts) == 1:
+                            (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"tmp\"\"\"\n    return 'auth-v1'\n", encoding="utf-8")
+                            # Missing suggested_commit
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "tmp", "summary": "r2 tmp"}
+                        (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Return auth greeting.\"\"\"\n    return 'auth-v1'\n", encoding="utf-8")
+                        # Invalid suggested_commit
+                        return {
+                            "round": 3,
+                            "tests_passed": True,
+                            "impl_markdown": "fixed",
+                            "summary": "r3 fixed",
+                            "suggested_commit": {"commit_type": "bogus", "subject": ""},
+                        }
+                    if "Dual-Axis Reviewer" in self.role:
+                        seen_rev_ids.append(self.conversation_id)
+                        rev_seq[0] += 1
+                        if rev_seq[0] == 1:
+                            return {
+                                "standards": {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": ["Doc too short"], "p2_issues": [], "markdown_report": "p1", "summary": "1 p1"},
+                                "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            }
+                        return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                    if "Committer" in self.role:
+                        commit_calls[0] += 1
+                        return {"commit_type": "chore", "subject": "不应被调用"}
+                    raise AssertionError(f"Unexpected role: {self.role}")
+
+                return _turn()
+
+        _, logs_pb = _exec_workflow({"task_id": tid, "p2_fix_all": True, "commit_mode": "auto", "auto_cleanup": False}, ws, PreserveBounceAgent)
+        assert len(seen_work_prompts) == 2
+        assert "必须合并概括整个任务：前序核心改动 + 本轮 P2 修复" in seen_work_prompts[1]
+        assert len(seen_rev_ids) == 2 and seen_rev_ids[0] == seen_rev_ids[1], seen_rev_ids
+        assert any("single-session-single-turn-combined -> single-session-two-turn" in l for l in logs_pb), logs_pb
+        assert any("[Axis Skip R3] Spec axis inherited PASS" in l for l in logs_pb), logs_pb
+        assert commit_calls[0] == 0
+        st_pb = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_pb["last_impl"]["suggested_commit"]["subject"] == "实现登录鉴权主流程", st_pb["last_impl"]
+        assert st_pb["metrics"]["phases"]["committer"]["model"] == "0-token-work-agent", st_pb["metrics"]["phases"]
+        assert any("0-token-work-agent" in l for l in logs_pb), logs_pb
+        head_msg = subprocess.run(["git", "log", "-1", "--pretty=%B"], cwd=str(ws), capture_output=True, text=True, check=True).stdout
+        assert "实现登录鉴权主流程" in head_msg, head_msg
+
+    # 16a-3: legacy state without last_impl.summary falls back gracefully to requirement/title
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s16-legacy-no-summary"
+        tdir = _setup_s16_repo(ws, None, tid)
+        _seed_r1_with_p2(ws, tid, tdir, None, seed_summary="将被清除")
+        st_leg = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        st_leg["last_impl"].pop("summary", None)
+        (tdir / "state.json").write_text(json.dumps(st_leg, ensure_ascii=False), encoding="utf-8")
+        leg_wp: list[str] = []
+
+        class LegacyAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        leg_wp.append(prompt)
+                        (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"ok\"\"\"\n    return 'auth-v1'\n", encoding="utf-8")
+                        return {"round": 2, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+
+                return _turn()
+
+        _exec_workflow({"task_id": tid, "p2_fix_all": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, LegacyAgent)
+        assert "实现登录鉴权主流程与令牌校验" in leg_wp[0]
+
+    # 16b-failclosed: malformed combined payload (missing spec object) fails closed with P1
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261224-s16-malformed-combined"
+        tdir = _setup_s16_repo(ws, None, tid)
+        _seed_r1_with_p2(ws, tid, tdir, None)
+
+        class MalformedCombinedAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"ok\"\"\"\n    return 'auth-v1'\n", encoding="utf-8")
+                        return {"round": 2, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        # spec intentionally missing
+                    }
+
+                return _turn()
+
+        _, logs_mf = _exec_workflow(
+            {"task_id": tid, "p2_fix_all": True, "max_rounds": 1, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            MalformedCombinedAgent,
+        )
+        st_mf = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_mf["last_review"]["verdict"] == "CHANGES_REQUESTED", st_mf["last_review"]
+        assert any("Combined review missing spec object" in x for x in st_mf["last_review"]["p1_issues"]), st_mf["last_review"]
+        assert any("verdict=CHANGES_REQUESTED" in l for l in logs_mf), logs_mf
+
+    # 16c-bounds (AC-4): p2_single_turn_max_bytes=0 / exceeded / force_dual / tier=L fallback routing
+    for case_name, extra_args, tier_val, expected_mode in (
+        ("disabled-zero", {"p2_single_turn_max_bytes": 0}, "M", "single-session-two-turn"),
+        ("exceeded-threshold", {"p2_single_turn_max_bytes": 20}, "M", "single-session-two-turn"),
+        ("force-dual", {"force_dual_session_review": True}, "M", "dual-session-parallel"),
+        ("tier-l", {}, "L", "dual-session-parallel"),
+    ):
+        with tempfile.TemporaryDirectory() as ws_tmp:
+            ws = Path(ws_tmp)
+            tid = f"20261224-s16-bound-{case_name}"
+            tdir = _setup_s16_repo(ws, None, tid, tier=tier_val)
+            _seed_r1_with_p2(ws, tid, tdir, None)
+
+            class BoundAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"boundary docstring padding text.\"\"\"\n    return 'auth-v1'\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        axis = "standards" if ("Standards Reviewer" in self.role or "Standards 轴" in prompt) else "spec"
+                        return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                    return _turn()
+
+            wf_args = {"task_id": tid, "p2_fix_all": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}
+            wf_args.update(extra_args)
+            _, logs_b = _exec_workflow(wf_args, ws, BoundAgent)
+            assert any(f"mode={expected_mode}" in l for l in logs_b), f"{case_name}: {logs_b}"
+
+    # 16d (AC-5 & AC-6): agy-fast quick_outline/read_slices (>300 lines) guidance & doc sync & version unchanged
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    code_impl_md = (PLUGIN_ROOT / "agents" / "code-implementer.md").read_text(encoding="utf-8")
+    plan_rev_md = (PLUGIN_ROOT / "agents" / "planner-reviewer.md").read_text(encoding="utf-8")
+    proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
+    agy_skill = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    readme_text = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+
+    for label, txt in (
+        ("agy_pdd_workflow.py", wf_src),
+        ("code-implementer.md", code_impl_md),
+        ("planner-reviewer.md", plan_rev_md),
+        ("handoff-protocol.md", proto_md),
+    ):
+        assert "quick_outline" in txt and "read_slices" in txt and ">300 行" in txt, label
+        assert "严禁对 >800 行" in txt or "严禁对大文件（>800 行）" in txt or "全量读 >800 行" in txt, label
+    assert "严禁重复执行已通过的全量测试/校验命令" in wf_src and "严禁重复执行已通过的全量测试/校验命令" in plan_rev_md
+    for label, txt in (
+        ("skills/agy-pdd/SKILL.md", agy_skill),
+        ("rules/handoff-protocol.md", proto_md),
+        ("README.md", readme_text),
+    ):
+        assert "p2_single_turn_max_bytes" in txt and "single-session-single-turn-combined" in txt, label
+    assert json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "2.1.4"
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -4031,6 +4386,9 @@ def main() -> None:
 
     run_workflow_p0_p1_cache_governance_tests()
     print("15. Workflow E2E (P0-1 transcript active context 140k/160k, P0-2 verify cmd guard, P1-1 standards priority & compact prefix, P1-2 35KB/6-files & Turn-2 reuse): PASS")
+
+    run_workflow_p2_delivery_opt_tests()
+    print("16. Workflow E2E (P2 delivery opt: suggested_commit merge/preserve, p2_single_turn_max_bytes combined review & R+1 transition, agy-fast guidance): PASS")
 
 
 if __name__ == "__main__":

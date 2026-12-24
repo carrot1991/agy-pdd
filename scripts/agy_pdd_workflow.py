@@ -1580,6 +1580,7 @@ def _write_impl_handoff(
         "tests_passed": bool(impl_res.get("tests_passed", True)) and (gate_res["passed"] if gate_res else True),
         "changed_files": diff_bundle.get("changed_files") or [],
         "out_of_plan_files": (gate_res or {}).get("out_of_plan_files") or [],
+        "summary": str(impl_res.get("summary") or "").strip()[:500],
         "updated_at": _utc_now(),
     }
     if validated_sc is not None:
@@ -1973,6 +1974,7 @@ single_session_review_max_tokens = int(args.get("single_session_review_max_token
 dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 35_000))
 dual_session_min_files = int(args.get("dual_session_min_files", 6))
 dual_session_min_files_patch_bytes = 20_000
+p2_single_turn_max_bytes = int(args.get("p2_single_turn_max_bytes", 15_000))
 recheck_standards_max_chars = int(args.get("recheck_standards_max_chars", 4000))
 inline_diff_max_bytes = int(args.get("inline_diff_max_bytes", 45_000))
 force_dual_session_review = bool(args.get("force_dual_session_review", False))
@@ -2107,6 +2109,7 @@ state["context_policy"] = {
     "single_session_review_max_tokens": single_session_review_max_tokens,
     "dual_session_patch_bytes": dual_session_patch_bytes,
     "dual_session_min_files": dual_session_min_files,
+    "p2_single_turn_max_bytes": p2_single_turn_max_bytes,
     "recheck_standards_max_chars": recheck_standards_max_chars,
     "inline_diff_max_bytes": inline_diff_max_bytes,
     "local_gate_timeout_seconds": local_gate_timeout_seconds,
@@ -2246,6 +2249,15 @@ AXIS_REVIEW_SCHEMA = {
         "p2_issues": {"type": "array", "items": {"type": "string"}},
         "markdown_report": {"type": "string"},
         "summary": {"type": "string"},
+    },
+}
+
+COMBINED_DUAL_AXIS_REVIEW_SCHEMA = {
+    "type": "object",
+    "required": ["standards", "spec"],
+    "properties": {
+        "standards": AXIS_REVIEW_SCHEMA,
+        "spec": AXIS_REVIEW_SCHEMA,
     },
 }
 
@@ -2621,7 +2633,7 @@ try:
 {repo_layout}
 
 要求：
-1. 仅读取与需求强相关的模块、接口定义与调用方，跳过 lockfile / 构建产物 / 无关目录。
+1. 仅读取与需求强相关的模块、接口定义与调用方，跳过 lockfile / 构建产物 / 无关目录；探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再执行有界 `read_file(StartLine, EndLine)`。
 2. 必须在 `key_symbols` / `brief_markdown` 中给出精确 `file:start-end` 行号范围、核心接口/符号签名、真实调用链与潜在耦合点，控制在 1500 字以内。""",
                 ),
                 (
@@ -2695,7 +2707,7 @@ try:
 
 **复用 Scout 纪律**：
 - 直接复用 Test Scout 已实测通过的 `Verified fast cmds` / `Verified full cmds`，**禁止重复执行环境试探命令**；
-- 仅对 2-3 个最核心改动点结合 Scout 精确 `file:start-end` 行号做有界 `read_file(StartLine, EndLine)` 核验，**严禁重复通读 Scout 已摘录的无关或大文件**。''' if scout_brief else ''}
+- 仅对 2-3 个最核心改动点结合 Scout 精确 `file:start-end` 行号做有界 `read_file(StartLine, EndLine)` 核验（探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号），**严禁重复通读 Scout 已摘录的无关或大文件**。''' if scout_brief else ''}
 
 ---
 请按只读 `/plan` 规范为以下需求输出结构化、无歧义的 **Plan Handoff**（严禁修改业务源代码，也无需手动调用 MCP 落盘，返回结构化 JSON 后由工作流引擎确定性落盘与契约校验）：
@@ -2866,7 +2878,7 @@ try:
 - **子目标**: {grp['goal']}
 
 要求：
-1. 只读必要上下游接口，优先按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），精准实施本分组代码与单测。
+1. 只读必要上下游接口，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，并优先按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），精准实施本分组代码与单测。
 2. 运行本分组快速验证命令（如有：{fast_verify_cmds}），结束前用 `manage_task(Action="kill")` 清理所有残留后台任务。
 3. 返回精简实施摘要（无需手动调用 MCP 落盘）。"""
 
@@ -2934,15 +2946,37 @@ try:
                 f"准备提交前必须跑通全量校验命令：`{full_verify_cmds or ['(按规划测试命令)']}`。"
             )
 
+        prev_commit_context_block = ""
         if p2_fix_mode:
             prev_diff_bundle = _capture_task_diff_bundle(workspace_root, git_baseline.get("initial_dirty_files") or [])
             prev_patch_file = task_dir / "diffs" / f"r{start_round - 1}.patch"
             if prev_patch_file.exists():
                 prev_patch_text = prev_patch_file.read_text(encoding="utf-8", errors="replace").strip()
-            prev_changed_files = set((state.get("last_impl") or {}).get("changed_files") or prev_diff_bundle.get("changed_files") or [])
+            prev_last_impl = state.get("last_impl") if isinstance(state.get("last_impl"), dict) else {}
+            prev_changed_files = set(prev_last_impl.get("changed_files") or prev_diff_bundle.get("changed_files") or [])
+            prev_suggested_commit = _validate_suggested_commit(prev_last_impl.get("suggested_commit"))
+            prev_core_summary = str(prev_last_impl.get("summary") or "").strip()
+            prev_req_summary = str(requirement or state.get("title") or "").strip()[:400]
+            prev_commit_lines = [
+                "## 前序主干任务摘要与已持久化 suggested_commit（合并提交信息基准）",
+                f"- **核心需求摘要**: {prev_req_summary or '(无)'}",
+            ]
+            if prev_core_summary:
+                prev_commit_lines.append(f"- **前序实施摘要**: {prev_core_summary[:500]}")
+            if prev_suggested_commit:
+                prev_commit_lines.append(
+                    "- **已持久化前序 `suggested_commit`**:\n```json\n"
+                    + json.dumps(prev_suggested_commit, ensure_ascii=False, indent=2)
+                    + "\n```"
+                )
+            else:
+                prev_commit_lines.append("- **已持久化前序 `suggested_commit`**: (无，请依据核心需求摘要与本轮净变更合成完整任务提交信息)")
+            prev_commit_context_block = "\n".join(prev_commit_lines)
             selected_p2_bullets = "\n".join(f"- P2-{i}: {item}" for i, item in enumerate(selected_p2_items, start=1))
             phase(f"2-3. Work Agent P2 Fix Continuation ({models['implementer']} · Round {start_round})")
             p2_fix_prompt = f"""{p2_work_static_prefix}
+
+{prev_commit_context_block}
 
 ## 当前仓库净变更概览（保留原 git_baseline）
 {prev_diff_bundle.get("diff_stat") or prev_diff_bundle.get("status") or "(clean)"}{active_full_verify_note}
@@ -2953,10 +2987,10 @@ try:
 {selected_p2_bullets}
 
 要求：
-1. **严格仅修复上述选定的 P2 项**，优先按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
+1. **严格仅修复上述选定的 P2 项**，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
 2. {_render_verify_instruction_fix()}
 3. 结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`。
-4. 返回 JSON 结构结果（`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
+4. 返回 JSON 结构结果（`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，`commit_type`、`scope`、`subject` ≤72 字符、`body`；**禁止仅描述本轮 P2 局部补丁**；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
             impl_res, _ = await work_session.run_turn(p2_fix_prompt, p2_fix_prompt, IMPL_SCHEMA, f"P2 Fix R{start_round}")
             log(f"[P2 Fix Started] task_id={task_id} start_round={start_round} selected_count={len(selected_p2_items)}")
         elif skip_impl:
@@ -2981,7 +3015,7 @@ try:
 
 ---
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：
-1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，优先按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），**禁止随意扩大改动范围**。
+1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读），**禁止随意扩大改动范围**。
 2. {verify_instruction_r1}
 3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（`round=1`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
@@ -3129,9 +3163,10 @@ try:
 要求：
 1. 若为业务代码或测试缺陷，仅修复失败项并重新跑通校验；
 2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；
-3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
+3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
-            cold_gate_fix = f"""{p2_work_static_prefix if p2_fix_mode else work_static_prefix}
+            p2_commit_reboot_block = f"\n\n{prev_commit_context_block}" if (p2_fix_mode and prev_commit_context_block) else ""
+            cold_gate_fix = f"""{p2_work_static_prefix if p2_fix_mode else work_static_prefix}{p2_commit_reboot_block}
 
 ## 当前仓库变更概览
 {diff_bundle.get("diff_stat") or diff_bundle.get("status")}
@@ -3150,7 +3185,7 @@ try:
 
     if not closeout_only:
         impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(
-            start_round, impl_res, preserve_suggested_commit=bool(skip_impl)
+            start_round, impl_res, preserve_suggested_commit=bool(skip_impl or p2_fix_mode)
         )
 
     # ---------------------------------------------------------------------------
@@ -3217,7 +3252,8 @@ try:
 
 
     _reviewer_noise_guard = (
-        "- **定向读取防窗口膨胀**：优先基于内联 Diff 配合 `quick_outline` / `read_slices` / 有界 `read_file(StartLine, EndLine)` "
+        "- **定向读取防窗口膨胀**：优先基于内联 Diff；探索未知长度或 >300 行较大文件时优先使用 "
+        "`quick_outline` / `read_slices`（可用时）定位符号与行号，再执行有界 `read_file(StartLine, EndLine)` "
         "仅读取变更涉及的函数或类完整上下文，**严禁对大文件（>800 行）逐段整文件通读**；\n"
         "- **复用本地门禁结果**：上方已提供 Phase 3.5 本地门禁已通过的命令、耗时与日志路径，"
         "**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（必要时仅查日志或跑最小定向单点验证）。"
@@ -3410,6 +3446,35 @@ try:
 4. 返回 JSON（`axis="spec"`）。"""
 
 
+    def _build_p2_combined_tail(
+        round_num: int,
+        inc_diff: str,
+        oop_files: list[str],
+        p2_recheck_items: list[str],
+        gate_summary: str = "",
+    ) -> str:
+        oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
+        gate_block = f"- **本轮本地门禁（Round {round_num}）**: {gate_summary}\n" if gate_summary else ""
+        p2_bullets = "\n".join(f"  - P2-{i}: {item}" for i, item in enumerate(p2_recheck_items, start=1))
+        return f"""---
+### 复审任务指令（单 Turn 独立双轴合并复审 · Standards 轴 + Spec 轴 · Round {round_num} · P2 顺手修复严格范围锁定）
+本轮为 **P2 顺手修复续跑轻量单 Turn 双轴合并复审**，请在本回合内分别独立完成 **Standards 轴** 与 **Spec 轴** 两份核验并写入各自顶层字段（`standards` 与 `spec`），**严禁两轴互相掩盖**，严格遵守 **P2 严格范围锁定**：
+{oop_line}
+- **本轮用户选修的 P2 项（必核验）**:
+{p2_bullets}
+{gate_block}- **本轮增量 Diff（r{round_num - 1} -> r{round_num}）**:
+```diff
+{inc_diff}
+```
+要求：
+1. **Standards 轴（写入 `standards`，`axis="standards"`）**：独立核验 ① 上述选修 P2 项是否已彻底修复（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否引入新的 P0/P1 规范或逻辑回归（直读被修改函数完整上下文）。
+2. **Spec 轴（写入 `spec`，`axis="spec"`）**：独立核验 ① 上述选修 P2 项是否彻底按要求落实（若未修复或敷衍绕过，**标记为 P1 打回**）；② 本次 P2 改动是否破坏既有 `AC-*` 或引入范围蔓延。
+3. **严格范围锁定**：严禁对未改动的老代码或用户未选修的其余 P2 项开新 P1，严禁发散新的主观 P2 建议。
+4. **证据门槛与返回格式约束**：两轴各自的 {_p01_object_format_note}
+{_reviewer_noise_guard}
+5. 返回 JSON（顶层必填 `standards` 与 `spec` 两个独立对象，分别设 `axis="standards"` 与 `axis="spec"`）。"""
+
+
     for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1)):
         # Save round diff patch deterministically
         diffs_dir = task_dir / "diffs"
@@ -3485,6 +3550,16 @@ try:
                 or routing_patch_bytes > dual_session_patch_bytes
                 or multi_file_dual
             )
+            use_p2_single_turn_combined = (
+                p2_fix_mode
+                and is_p2_first_recheck
+                and (not force_dual_session_review)
+                and tier != "L"
+                and (not use_dual_sessions)
+                and has_real_inc_diff
+                and p2_single_turn_max_bytes > 0
+                and inc_diff_raw_bytes <= p2_single_turn_max_bytes
+            )
             if use_dual_sessions:
                 review_mode = "dual-session-parallel"
                 standards_reviewer = ManagedSession(
@@ -3504,6 +3579,17 @@ try:
                     display_model=spec_rev_model,
                 )
                 reviewer_label = f"Standards={std_rev_model}, Spec={spec_rev_model}"
+            elif use_p2_single_turn_combined:
+                review_mode = "single-session-single-turn-combined"
+                single_reviewer = ManagedSession(
+                    role_base=f"Dual-Axis Reviewer ({p2_rev_model})",
+                    type_name="self",
+                    model=p2_rev_model,
+                    ttl_seconds=cache_ttl_seconds,
+                    watermark_tokens=context_watermark_tokens,
+                    display_model=p2_rev_model,
+                )
+                reviewer_label = p2_rev_model
             else:
                 review_mode = "single-session-two-turn"
                 single_reviewer = ManagedSession(
@@ -3519,9 +3605,17 @@ try:
                 f"[Review Routing] payload~{payload_tokens} tokens (threshold={single_session_review_max_tokens}) "
                 f"patch_bytes={routing_patch_bytes} (threshold={dual_session_patch_bytes}) "
                 f"files={changed_file_count} (min_files={dual_session_min_files}) "
+                f"p2_single_turn_max_bytes={p2_single_turn_max_bytes} "
                 f"tier={tier} -> mode={review_mode}"
                 + (f" p2_rev={p2_rev_model}" if p2_fix_mode else "")
                 + (f" prefix=recheck-light total_patch_bytes={cumulative_patch_bytes}" if use_recheck_cold_prefix else "")
+            )
+
+        if (not is_first_loop_round) and review_mode == "single-session-single-turn-combined":
+            review_mode = "single-session-two-turn"
+            log(
+                f"[Review Routing] R{round_num} transition single-session-single-turn-combined -> "
+                "single-session-two-turn (reuse warm session)"
             )
 
         phase(f"4. Independent Dual-Axis Review ({review_mode} · Round {round_num})")
@@ -3534,7 +3628,55 @@ try:
         run_spec = is_first_loop_round or (not prev_spec_passed) or bool(newly_added_files) or bool(oop_files)
         p2_recheck_arg = selected_p2_items if is_p2_first_recheck else None
 
-        if review_mode == "single-session-two-turn":
+        if review_mode == "single-session-single-turn-combined":
+            assert single_reviewer is not None
+            # active_cold_prefix already carries the full gate_summary; omit duplicate gate_block in tail.
+            combined_tail = _build_p2_combined_tail(
+                round_num,
+                inc_diff,
+                oop_files,
+                selected_p2_items,
+            )
+            combined_prompt = active_cold_prefix + "\n\n" + combined_tail
+            combined_res, _ = await single_reviewer.run_turn(
+                combined_prompt,
+                combined_prompt,
+                COMBINED_DUAL_AXIS_REVIEW_SCHEMA,
+                f"Combined Dual-Axis R{round_num}",
+            )
+            raw_std = combined_res.get("standards") if isinstance(combined_res, dict) else None
+            raw_spec = combined_res.get("spec") if isinstance(combined_res, dict) else None
+            missing_std_msg = "Combined review missing standards object"
+            missing_spec_msg = "Combined review missing spec object"
+            standards_res = (
+                dict(raw_std)
+                if isinstance(raw_std, dict)
+                else {
+                    "axis": "standards",
+                    "passed": False,
+                    "p0_issues": [missing_std_msg] if blocking_policy == "P0" else [],
+                    "p1_issues": [] if blocking_policy == "P0" else [missing_std_msg],
+                    "p2_issues": [],
+                    "markdown_report": "",
+                    "summary": "Missing standards payload",
+                }
+            )
+            standards_res["axis"] = "standards"
+            spec_res = (
+                dict(raw_spec)
+                if isinstance(raw_spec, dict)
+                else {
+                    "axis": "spec",
+                    "passed": False,
+                    "p0_issues": [missing_spec_msg] if blocking_policy == "P0" else [],
+                    "p1_issues": [] if blocking_policy == "P0" else [missing_spec_msg],
+                    "p2_issues": [],
+                    "markdown_report": "",
+                    "summary": "Missing spec payload",
+                }
+            )
+            spec_res["axis"] = "spec"
+        elif review_mode == "single-session-two-turn":
             assert single_reviewer is not None
             if run_standards:
                 std_tail = _build_standards_tail(round_num, not is_first_loop_round, prev_blocking_all, inc_diff, p2_recheck_items=p2_recheck_arg, gate_summary=gate_summary)
@@ -3763,10 +3905,11 @@ try:
 要求：
 1. 逐条彻底修复全部必修复项（P2 暂不改动，留待收尾后汇报用户）。
 2. {_render_verify_instruction_fix()}
-3. 返回 JSON（`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
+3. 返回 JSON（`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
+        p2_commit_reboot_block = f"\n\n{prev_commit_context_block}" if (p2_fix_mode and prev_commit_context_block) else ""
         # Compact Checkpoint Reboot Prompt (only used if Work Agent cache TTL expired or context > watermark)
-        cold_fix_prompt = f"""{p2_work_static_prefix if p2_fix_mode else work_static_prefix}
+        cold_fix_prompt = f"""{p2_work_static_prefix if p2_fix_mode else work_static_prefix}{p2_commit_reboot_block}
 
 ## 当前仓库净变更概览（Checkpoint Clean Reboot）
 {diff_bundle.get("diff_stat") or diff_bundle.get("status")}
@@ -3775,7 +3918,9 @@ try:
 {warm_fix_prompt}"""
 
         impl_res, _ = await work_session.run_turn(warm_fix_prompt, cold_fix_prompt, IMPL_SCHEMA, f"Fix R{next_round}")
-        impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(next_round, impl_res)
+        impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(
+            next_round, impl_res, preserve_suggested_commit=bool(p2_fix_mode)
+        )
 
     final_review = final_review or {
         "verdict": str(state.get("status") or ""),

@@ -25,6 +25,7 @@ description: >-
 | **Phase 4: Gatekeeper 汇总** | **0-Token Python 确定性合并与落盘** | **0-Token Python** | **0-Token Python** |
 | **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<270s 且 水位<140k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
 | **Phase 4 P2 复审 (`p2_reviewer`)** | `Gemini Helium (High)`（`economy`：`Helium Medium`；`quality`：`Neon Medium`） | `Gemini Neon (Medium)`（`economy`：`Helium High`；`quality`：`Neon High`） | `Gemini Neon (Medium)`（`quality`：`Neon High`） |
+| **Phase 4 P2 单 Turn 合并** | 首轮真实增量 `<= 15KB`（`p2_single_turn_max_bytes`）且非 L 级/非强制双会话时走 `single-session-single-turn-combined`（单一 `p2_reviewer` 1 Turn 独立双轴输出）；超阈值或 R+1 回退平滑切换 `single-session-two-turn`（复用暖会话与已 PASS 轴跳过） | 同左 | L 级保持 `dual-session-parallel` |
 | **Phase 6: 极省收尾 (`committer`)** | `commit_mode="auto"` 优先 0-Token 复用 Work Agent `suggested_commit`（`0-token-work-agent`）；缺失时 `economy` 档走 `0-token-template`，其余回退 1-shot `Gemini Helium (Low)`（亦支持 `commit_mode="llm"` / `"template"`）+ 0-Token 安全提交/推送/清理 | 同左 | 同左 |
 
 > **关键缓存纪律**：持久 Work Agent 与持久独立 Reviewer **严禁中途切模型/思考强度**；当 `idle_seconds >= 270s` 或活跃上下文水位（优先读取本地 `transcript.jsonl` 最后一条有效 `PLANNER_RESPONSE` 的 `input_tokens + cache_read_tokens`，不可用时回退至 `tokens_used()` 与启发式估算）`>= 140k`（Phase 3.5 `LocalGateFix` 豁免放宽至 `160k`）时自动执行 **Checkpoint Clean Reboot**，避免缓存过期全价重算大历史或触及长上下文悬崖。Phase 4 静态前缀会注入 Phase 3.5 本地门禁已执行命令、耗时与日志路径，Reviewer 须优先复用门禁结果并定向读取变更函数上下文（严禁通读 >800 行大文件或重复跑已通过的全量校验命令）；单会话 Turn 2（Spec 轴）直接复用 Turn 1 已核验上下文与门禁/git 状态。
@@ -76,6 +77,7 @@ description: >-
   - `commit_mode`: `"auto"`（默认：优先 0-Token 复用 Work Agent `suggested_commit`，记为 `0-token-work-agent`；缺失时 `economy` 档走 0-Token 确定性提交模板，其余档位调 1-shot `Gemini Helium (Low)`）/ `"llm"`（强制调 Committer LLM）/ `"template"`（强制 0-Token 模板）
   - `commit_model`: `""`（可选覆盖 Phase 6 `committer` 模型，默认 `Gemini Helium (Low)`）
   - `p2_reviewer_model`: `""`（可选覆盖 `p2_fix_mode` 复审 `p2_reviewer` 降档模型，默认按 `TIER_MODEL_MATRIX` 路由）
+  - `p2_single_turn_max_bytes`: `15000`（`p2_fix_mode` 首轮真实增量 diff ≤15KB 且非 L 级/非强制双会话时启用 `single-session-single-turn-combined` 单 Turn 独立双轴合并复审；超阈值或 R+1 回退平滑切换 `single-session-two-turn` 并复用暖会话；`p2_fix_mode` 会透传前序任务摘要与 `suggested_commit` 要求合并概括全任务，缺失或非法时保底保留前序合法 `suggested_commit`）
   - `context_watermark_tokens`: `140000`（持久会话常规活跃上下文水位阈值，优先取本地 `transcript.jsonl` 最后一条有效 `PLANNER_RESPONSE`）
   - `local_gate_fix_watermark_tokens`: `160000`（Phase 3.5 `LocalGateFix` 豁免水位阈值）
   - `same_round_turn2_watermark_tokens`: `180000`（`single-session-two-turn` 同轮 Turn 2 Spec 轴水位豁免阈值；跨轮 R2+ 仍受 `context_watermark_tokens=140000` 约束）

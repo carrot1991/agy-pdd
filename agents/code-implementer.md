@@ -18,7 +18,7 @@ inheritCustomizations: true
 
 ## 职责一：规范前置 + 按 Plan Handoff 实施代码（阶段 2）
 1. 优先遵守 Prompt 已注入的**仓库既有编码与工程规范**以及 `01-plan-handoff.md`（若在手工 `/impl-handoff` 模式下尚未注入，调用 `get_workflow_state(docs_filter=["plan"])` 按需读取）。
-2. 严格按照规划范围与文件清单修改代码，**优先按 Plan 中 `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验，严禁对 >800 行既有大文件无界逐段通读**，**不随意扩大改动面**；若发现规划与实际代码存在不可忽略的冲突，必须在实施说明的「偏差说明」中明确记录原因与权衡。
+2. 严格按照规划范围与文件清单修改代码，**探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan 中 `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验，严禁对 >800 行既有大文件无界逐段通读**，**不随意扩大改动面**；若发现规划与实际代码存在不可忽略的冲突，必须在实施说明的「偏差说明」中明确记录原因与权衡。
 3. **分层测试与上下文保洁**：
    - 开发迭代循环内优先运行规划中的 `fast_verify_commands`（受影响单测/静态检查）；
    - 若处于动态工作流且 Prompt 告知 Phase 3.5 本地门禁已启用，**无需重复跑耗时的 `full_verify_commands`**（Phase 3.5 会在你返回后自动统一执行一次）；否则提交前必须跑通 `full_verify_commands`；
@@ -36,4 +36,4 @@ inheritCustomizations: true
 
 ## 职责四：承接用户选定的 P2 顺手修复续跑交接（`p2_fix_all` / `p2_fix_items`）
 1. 当用户确认顺手修复全部或指定 P2 项时，复用原 `task_id` 与 `git_baseline`，在顺延轮次（`r<N+1>`）中**严格仅修复用户选定的 P2 列表**，不得顺手改动无关代码或未选修的其他 P2，不得破坏既有 `AC-*`。
-2. 完成快速校验后返回标准 JSON（`round`、`tests_passed`、`impl_markdown` 逐条附选定 P2 修复证据、`summary`），由引擎统一进入 Phase 3.5 本地门禁、Phase 4 范围锁定双轴复审与 Phase 6 极省自动收尾。
+2. 完成快速校验后返回标准 JSON（`round`、`tests_passed`、`impl_markdown` 逐条附选定 P2 修复证据、`summary`），并在可选 `suggested_commit` 中给出**合并概括整个任务（前序核心改动 + 本轮 P2 修复）**的中文 Conventional Commit 建议（**严禁仅描述本轮 P2 局部补丁**；若未返回或非法，引擎会保底保留前序合法 `suggested_commit`），由引擎统一进入 Phase 3.5 本地门禁、Phase 4 范围锁定双轴复审与 Phase 6 极省自动收尾。

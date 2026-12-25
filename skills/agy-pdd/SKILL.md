@@ -18,9 +18,9 @@ description: >-
 
 | 阶段 / 策略 | **Tier S（轻量改动）** | **Tier M（标准功能，默认）** | **Tier L（复杂/高危）** |
 |---|---|---|---|
-| **Phase 1: 规划** | `Gemini Helium (High)`（禁跑全量基线、禁预写大段实现代码、输出可选 `target_ranges`） | `Gemini Neon (Medium)`（同左） | 并行 `Helium (Low)` Scout → `Neon (High)` 规划 + `Neon (Medium)` 轻量挑刺（同左） |
-| **Phase 2-3: Work Agent** | `Gemini Helium (Medium)` **全程锁模**（规范预算 `work_standards_max_chars=8000` + R1 `target_ranges` 0-Token 预注入） | `Gemini Helium (High)` **全程锁模**（同左；轻量 P2 续跑 `<= 2` 项或 `<= 4` 项单点微调、非 `quality` 且无显式覆盖时自动降档至 `Helium Medium` 锁模） | `Gemini Helium (High)` **全程锁模**（可选非重叠 `parallel_groups` 并行；规范预算与 R1 预注入/轻量 P2 续跑同左） |
-| **Phase 3.5: 本地门禁** | **0-Token Python**（测试/Lint/diff-check/密钥/越界文件；`unittest -k` 非法布尔式静态拦截 + R1 自愈回传 + `failed_verify_cmd_sigs` 黑名单） | **0-Token Python** | **0-Token Python** |
+| **Phase 1: 规划** | `Gemini Helium (High)`（禁跑全量基线、禁 skeleton 后整文件通读 >400 行文件、`<= 6k` 精炼规划超 `7.5k` 告警、输出可选 `target_ranges`） | `Gemini Neon (Medium)`（同左） | 并行 `Helium (Low)` Scout → `Neon (High)` 规划 + `Neon (Medium)` 轻量挑刺（同左） |
+| **Phase 2-3: Work Agent** | `Gemini Helium (Medium)` **全程锁模**（规范预算 `work_standards_max_chars=8000` + R1 `target_ranges` 0-Token 预注入 `±15L`/单文件 14k/总 32k/未注入清单 + 冷重启/P2 长规划自动压缩 AC 摘要） | `Gemini Helium (High)` **全程锁模**（同左；轻量 P2 续跑 `<= 2` 项或 `<= 4` 项单点微调、非 `quality` 且无显式覆盖时自动降档至 `Helium Medium` 锁模） | `Gemini Helium (High)` **全程锁模**（可选非重叠 `parallel_groups` 并行；规范预算与 R1 预注入/轻量 P2 续跑同左） |
+| **Phase 3.5: 本地门禁** | **0-Token Python 分层/并行门禁**（`local_gate_mode="auto"`：快门禁同步 + 额外全量命令超 `10s` 宽限窗后与 Review 并行保活 TTL、`APPROVED` 前强制汇合可 VETO、`CHANGES_REQUESTED` 自动取消在途全量；含 `unittest -k` 拦截、密钥扫描与 `failed_verify_cmd_sigs` 自愈黑名单） | **0-Token Python 分层/并行门禁** | **0-Token Python 分层/并行门禁** |
 | **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k 且 `0 < patch_bytes <= 15KB && prod_files <= 3`：单 Turn 独立双轴合并（`single-session-single-turn-combined`，`Neon Medium`，R2+ 平滑回退双 Turn 暖复用）；其余 ≤35k：单会话两轮（`Neon Medium`；禁重复 git/ls/已通过门禁，单轮并行批量读取 `<200s` 保 `270s` TTL） | 非 `quality` 且载荷 ≤25k、`prod_files <= 3`、`prod_patch_bytes <= 20KB`、总补丁未超兜底：首轮单 Turn 独立双轴合并（`single-session-single-turn-combined`，R2+ 平滑回退双 Turn 暖复用）；其余载荷 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存复用）；载荷 >35k、**生产补丁** `prod_patch_bytes > 45KB`、（总补丁 `patch_bytes > 120KB` 且 `prod_patch_bytes >= 15KB`）或首轮 `prod_files >= 6 && prod_patch_bytes >= 20KB`（排除测试与纯文档）时自动拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
 | **Phase 4: Gatekeeper 汇总** | **0-Token Python 确定性合并与落盘**（跨轴同位置 `<=5` 行 `[Standards+Spec]` 去重合并，严重度取高者） | **0-Token Python** | **0-Token Python** |
 | **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<270s 且 水位<140k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超时或超水位自动 Checkpoint 干净重启并预注入 ±40 行源码摘录） | 同左；持续 P0 卡壳触发短上下文 `Neon` Surgeon 破局 |
@@ -74,9 +74,13 @@ description: >-
   - `tier`: `"auto"` / `"S"` / `"M"` / `"L"`
   - `profile`: `"balanced"` / `"economy"` / `"quality"`
   - `blocking_policy`: `"P0+P1"`（默认）/ `"P0"`
-  - `run_local_gate`: `True`（默认开启 Phase 3.5 本地确定性门禁；开启时 Work Agent 仅跑 `fast_verify_commands`，由 Phase 3.5 统一执行一次 `full_verify_commands` 避免重复编译测试）
+  - `run_local_gate`: `True`（默认开启 Phase 3.5 本地确定性门禁；开启时 Work Agent 仅跑 `fast_verify_commands`，由 Phase 3.5 统一执行全量校验避免重复编译测试）
+  - `local_gate_mode`: `"auto"`（默认分层/并行保活 TTL：同步跑 `fast_verify_commands`，额外耗时 `full_verify_commands` 超过宽限窗后与 Phase 4 Review 并行重叠，并在 `APPROVED` 前强制汇合或 VETO、`CHANGES_REQUESTED` 时自动取消在途进程）/ `"serial"`（严格同步串行跑完全量门禁再进 Review）
+  - `local_gate_parallel_grace_seconds`: `10.0`（`local_gate_mode="auto"` 下额外 `full_verify_commands` 同步等待宽限秒数，快失败/短超时仍在宽限窗内以 0 Review Token 直接打回，`0` 表示立即并行）
   - `local_gate_timeout_seconds`: `90`（单条本地门禁命令超时秒数，支持实时进度日志、超时防死锁以及 Work Agent 通过 `updated_full_verify_commands` 自愈修复挂起命令）
   - `inline_diff_max_bytes`: `45000`（默认 45KB，超限时优先内联生产代码 Diff，大体积单测按路径索引）
+  - `new_file_inline_max_chars`: `24000`（新增未跟踪文件防双重读阈值：`<= 24k` 标注 `COMPLETE` 完整内联并禁重读，`> 24k` 仅输出 0-Token 符号大纲索引，杜绝半截截断诱导整文件重读）
+  - `prod_func_context_max_chars`: `16000`（生产变更文件 0-Token 改动函数完整体预注入总预算，自动跳过已在 `-U6` 内完整展示的小函数，`<= 0` 关闭）
   - `force_dual_session_review`: `False`（默认按载荷 ≤35k / >35k、**生产补丁** `prod_patch_bytes > 45KB`、（总补丁 `patch_bytes > 120KB` 且 `prod_patch_bytes >= 15KB`）或非 `p2_fix_mode` 首轮 `prod_files >= 6 && prod_patch_bytes >= 20KB` 时自动拆双并行）
   - `auto_commit`: `True`（常规 `P0=P1=P2=0`、P2 续跑 `APPROVED` 或 `closeout_only=True` 时自动安全提交）
   - `auto_push`: `True`（`git commit` 成功后自动 `git push`，无 upstream 自动 `-u`）
@@ -106,6 +110,9 @@ description: >-
   - `standards_max_chars`: `18000`（Planner / Scout / Plan Critic / Standards Reviewer / Single-Session Reviewer 首轮的规范摘要字符预算；低优先级非编码业务/领域/岗位/提示词文档在任何预算下均禁止内联正文与长 TOC，仅输出单行路径索引；多高优先级文件共存时按配额保护防挤出核心规则）
   - `work_standards_max_chars`: `8000`（Work Agent R1 与 L 级 Parallel Worker 的规范摘要字符预算）
   - `recheck_standards_max_chars`: `4000`（`dual-session-parallel` 的 Spec Reviewer、`recheck-light` 与 `p2_fix_mode` 冷启动前缀的紧凑规范摘要字符预算；`spec_static_prefix` 与 `shared_static_prefix` 保持同标题文案，无超限时字节对齐）
+  - `target_range_context_lines`: `15`（Work R1 `target_ranges` 0-Token 锚点预注入上下扩展行数）
+  - `target_range_max_file_chars`: `14000`（Work R1 `target_ranges` 单文件预注入字符预算；生产文件优先，超出预算的锚点确定性输出至「未注入的目标锚点清单」）
+  - `target_range_max_total_chars`: `32000`（Work R1 `target_ranges` 总预注入字符预算）
 
 #### 通道 B（原生 `invoke_subagent` 或 `agy` CLI 桥接）
 - **原生 `invoke_subagent`**：按上表 Tier 选型，Work Agent 全程锁定单一 `(model, effort)` 并用 `send_message` 承接 Append-Only 增量修复；Reviewer 在 R1 独立隔离创建，R2+ 复用同一独立 Reviewer 会话（超过 270s（4.5 分钟）或上下文过重则新开干净 Checkpoint 会话）。

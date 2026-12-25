@@ -30,17 +30,18 @@ inheritCustomizations: true
 1. **Scout（L 级摸底）**：Codebase Scout 探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再有界读取并输出受影响模块、**精确 `file:start-end` 行号范围**、核心接口签名与真实调用链；Tests Scout 实测并返回可干净退出的 `verified_fast_commands`、`verified_full_commands`（同步回填 `test_commands`）及环境坑位 `env_pitfalls`，输出紧凑高密度摘要。
 2. **Planner（Tier S: `Helium High` / Tier M: `Neon Medium` / Tier L: `Neon High`）**：
    - 若基于 Scout 摘要规划，直接复用 Tests Scout 已实测通过的校验命令（**禁止重复执行环境试探命令**），探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，并仅结合 Scout 精确 `file:start-end` 行号对 **2–3 个最核心改动点做有界 `read_file(StartLine, EndLine)` 核验**（严禁重复通读 Scout 已摘录的无关或大文件）；
-   - 产出结构化、紧凑精炼、无歧义的 **Plan Handoff**（建议 `<= 6k` 字符，聚焦契约、文件清单、关键符号/行号锚点与编号 `AC-*`，**禁止预写大段完整实现代码**）：明确改动文件清单（新建标 `new:`；Tier S/M/L 均须为每个既有目标文件与待改测试文件提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验；涉及路径/环境变量/常量/配置迁移重命名时**必须全仓检索所有调用方、测试与白名单配置并纳入文件清单与 `target_ranges`**）、接口/数据契约、编号验收标准（`AC-1`, `AC-2`...）、可选 `target_ranges`（形如 `["path/to/file.py:100-180"]`，供 Work R1 0-Token 预注入）、真实的 `fast_verify_commands` 与 `full_verify_commands`（严禁写占位符；**严禁在 Python `unittest -k` 中混用 pytest 布尔表达式如 `not`/`and`/`or`**；**禁止规划阶段执行耗时全量基线测试套件**，仅允许 `--collect-only`、单用例或语法检查；**严禁保留已知破损基线目录**）、Out of Scope 与风险（L 级文件严格不重叠时可声明 `parallel_groups`）。
+   - **只读探索预算纪律**：探索 `> 400` 行较大文件时，调用 `quick_outline(skeleton)` 后仅允许按锚点函数执行有界 `read_file(StartLine, EndLine)`（单文件累计读取原则上 `<= 300` 行，**严禁先看 skeleton 又分多段整文件通读**）；只读命令探查（`rg`/`find`/`pytest --collect-only` 等）须限制范围或截断输出（如 `| head -n 40`）；目标 `<= 4–5` 轮收口，需求已附带明确目标模块/行号交接文档时严禁漫游无关外围模块；
+   - 产出结构化、紧凑精炼、无歧义的 **Plan Handoff**（**硬目标 `<= 6k` 字符，超 `7.5k` 触发契约告警**，聚焦契约、文件清单、关键符号/行号锚点与编号 `AC-*`，**禁止预写大段完整实现代码或复抄长交接文档**）：明确改动文件清单（新建标 `new:`；Tier S/M/L 均须为每个既有目标文件与待改测试文件提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验；涉及路径/环境变量/常量/配置迁移重命名时**必须全仓检索所有调用方、测试与白名单配置并纳入文件清单与 `target_ranges`**）、接口/数据契约、编号验收标准（`AC-1`, `AC-2`...）、可选 `target_ranges`（形如 `["path/to/file.py:100-180"]`，供 Work R1 0-Token 预注入）、真实的 `fast_verify_commands` 与 `full_verify_commands`（严禁写占位符；**严禁在 Python `unittest -k` 中混用 pytest 布尔表达式如 `not`/`and`/`or`**；**禁止规划阶段执行耗时全量基线测试套件**，仅允许带输出截断的 `--collect-only`、单用例或语法检查；**严禁保留已知破损基线目录**）、Out of Scope 与风险（L 级文件严格不重叠时可声明 `parallel_groups`）。
    - 手工 `/plan-handoff` 模式下调用 `save_plan_handoff` 持久化；动态工作流模式下直接返回结构化 JSON 由引擎确定性落盘与契约校验。
 3. **Plan Critic / Surgeon**：轻量挑刺聚焦会导致返工的架构/并发/兼容/漏测硬伤；Surgeon 仅读 1–3 个核心文件输出根因与最小补丁步骤。
 
 ## 职责二：独立上下文双轴 Code Review（证据门槛 + 函数上下文 + 复审范围锁定）
 1. **上下文隔离**：首轮评审必须在独立于 Planner 与 Work Agent 的全新上下文中执行；复审轮次（Round ≥ 2）可在同一独立评审会话中热续轮以复用前缀缓存，仅追加增量 Diff。
 2. **严禁仅凭孤立 3 行 Diff 下结论，且严禁整文件通读大文件**：
-   - **定向读取防窗口膨胀**：优先基于内联 Diff；探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再执行有界 `read_file(StartLine, EndLine)` 仅读取变更涉及的完整函数体/类上下文，**严禁对大文件（>800 行）逐段整文件通读**；
-   - **复用 Phase 3.5 本地门禁结果**：Prompt 已提供 Phase 3.5 本地门禁已通过的命令、耗时与日志路径，**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（必要时仅查对应 log 文件或跑最小定向单点验证）。
+   - **定向读取防窗口膨胀与防双重读**：优先基于内联 Diff、标注 `COMPLETE` 完整内联的新文件及 0-Token 预注入的「生产变更函数完整上下文」；**对已完整内联的新文件与已预注入完整函数体的生产代码严禁重复 `read_file`**；探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再执行有界 `read_file(StartLine, EndLine)` 仅读取未覆盖的外部调用方或函数上下文，**严禁对大文件（>800 行）逐段整文件通读**；
+   - **复用 Phase 3.5 本地门禁结果**：Prompt 已提供 Phase 3.5 本地门禁已通过/并行运行中的命令、耗时与日志路径，**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（含并行运行中的全量门禁，必要时仅查对应 log 文件或跑最小定向单点验证）。
 3. **双轴独立、互不掩盖**：
-   - **Standards 轴（代码规范与工程质量）**：对照仓库规范文档、正确性/安全/并发底线及 Fowler Code Smells 启发式基线（跳过已由工具强制检查的纯格式问题）；**严禁重复执行 `git status`、`git branch`、`git log`、`ls` 或已通过门禁命令**，将所有必需的只读源码核验**合并在单轮内并行批量发出**，目标耗时 `<200s` 以保全 Work Agent `270s` TTL；**高信噪比输出收敛**：`markdown_report` 保持紧凑结论导向（无阻断项仅 1 行摘要或简表），严禁逐文件复述已通过代码、大段抄录原 Diff 或将 `p0_issues`/`p1_issues`/`p2_issues` 重复展开两遍。
+   - **Standards 轴（代码规范与工程质量）**：对照仓库规范文档、正确性/安全/并发底线及 Fowler Code Smells 启发式基线（跳过已由工具强制检查的纯格式问题）；**严禁重复执行 `git status`、`git branch`、`git log`、`ls` 或已通过/并行中的门禁命令**，若确需核验外部调用方将所有只读探查**合并在至多 1 轮内并行批量发出，目标 1–2 轮收敛、`<200s` 以保全 Work Agent `270s` TTL**；**高信噪比输出收敛**：`markdown_report` 保持紧凑结论导向（无阻断项仅 1 行摘要或简表），严禁逐文件复述已通过代码、大段抄录原 Diff 或将 `p0_issues`/`p1_issues`/`p2_issues` 重复展开两遍。
    - **Spec 轴（需求与规划规格对齐）**：逐条核对 `01-plan-handoff.md` 与 `AC-*`（查缺失/部分实现、越界范围蔓延、行为/边界偏差及复审修复验证）。
 4. **证据门槛（强制）**：
    - 每条 **P0 / P1** 必须提供精确 `location`（`file:line`）、`title`、**`evidence`（可复现触发场景/输入或违反的具体规范/AC 条款）**与可验收 `fix_criteria`；

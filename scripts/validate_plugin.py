@@ -4471,7 +4471,8 @@ def run_workflow_v215_p0_p1_optimizations_tests() -> None:
         "_classify_standards_priority", "_extract_routed_markdown_paths",
         "_extract_markdown_toc_after", "_collect_standards_excerpt",
         "_extract_prod_patch_text", "_compute_prod_incremental_bytes",
-        "_normalize_verify_cmd_sig", "_check_invalid_unittest_k_expr", "_validate_plan_contract",
+        "_normalize_verify_cmd_sig", "_check_invalid_unittest_k_expr",
+        "PLAN_MAX_RECOMMENDED_CHARS", "_validate_plan_contract",
         "_strip_issue_axis_prefix", "_extract_issue_axes", "_normalize_issue_path",
         "_parse_issue_location", "_extract_issue_tokens", "_can_cross_axis_merge",
         "_merge_cross_axis_items", "_normalize_issue_desc_no_loc",
@@ -6732,6 +6733,623 @@ def run_workflow_v220_planner_r1_preinject_and_standards_budget_tests() -> None:
             assert tok in txt, (rel_doc, tok)
 
 
+def run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests() -> None:
+    """Scenario 23: Verify #1 tiered/parallel local gate (TTL overlap, async PASS, async VETO self-heal & code re-review,
+    cancel on CHANGES_REQUESTED, serial mode), #3 target_ranges 14k/32k/±15L + prod-first + omitted manifest,
+    #2 new-file anti-double-read (COMPLETE vs INDEX ONLY) + prod enclosing function context, and
+    #4 Planner exploration/length contract & compact cold/P2 plan summary."""
+    import os
+    import time
+
+    wf_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = wf_path.read_text(encoding="utf-8")
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_v221_s23", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    ns: dict[str, Any] = {"WORKSPACES": [], "ARGS": {}, "phase": lambda *_a, **_kw: None, "log": lambda *_a, **_kw: None}
+    exec(compile(prefix_src, str(wf_path), "exec"), ns)
+
+    # 23a (#3): target_ranges defaults (15/14k/32k), prod-first ordering, omitted-ranges manifest & context_policy parity
+    extract_fn = ns["_extract_target_range_excerpts"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "tests").mkdir()
+        # 260-line production file with 5 distinct regions totaling ~11.5KB (> old 6k limit, < new 14k limit)
+        prod_lines = [f"prod_var_{i:03d} = {'P' * 24}  # line {i}" for i in range(1, 261)]
+        (ws / "core.py").write_text("\n".join(prod_lines) + "\n", encoding="utf-8")
+        test_lines = [f"test_var_{i:03d} = {'T' * 36}  # line {i}" for i in range(1, 101)]
+        (ws / "tests" / "test_core.py").write_text("\n".join(test_lines) + "\n", encoding="utf-8")
+
+        # Default 14k/32k/±15L captures ALL 5 prod regions + test region without dropping bottom anchors
+        ex_default = extract_fn(ws, [
+            "tests/test_core.py:20-30",
+            "core.py:10-20",
+            "core.py:70-85",
+            "core.py:130-145",
+            "core.py:190-205",
+            "core.py:240-250",
+        ])
+        assert "### `core.py` (L1-L35)" in ex_default, ex_default
+        assert "### `core.py` (L225-L260)" in ex_default, "Bottom core.py anchor must NOT be silently dropped under 14k/32k"
+        assert ex_default.index("### `core.py`") < ex_default.index("### `tests/test_core.py`"), "Prod files must render before test files"
+        assert "未注入的目标锚点清单" not in ex_default
+
+        # Tight cap triggers omitted-ranges manifest listing exact skipped prod & test ranges
+        ex_tight = extract_fn(
+            ws,
+            ["tests/test_core.py:10-30", "core.py:10-30", "core.py:100-130", "core.py:200-230"],
+            context_lines=0,
+            max_file_chars=1200,
+            max_total_chars=1200,
+        )
+        assert "### 未注入的目标锚点清单" in ex_tight, ex_tight
+        assert "`core.py:L100-L130`" in ex_tight and "`core.py:L200-L230`" in ex_tight, ex_tight
+        assert "`tests/test_core.py:L10-L30`" in ex_tight, ex_tight
+
+        # Single-range partial truncation MUST also record the omitted tail in the manifest (P1-4 fix)
+        ex_single_part = extract_fn(ws, ["core.py:1-100"], context_lines=0, max_file_chars=600, max_total_chars=5000)
+        assert "truncated; `core.py`" in ex_single_part, ex_single_part
+        assert "### 未注入的目标锚点清单" in ex_single_part, ex_single_part
+        assert re.search(r"`core\.py:L\d+-L100`", ex_single_part), ex_single_part
+
+        # MCP context_policy defaults parity
+        init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "check s23 context_policy"})
+        cp = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))["context_policy"]
+        assert cp["target_range_context_lines"] == 15 and cp["target_range_max_file_chars"] == 14000 and cp["target_range_max_total_chars"] == 32000, cp
+        assert cp["new_file_inline_max_chars"] == 24000 and cp["prod_func_context_max_chars"] == 16000, cp
+        assert cp["local_gate_mode"] == "auto" and cp["local_gate_parallel_grace_seconds"] == 10.0, cp
+
+    # 23b (#2): New untracked file COMPLETE vs INDEX ONLY + production enclosing function context (skip tiny already-visible funcs)
+    capture_fn = ns["_capture_task_diff_bundle"]
+    func_ctx_fn = ns["_extract_modified_function_context"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "tests").mkdir()
+        # Production module: one tiny 4-line helper (fully visible in -U6) + one 45-line method inside a class
+        orig_prod = (
+            "def tiny_helper(x: int) -> int:\n"
+            "    return x + 1\n\n\n"
+            "class Worker:\n"
+            "    def untouched_header(self) -> int:\n"
+            "        return 0\n\n"
+            "    def process_order(self, order_id: str) -> str:\n"
+            "        marker_top = 'PROC_TOP_ANCHOR'\n"
+            + "".join(f"        step_{i:02d} = {i}\n" for i in range(1, 36))
+            + "        result = f'{order_id}:{marker_top}'\n"
+            + "        return result\n"
+        )
+        (ws / "service.py").write_text(orig_prod, encoding="utf-8")
+        (ws / "tests" / "test_service.py").write_text("def test_old():\n    assert True\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init s23"], cwd=ws, check=True)
+
+        # Modify tiny_helper AND the bottom of process_order (far from marker_top beyond -U6), plus test file
+        mod_prod = orig_prod.replace("return x + 1", "return x + 2").replace(
+            "return result", "return result.upper()"
+        )
+        (ws / "service.py").write_text(mod_prod, encoding="utf-8")
+        (ws / "tests" / "test_service.py").write_text(
+            "def test_old():\n" + "".join(f"    v{i} = {i}\n" for i in range(30)) + "    assert 1 == 1\n",
+            encoding="utf-8",
+        )
+        # New 16KB test file (> old 12KB limit, <= new 24KB limit -> COMPLETE, zero truncation!)
+        med_new = "def test_medium_suite():\n" + "".join(f"    assert {i} == {i}  # padding_med_line\n" for i in range(420))
+        assert 13000 < len(med_new) < 23000
+        (ws / "tests" / "test_medium_new.py").write_text(med_new, encoding="utf-8")
+        # New 28KB file (> 24KB limit -> INDEX ONLY with AST outline, no 12KB half-truncated body)
+        big_new = (
+            "class HugeFixture:\n"
+            "    def build_case(self):\n"
+            + "".join(f"        val_{i} = '{'Z' * 40}'\n" for i in range(520))
+            + "        return 'END_HUGE'\n"
+        )
+        assert len(big_new) > 25000
+        (ws / "tests" / "test_huge_new.py").write_text(big_new, encoding="utf-8")
+
+        bundle = capture_fn(ws, [], new_file_inline_max_chars=24000)
+        med_entry = next(e for e in bundle["file_patches"] if e["path"] == "tests/test_medium_new.py")
+        big_entry = next(e for e in bundle["file_patches"] if e["path"] == "tests/test_huge_new.py")
+        assert med_entry["complete_inlined"] is True and "COMPLETE —" in med_entry["prompt_text"]
+        assert "truncated" not in med_entry["prompt_text"] and "assert 419 == 419" in med_entry["prompt_text"]
+        assert big_entry["complete_inlined"] is False and "INDEX ONLY —" in big_entry["prompt_text"]
+        assert "class `HugeFixture`" in big_entry["prompt_text"] and "def `HugeFixture.build_case`" in big_entry["prompt_text"]
+        assert "val_200" not in big_entry["prompt_text"], "Large new file prompt_text must not inline half-truncated body"
+        assert "END_HUGE" in bundle["full_patch"], "Disk full_patch should preserve large untracked file for secret scan"
+
+        func_ctx = func_ctx_fn(ws, bundle)
+        assert "### `service.py`" in func_ctx
+        assert "PROC_TOP_ANCHOR" in func_ctx and "return result.upper()" in func_ctx, "Enclosing method top+bottom must be present"
+        assert "def untouched_header" not in func_ctx, "Must extract enclosing method, not whole class"
+        assert "def tiny_helper" not in func_ctx, "Tiny function already visible inside -U6 must be skipped"
+        assert "test_service.py" not in func_ctx, "Test files must not be injected into prod function context"
+
+    # 23c (#4): Plan length contract warning (>7500 chars) + compact cold/P2 plan summary + Planner prompt rules
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'hi'\n", encoding="utf-8")
+        long_plan = "# Plan\n- AC-1: keep concise\n- AC-2: update greet\n" + ("详细背景说明" * 1300)
+        assert len(long_plan) > 7500
+        wc = ns["_validate_plan_contract"](ws, long_plan, ["app.py"], ["python3 -m py_compile app.py"], ["python3 -m py_compile app.py"], [])
+        mc = mcp_mod.validate_plan_contract(ws, long_plan, planned_files=["app.py"], fast_verify_commands=["python3 -m py_compile app.py"], full_verify_commands=["python3 -m py_compile app.py"])
+        assert wc["plan_chars"] == len(long_plan) and mc["plan_chars"] == len(long_plan)
+        assert not wc["contract_ok"] and any("exceeds recommended budget (7500 chars)" in w for w in wc["warnings"]), wc
+        assert not mc["contract_ok"] and any("exceeds recommended budget (7500 chars)" in w for w in mc["warnings"]), mc
+
+        short_plan = "# Plan\n- AC-1: ok\n"
+        wc_ok = ns["_validate_plan_contract"](ws, short_plan, ["app.py"], ["python3 -m py_compile app.py"], ["python3 -m py_compile app.py"], [])
+        assert wc_ok["contract_ok"] is True and wc_ok["plan_chars"] == len(short_plan)
+
+        compacted = ns["_build_compact_plan_summary"](long_plan, ".handoff/t/01-plan-handoff.md", max_chars=3500)
+        assert "AC-1" in compacted and "AC-2" in compacted and len(compacted) <= 3600
+
+    # 23d (#1): Tiered / Parallel Local Gate E2E (all 4 paths + serial fallback)
+    def _setup_s23_gate_repo(ws: Path, tid: str, fast_cmd: str, full_cmd: str, plan_body: str = "# Plan\n- AC-1: ok\n") -> Path:
+        _init_temp_git_repo(ws)
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "s23 gate test",
+                "requirement": "test parallel local gate",
+                "tier": "M",
+                "profile": "balanced",
+                "status": "READY_FOR_IMPL",
+                "plan_contract": {
+                    "ac_ids": ["AC-1"],
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": [fast_cmd],
+                    "full_verify_commands": [full_cmd],
+                    "parallel_groups": [],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        (tdir / "01-plan-handoff.md").write_text(plan_body, encoding="utf-8")
+        return tdir
+
+    # Path 1: Parallel overlap + async PASS (Review starts BEFORE full_verify finishes, state stays APPROVED & P2 closeout_only works!)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261225-s23-parallel-pass"
+        marker = ws / "full_done.flag"
+        full_cmd = f"python3 -c 'import pathlib, time; time.sleep(0.8); pathlib.Path({json.dumps(str(marker))}).write_text(\"ok\")'"
+        tdir = _setup_s23_gate_repo(ws, tid, "python3 -c 'print(\"fast ok\")'", full_cmd)
+        rev_saw_before_full = []
+        rev_prompts = []
+
+        class OverlapPassAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'overlap'\n", encoding="utf-8")
+                        return {
+                            "round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1",
+                            "suggested_commit": {"commit_type": "feat", "scope": "greet", "subject": "更新问候语", "body": "- 调整返回文本"},
+                        }
+                    rev_prompts.append(prompt)
+                    rev_saw_before_full.append(not marker.exists())
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["app.py:2 — 可选润色"], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_p1 = _exec_workflow(
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "local_gate_mode": "auto",
+                "local_gate_parallel_grace_seconds": 0.1,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            OverlapPassAgent,
+        )
+        assert rev_saw_before_full == [True], "Reviewer must start BEFORE slow full_verify completes!"
+        assert marker.exists(), "Workflow must await parallel full_verify before declaring APPROVED!"
+        assert any("FAST_PASS ->" in l and "overlapping 1 full_verify cmd(s) with Phase 4 Review" in l for l in logs_p1), logs_p1
+        assert any("[Local Gate R1 Async] PASS" in l for l in logs_p1), logs_p1
+        assert any("并行运行中的全量门禁命令" in p for p in rev_prompts)
+        assert any("verdict=APPROVED" in l for l in logs_p1), logs_p1
+        st_p1 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_p1["status"] == "APPROVED", f"P0 guard: parallel full-gate PASS must preserve APPROVED status, got {st_p1['status']!r}"
+        # Verify downstream closeout_only=True succeeds on APPROVED state (not blocked by READY_FOR_REVIEW!)
+        _, logs_co = _exec_workflow(
+            {"task_id": tid, "closeout_only": True, "auto_commit": True, "auto_push": False, "auto_cleanup": False},
+            ws,
+            OverlapPassAgent,
+        )
+        assert any("CLOSEOUT_RESULT: status=COMPLETED, committed=True" in l for l in logs_co), logs_co
+
+    # Path 1b (P1-1): _ParallelFullGateTask kills orphan grandchild holding pipe on timeout & handles non-UTF-8 stdout
+    gate_cls = ns["_ParallelFullGateTask"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tdir = ws / ".handoff" / "t-proc"
+        tdir.mkdir(parents=True)
+        # Non-UTF-8 bytes must not raise UnicodeDecodeError
+        non_utf8_task = gate_cls(
+            ws, tdir, 1, 1,
+            ["python3 -c 'import sys; sys.stdout.buffer.write(b\"\\xff\\xfeRAW_BYTES_OK\\n\")'"],
+            cmd_timeout=5,
+        )
+        non_utf8_task.start()
+        res_nu = non_utf8_task.wait_sync(5.0)
+        assert res_nu and res_nu["passed"] is True, res_nu
+
+        # Grandchild holding stdout pipe after parent shell exits -> must be killed via pgid on timeout
+        if os.name == "posix":
+            pid_file = ws / "grandchild.pid"
+            orphan_cmd = (
+                f"python3 -c 'import os, pathlib, time; "
+                f"pathlib.Path({json.dumps(str(pid_file))}).write_text(str(os.getpid())); "
+                f"time.sleep(30)' &"
+            )
+            orphan_task = gate_cls(ws, tdir, 1, 2, [orphan_cmd], cmd_timeout=1)
+            orphan_task.start()
+            t_orph = time.monotonic()
+            res_orph = orphan_task.wait_sync(6.0)
+            assert res_orph is not None and not res_orph["passed"] and len(res_orph["timed_out_commands"]) == 1, res_orph
+            assert time.monotonic() - t_orph < 5.0
+            if pid_file.exists():
+                gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                alive = True
+                for _ in range(10):
+                    try:
+                        os.kill(gc_pid, 0)
+                        time.sleep(0.05)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                assert not alive, f"Grandchild pid {gc_pid} leaked after _ParallelFullGateTask timeout!"
+
+    # Path 2: Async full_verify VETO APPROVED -> Work Agent self-heals command (no code diff) -> 0 extra Review & preserves suggested_commit!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261225-s23-veto-selfheal"
+        bad_full = "python3 -c 'import sys, time; time.sleep(0.5); print(\"FULL_FAIL_EVIDENCE\"); sys.exit(1)'"
+        good_full = "python3 -c 'print(\"FULL_HEALED_OK\")'"
+        tdir = _setup_s23_gate_repo(ws, tid, "python3 -c 'print(\"fast ok\")'", bad_full)
+        w_cnt = [0]
+        r_cnt = [0]
+
+        class VetoHealAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        w_cnt[0] += 1
+                        if w_cnt[0] == 1:
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'v2'\n", encoding="utf-8")
+                            return {
+                                "round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1",
+                                "suggested_commit": {"commit_type": "fix", "scope": "greet", "subject": "修复问候语返回", "body": ""},
+                            }
+                        assert "FULL_FAIL_EVIDENCE" in prompt
+                        return {
+                            "round": 1,
+                            "tests_passed": True,
+                            "impl_markdown": "healed full cmd",
+                            "summary": "healed",
+                            "updated_full_verify_commands": [good_full],
+                        }
+                    r_cnt[0] += 1
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_p2 = _exec_workflow(
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "local_gate_mode": "auto",
+                "local_gate_parallel_grace_seconds": 0.1,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            VetoHealAgent,
+        )
+        assert any("[Local Gate R1 Async] VETO APPROVED" in l for l in logs_p2), logs_p2
+        assert any("VETO RESOLVED (no code diff change; full_verify PASS) -> APPROVED" in l for l in logs_p2), logs_p2
+        assert w_cnt[0] == 2 and r_cnt[0] == 1, f"Expected 0 extra Review when code diff unchanged: w={w_cnt[0]}, r={r_cnt[0]}"
+        st_p2 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_p2["status"] == "APPROVED" and st_p2["last_impl"]["suggested_commit"]["subject"] == "修复问候语返回", st_p2["last_impl"]
+
+    # Path 3: Async full_verify VETO APPROVED -> Work Agent modifies code -> writes r2 handoff (keeps r1!) & triggers R2 re-review with VETO note!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261225-s23-veto-codefix"
+        full_chk = "python3 -c 'import app, sys, time; time.sleep(0.4); sys.exit(0 if app.greet() == \"fixed_for_full\" else 1)'"
+        tdir = _setup_s23_gate_repo(ws, tid, "python3 -c 'print(\"fast ok\")'", full_chk)
+        w_cnt = [0]
+        r_prompts_p3: list[str] = []
+
+        class VetoCodeFixAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        w_cnt[0] += 1
+                        if w_cnt[0] == 1:
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'not_yet'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "ORIGINAL_R1_HANDOFF_BODY", "summary": "r1"}
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'fixed_for_full'\n", encoding="utf-8")
+                        return {"round": 2, "tests_passed": True, "impl_markdown": "POST_VETO_R2_HANDOFF_BODY", "summary": "fixed code"}
+                    r_prompts_p3.append(prompt)
+                    if len(r_prompts_p3) == 1:
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                return _turn()
+
+        _, logs_p3 = _exec_workflow(
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "local_gate_mode": "auto",
+                "local_gate_parallel_grace_seconds": 0.1,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            VetoCodeFixAgent,
+        )
+        assert any("[Local Gate R1 Async] VETO APPROVED" in l for l in logs_p3), logs_p3
+        assert any("VETO fixed with code diff -> continuing to Round 2 incremental re-review" in l for l in logs_p3), logs_p3
+        assert len(r_prompts_p3) >= 2, f"Code fix after veto must trigger R2 re-review, got {len(r_prompts_p3)}"
+        assert any("APPROVED with 0 blocking issues at Round 2" in l for l in logs_p3), logs_p3
+        assert "ORIGINAL_R1_HANDOFF_BODY" in (tdir / "02-impl-handoff-r1.md").read_text(encoding="utf-8")
+        assert (tdir / "02-impl-handoff-r2.md").exists() and "POST_VETO_R2_HANDOFF_BODY" in (tdir / "02-impl-handoff-r2.md").read_text(encoding="utf-8")
+        assert any("并行全量门禁 VETO 失败后" in p for p in r_prompts_p3[1:]), "R2 Reviewer should receive VETO recheck context"
+
+    # Path 3b (P1-3): CHANGES_REQUESTED folds already-failed parallel full_verify -> Phase 5 allows adopting updated_full_verify_commands!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261225-s23-folded-selfheal"
+        bad_full_f = "python3 -c 'import sys, time; time.sleep(0.25); print(\"FOLDED_FULL_ERR\"); sys.exit(1)'"
+        good_full_f = "python3 -c 'print(\"FOLDED_HEALED_OK\")'"
+        tdir = _setup_s23_gate_repo(ws, tid, "python3 -c 'print(\"fast ok\")'", bad_full_f)
+        w_prompts_f: list[str] = []
+        r_cnt_f = [0]
+
+        class FoldedSelfHealAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        w_prompts_f.append(prompt)
+                        if len(w_prompts_f) == 1:
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'r1'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1"}
+                        assert "FOLDED_FULL_ERR" in prompt
+                        assert "常规修复回合无需返回" not in prompt
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'r2_fixed'\n", encoding="utf-8")
+                        return {
+                            "round": 2, "tests_passed": True, "impl_markdown": "r2", "summary": "r2",
+                            "updated_full_verify_commands": [good_full_f],
+                        }
+                    r_cnt_f[0] += 1
+                    if r_cnt_f[0] == 1:
+                        # Sleep slightly longer than bad_full_f (0.25s) so full_verify finishes before Review returns!
+                        await asyncio.sleep(0.45)
+                        return {
+                            "standards": {
+                                "axis": "standards", "passed": False, "p0_issues": [],
+                                "p1_issues": [{"location": "app.py:1", "title": "p1", "evidence": "ev", "fix_criteria": "fc"}],
+                                "p2_issues": [], "markdown_report": "r1", "summary": "r1",
+                            },
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                return _turn()
+
+        _, logs_fold = _exec_workflow(
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "local_gate_mode": "auto",
+                "local_gate_parallel_grace_seconds": 0.05,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            FoldedSelfHealAgent,
+        )
+        assert any("FAIL detected during Review -> folding into Phase 5 Fix" in l for l in logs_fold), logs_fold
+        assert any("[Local Gate R2] adopted 1 updated full_verify_commands from Work Agent" in l for l in logs_fold), logs_fold
+        assert any("APPROVED with 0 blocking issues at Round 2" in l for l in logs_fold), logs_fold
+
+    # Path 3c: Final-round VETO code fix cannot silently approve -> ESCALATED
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261225-s23-veto-escalate"
+        full_e = "python3 -c 'import app, sys, time; time.sleep(0.35); sys.exit(0 if app.greet() == \"changed_late\" else 1)'"
+        tdir = _setup_s23_gate_repo(ws, tid, "python3 -c 'print(\"fast ok\")'", full_e)
+        w_e = [0]
+
+        class EscalateVetoAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        w_e[0] += 1
+                        (ws / "app.py").write_text(f"def greet() -> str:\n    return {'not_ok' if w_e[0] == 1 else 'changed_late'!r}\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_esc = _exec_workflow(
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "max_rounds": 1,
+                "local_gate_mode": "auto",
+                "local_gate_parallel_grace_seconds": 0.05,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            EscalateVetoAgent,
+        )
+        st_esc = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_esc["status"] == "ESCALATED" and any("vetoed by parallel full_verify" in l for l in logs_esc), (st_esc["status"], logs_esc)
+
+    # Path 4: Cancel slow in-flight full_verify on CHANGES_REQUESTED (fast bounce!) + compact cold reboot plan + serial mode
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261225-s23-cancel-and-compact"
+        long_plan = "# Plan\n- AC-1: update greet\n" + ("补充说明" * 1200)
+        # Round 1: slow 15s full_verify while R1 returns CHANGES_REQUESTED -> MUST cancel quickly (<3s)!
+        # Round 2: Work Agent updates flag file so full_verify finishes fast!
+        flag_fast = ws / "r2_fast.flag"
+        slow_then_fast = (
+            f"python3 -c 'import pathlib, time; "
+            f"time.sleep(0.05 if pathlib.Path({json.dumps(str(flag_fast))}).exists() else 15.0)'"
+        )
+        tdir = _setup_s23_gate_repo(ws, tid, "python3 -c 'print(\"fast ok\")'", slow_then_fast, plan_body=long_plan)
+        w_prompts: list[str] = []
+        r_turns = [0]
+
+        class CancelAndCompactAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        w_prompts.append(prompt)
+                        if len(w_prompts) == 1:
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'r1'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1"}
+                        flag_fast.write_text("1", encoding="utf-8")
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'r2'\n", encoding="utf-8")
+                        return {"round": 2, "tests_passed": True, "impl_markdown": "r2", "summary": "r2"}
+                    r_turns[0] += 1
+                    if r_turns[0] == 1:
+                        return {
+                            "standards": {
+                                "axis": "standards", "passed": False, "p0_issues": [],
+                                "p1_issues": [{"location": "app.py:1", "title": "fix", "evidence": "ev", "fix_criteria": "fc"}],
+                                "p2_issues": [], "markdown_report": "r1", "summary": "r1",
+                            },
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+                return _turn()
+
+        t0 = time.monotonic()
+        _, logs_p4 = _exec_workflow(
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "cache_ttl_seconds": 0,  # Force cold reboot on R2 to verify compact plan summary!
+                "local_gate_mode": "auto",
+                "local_gate_parallel_grace_seconds": 0.1,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            CancelAndCompactAgent,
+        )
+        elapsed_p4 = time.monotonic() - t0
+        assert elapsed_p4 < 6.0, f"In-flight 15s full_verify should have been cancelled quickly, took {elapsed_p4:.2f}s"
+        assert any("cancelling in-flight full_verify" in l for l in logs_p4), logs_p4
+        assert len(w_prompts) == 2 and "技术规划摘要" in w_prompts[1] and "完整规划较长，已精简为 AC 摘要" in w_prompts[1]
+
+    # Path 4b: local_gate_mode="serial" waits for full_verify BEFORE Reviewer starts
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        tid = "20261225-s23-serial"
+        marker_s = ws / "serial_done.flag"
+        full_s = f"python3 -c 'import pathlib, time; time.sleep(0.35); pathlib.Path({json.dumps(str(marker_s))}).write_text(\"ok\")'"
+        _setup_s23_gate_repo(ws, tid, "python3 -c 'print(\"fast ok\")'", full_s)
+        saw_done_in_rev = []
+
+        class SerialAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'serial'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1"}
+                    saw_done_in_rev.append(marker_s.exists())
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_ser = _exec_workflow(
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "local_gate_mode": "serial",
+                "local_gate_parallel_grace_seconds": 0.05,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            SerialAgent,
+        )
+        assert saw_done_in_rev == [True], "Serial mode must finish full_verify BEFORE Reviewer starts"
+        assert not any("FAST_PASS ->" in l for l in logs_ser), logs_ser
+
+    # 23e: Planner prompt + Docs parity
+    for tok in ("只读探索预算纪律", "> 400", "<= 300", "head -n 40", "7,500"):
+        assert tok in wf_src, tok
+    for rel_doc, tokens in (
+        ("rules/handoff-protocol.md", ("local_gate_mode", "local_gate_parallel_grace_seconds", "new_file_inline_max_chars", "prod_func_context_max_chars", "target_range_max_file_chars", "未注入的目标锚点清单")),
+        ("skills/agy-pdd/SKILL.md", ("local_gate_mode", "local_gate_parallel_grace_seconds", "new_file_inline_max_chars", "prod_func_context_max_chars", "target_range_context_lines", "target_range_max_total_chars")),
+        ("skills/plan-handoff/SKILL.md", ("只读探索预算纪律", "> 400", "head -n 40", "7.5k")),
+        ("skills/impl-handoff/SKILL.md", ("14k", "32k", "未注入的目标锚点清单")),
+        ("skills/review-handoff/SKILL.md", ("COMPLETE", "24k", "生产变更函数完整上下文")),
+        ("agents/planner-reviewer.md", ("只读探索预算纪律", "COMPLETE", "生产变更函数完整上下文")),
+        ("agents/code-implementer.md", ("未注入的目标锚点清单",)),
+    ):
+        txt = (PLUGIN_ROOT / rel_doc).read_text(encoding="utf-8")
+        for tok in tokens:
+            assert tok in txt, (rel_doc, tok)
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -6803,6 +7421,9 @@ def main() -> None:
 
     run_workflow_v220_planner_r1_preinject_and_standards_budget_tests()
     print("22. Workflow E2E (Planner slimming, target_ranges R1 0-token pre-injection, non-coding doc folding & role-tiered standards budgets): PASS")
+
+    run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests()
+    print("23. Workflow E2E (#1 tiered/parallel local gate TTL protection, #3 target_ranges 14k/32k & omitted manifest, #2 new-file anti-double-read & prod function context, #4 Planner exploration/length & compact plan summary): PASS")
 
 
 if __name__ == "__main__":

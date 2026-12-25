@@ -37,6 +37,8 @@ Cache-First, Tier-Routed, Context-Budgeted Architecture:
 # Built-ins injected by Antigravity's Dynamic Workflows runtime:
 #   phase(name), log(*args), agent(...), parallel(...), tokens_used(...), args, WORKSPACES
 
+import ast
+import asyncio
 import datetime as dt
 import difflib
 import json
@@ -44,7 +46,9 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -1260,7 +1264,262 @@ def _split_unified_diff_by_file(diff_text: str, kind_label: str) -> list[dict]:
     return sections
 
 
-def _capture_task_diff_bundle(ws: Path, initial_dirty: list[str]) -> dict:
+def _summarize_large_new_file_outline(rel: str, text: str, max_symbols: int = 40, max_chars: int = 1800) -> str:
+    """0-Token compact structural outline for large untracked files (> new_file_inline_max_chars)."""
+    lines = text.splitlines()
+    items: list[str] = []
+    if rel.lower().endswith(".py"):
+        try:
+            tree = ast.parse(text, filename=rel)
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+                    items.append(f"- L{node.lineno}-L{end_ln} class `{node.name}`")
+                    for sub in node.body:
+                        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            s_end = getattr(sub, "end_lineno", sub.lineno) or sub.lineno
+                            kind = "async def" if isinstance(sub, ast.AsyncFunctionDef) else "def"
+                            items.append(f"  - L{sub.lineno}-L{s_end} {kind} `{node.name}.{sub.name}`")
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+                    kind = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                    items.append(f"- L{node.lineno}-L{end_ln} {kind} `{node.name}`")
+        except SyntaxError:
+            items = []
+    if not items:
+        decl_re = re.compile(
+            r"^\s*(?:export\s+)?(?:default\s+)?(?:public|private|protected|internal|static|async|override|final|abstract|\s)*"
+            r"(?:class|interface|type|enum|struct|trait|function|func|fn|def|async\s+def)\s+([A-Za-z_][A-Za-z0-9_]*)"
+        )
+        for idx, line in enumerate(lines, start=1):
+            m = decl_re.match(line)
+            if m:
+                items.append(f"- L{idx} `{line.strip()[:100]}`")
+    if not items:
+        preview = "\n".join(f"{ln:4d} | {lines[ln - 1]}" for ln in range(1, min(len(lines), 16) + 1))
+        return f"（未解析到顶层符号，首 {min(len(lines), 16)} 行预览）\n```text\n{preview}\n```"
+    kept = items[:max_symbols]
+    if len(items) > max_symbols:
+        kept.append(f"- ... (+{len(items) - max_symbols} more symbols)")
+    out = "\n".join(kept)
+    if len(out) > max_chars:
+        out = out[:max_chars] + "\n- ... [outline truncated]"
+    return out
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,(\d+))?\s+@@")
+_GENERIC_FUNC_HEADER_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:public|private|protected|internal|static|async|override|final|abstract|virtual|inline|\s)*"
+    r"(?:(?:function|func|fn|def)\s+[A-Za-z_][A-Za-z0-9_]*|(?:[A-Za-z_][A-Za-z0-9_<>,\[\]\s\.\*?]*\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\([^;]*\)\s*(?:->\s*[^\s{]+)?\s*\{)"
+)
+
+
+def _extract_modified_function_context(
+    ws: Path,
+    diff_bundle: dict,
+    max_file_chars: int = 6000,
+    max_total_chars: int = 16000,
+    max_func_lines: int = 140,
+) -> str:
+    """0-Token enclosing function/method body extraction for modified production files beyond -U6 visibility."""
+    if max_total_chars <= 0 or max_file_chars <= 0:
+        return ""
+    ws_root = ws.resolve()
+    entries = list((diff_bundle or {}).get("file_patches") or [])
+    if not entries:
+        return ""
+
+    touched_by_file: dict[str, set[int]] = {}
+    visible_by_file: dict[str, list[tuple[int, int]]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("kind") not in ("Staged Diff (-U6)", "Unstaged Diff (-U6)"):
+            continue
+        rel = str(entry.get("path") or "").strip().replace("\\", "/")
+        if not rel or not _is_prod_code_path(rel) or _is_secret_file_path(rel):
+            continue
+        diff_text = str(entry.get("text") or "")
+        if not diff_text:
+            continue
+        cur_new = 0
+        in_hunk = False
+        for line in diff_text.splitlines():
+            hm = _HUNK_HEADER_RE.match(line)
+            if hm:
+                h_start = int(hm.group(1))
+                h_count = int(hm.group(2)) if hm.group(2) is not None else 1
+                cur_new = h_start
+                in_hunk = True
+                if h_count > 0:
+                    visible_by_file.setdefault(rel, []).append((h_start, h_start + h_count - 1))
+                continue
+            if not in_hunk:
+                continue
+            if line.startswith("+++ ") or line.startswith("--- ") or line.startswith("diff --git "):
+                in_hunk = False
+                continue
+            if line.startswith("+"):
+                touched_by_file.setdefault(rel, set()).add(max(1, cur_new))
+                cur_new += 1
+            elif line.startswith("-"):
+                touched_by_file.setdefault(rel, set()).add(max(1, cur_new))
+            elif line.startswith(" "):
+                cur_new += 1
+            elif line.startswith("\\"):
+                continue
+
+    if not touched_by_file:
+        return ""
+
+    def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        if not spans:
+            return []
+        ordered = sorted(spans)
+        merged = [ordered[0]]
+        for s, e in ordered[1:]:
+            if s <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        return merged
+
+    def _is_fully_visible(span: tuple[int, int], vis_merged: list[tuple[int, int]]) -> bool:
+        s, e = span
+        return any(vs <= s and e <= ve for vs, ve in vis_merged)
+
+    intervals_by_file: dict[str, list[tuple[int, int]]] = {}
+    for rel in sorted(touched_by_file.keys()):
+        cand = ws_root / rel
+        if not cand.is_file():
+            continue
+        try:
+            resolved = cand.resolve()
+            resolved_rel = resolved.relative_to(ws_root).as_posix()
+        except Exception:
+            continue
+        if _is_secret_file_path(resolved_rel):
+            continue
+        try:
+            raw_bytes = resolved.read_bytes()
+            if b"\x00" in raw_bytes[:1024]:
+                continue
+            src = raw_bytes.decode("utf-8", errors="replace")
+        except Exception:
+            continue
+        src_lines = src.splitlines()
+        total_lines = len(src_lines)
+        if total_lines == 0:
+            continue
+        vis_merged = _merge_spans(visible_by_file.get(rel) or [])
+        touched_lines = sorted(ln for ln in touched_by_file[rel] if 1 <= ln <= total_lines)
+        if not touched_lines:
+            continue
+
+        func_spans: list[tuple[int, int]] = []
+        if resolved_rel.lower().endswith(".py"):
+            try:
+                tree = ast.parse(src, filename=resolved_rel)
+                fn_nodes: list[tuple[int, int]] = []
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        start_ln = node.lineno
+                        if getattr(node, "decorator_list", None):
+                            dec_lines = [getattr(d, "lineno", start_ln) for d in node.decorator_list]
+                            start_ln = min([start_ln, *dec_lines])
+                        end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+                        if end_ln >= start_ln:
+                            fn_nodes.append((start_ln, end_ln))
+                grouped_touched: dict[tuple[int, int], list[int]] = {}
+                for tln in touched_lines:
+                    enclosing = [sp for sp in fn_nodes if sp[0] <= tln <= sp[1]]
+                    if not enclosing:
+                        continue
+                    # Pick innermost enclosing function/method (never whole 600-line class)
+                    best = min(enclosing, key=lambda sp: (sp[1] - sp[0], -sp[0]))
+                    grouped_touched.setdefault(best, []).append(tln)
+                for (fs, fe), tlist in sorted(grouped_touched.items()):
+                    if fe - fs + 1 > max_func_lines:
+                        # Cluster widely separated edits inside giant functions instead of dropping trailing edits
+                        sorted_t = sorted(set(tlist))
+                        clusters: list[list[int]] = [[sorted_t[0]]]
+                        for tln in sorted_t[1:]:
+                            if tln - clusters[-1][0] <= max_func_lines // 2:
+                                clusters[-1].append(tln)
+                            else:
+                                clusters.append([tln])
+                        # Always include function signature header if first cluster doesn't cover it
+                        per_cluster_budget = max(30, max_func_lines // max(1, len(clusters)))
+                        hdr_end = min(fe, fs + 2)
+                        if clusters[0][0] - fs > per_cluster_budget // 2 and not _is_fully_visible((fs, hdr_end), vis_merged):
+                            func_spans.append((fs, hdr_end))
+                        for cl in clusters:
+                            half = max(12, (per_cluster_budget - (cl[-1] - cl[0] + 1)) // 2)
+                            cs = max(fs, cl[0] - half)
+                            ce = min(fe, cl[-1] + half)
+                            if ce - cs + 1 > per_cluster_budget:
+                                ce = min(fe, cs + per_cluster_budget - 1)
+                            if not _is_fully_visible((cs, ce), vis_merged):
+                                func_spans.append((cs, ce))
+                    else:
+                        span = (fs, fe)
+                        if not _is_fully_visible(span, vis_merged):
+                            func_spans.append(span)
+            except SyntaxError:
+                func_spans = []
+        else:
+            # Lightweight brace-language enclosing function scan (JS/TS/Java/Go/Rust/C/C++/etc.)
+            covered_until = 0
+            for tln in touched_lines:
+                if tln <= covered_until:
+                    continue
+                header_ln = None
+                for probe in range(tln, max(0, tln - 60), -1):
+                    line_txt = src_lines[probe - 1]
+                    if _GENERIC_FUNC_HEADER_RE.match(line_txt) and not re.match(r"^\s*(?:if|for|while|switch|catch|else)\b", line_txt):
+                        header_ln = probe
+                        break
+                if header_ln is None:
+                    continue
+                depth = 0
+                seen_open = False
+                max_probe_end = min(total_lines, header_ln + max_func_lines - 1)
+                end_ln = max_probe_end
+                for probe in range(header_ln, max_probe_end + 1):
+                    ltxt = src_lines[probe - 1]
+                    if "{" in ltxt:
+                        seen_open = True
+                    depth += ltxt.count("{") - ltxt.count("}")
+                    if seen_open and depth <= 0:
+                        end_ln = probe
+                        break
+                if end_ln >= tln:
+                    covered_until = max(covered_until, end_ln)
+                    if not _is_fully_visible((header_ln, end_ln), vis_merged):
+                        func_spans.append((header_ln, end_ln))
+
+        if func_spans:
+            intervals_by_file[resolved_rel] = _merge_spans(func_spans)
+
+    if not intervals_by_file:
+        return ""
+    return _render_source_excerpts(
+        ws_root,
+        intervals_by_file,
+        context_lines=0,
+        max_file_chars=max_file_chars,
+        max_total_chars=max_total_chars,
+        truncate_label="prod-func-context",
+        prod_first=True,
+        include_omitted_manifest=False,
+    )
+
+
+def _capture_task_diff_bundle(
+    ws: Path,
+    initial_dirty: list[str],
+    new_file_inline_max_chars: int = 24000,
+) -> dict:
     """Capture staged + unstaged + newly untracked net changes with -U6 function-aware context."""
     initial_list = list(initial_dirty or [])
     rc_s, porcelain = _run_git(ws, ["status", "--porcelain", "-uall"])
@@ -1292,6 +1551,7 @@ def _capture_task_diff_bundle(ws: Path, initial_dirty: list[str]) -> dict:
             patch_parts.append("### Unstaged Diff (-U6)\n" + unstaged_diff.strip())
             file_patches.extend(_split_unified_diff_by_file(unstaged_diff, "Unstaged Diff (-U6)"))
 
+    disk_patch_cap = max(60000, int(new_file_inline_max_chars or 24000))
     for rel in untracked[:30]:
         fpath = ws / rel
         if not fpath.is_file():
@@ -1306,20 +1566,38 @@ def _capture_task_diff_bundle(ws: Path, initial_dirty: list[str]) -> dict:
                     "is_test": _is_test_path(rel),
                     "kind": "New Binary File",
                     "text": part,
+                    "prompt_text": part,
                     "bytes": len(part.encode("utf-8")),
+                    "prompt_bytes": len(part.encode("utf-8")),
                 })
                 continue
-            text = raw_bytes.decode("utf-8", errors="replace")
-            if len(text) > 12000:
-                text = text[:12000] + f"\n... [truncated; full file at `{rel}`]"
-            part = f"### New Untracked File: {rel}\n{text}"
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
+            line_count = len(raw_text.splitlines())
+            disk_text = raw_text
+            if len(disk_text) > disk_patch_cap:
+                disk_text = disk_text[:disk_patch_cap] + f"\n... [truncated at {disk_patch_cap} chars; full file at `{rel}`]"
+            part = f"### New Untracked File: {rel}\n{disk_text}"
+            if new_file_inline_max_chars > 0 and len(raw_text) <= new_file_inline_max_chars:
+                prompt_part = (
+                    f"### New Untracked File: {rel} (COMPLETE — {line_count} lines, "
+                    f"已完整内联，严禁再次 `read_file` 重读本文件)\n{raw_text}"
+                )
+            else:
+                outline = _summarize_large_new_file_outline(rel, raw_text)
+                prompt_part = (
+                    f"### New Untracked File: {rel} (INDEX ONLY — {line_count} lines / {len(raw_bytes)}B "
+                    f"> 完整内联上限 {new_file_inline_max_chars}c，未做半截截断内联防双重读；请按需定向 `read_file` 局部区间)\n{outline}"
+                )
             patch_parts.append(part)
             file_patches.append({
                 "path": rel,
                 "is_test": _is_test_path(rel),
                 "kind": "New Untracked File",
                 "text": part,
+                "prompt_text": prompt_part,
                 "bytes": len(part.encode("utf-8")),
+                "prompt_bytes": len(prompt_part.encode("utf-8")),
+                "complete_inlined": bool(new_file_inline_max_chars > 0 and len(raw_text) <= new_file_inline_max_chars),
             })
         except Exception:
             continue
@@ -1684,6 +1962,273 @@ def _run_local_quality_gate(
     }
 
 
+class _ParallelFullGateTask:
+    """Background runner for extra full_verify_commands overlapping with Phase 4 Review to preserve Work TTL."""
+
+    def __init__(
+        self,
+        ws: Path,
+        tdir: Path,
+        round_num: int,
+        attempt: int,
+        commands: list[str],
+        cmd_timeout: int,
+    ) -> None:
+        self.ws = ws
+        self.tdir = tdir
+        self.round_num = round_num
+        self.attempt = attempt
+        self.commands = list(commands or [])
+        self.cmd_timeout = int(cmd_timeout)
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._cancelled = threading.Event()
+        self._done = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._result: dict = {
+            "passed": True,
+            "cancelled": False,
+            "failures": [],
+            "cmd_results": [],
+            "timed_out_commands": [],
+            "failed_commands": [],
+            "event_logs": [],
+        }
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name=f"agy-pdd-full-gate-r{self.round_num}", daemon=True)
+        self._thread.start()
+
+    def is_done(self) -> bool:
+        return self._done.is_set()
+
+    def _terminate_proc(self, proc: subprocess.Popen) -> None:
+        if os.name == "posix":
+            # With start_new_session=True, pgid == proc.pid even after parent shell exits while grandchildren hold pipes
+            pgid = proc.pid
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    pass
+            else:
+                time.sleep(0.05)
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            return
+
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        failures: list[str] = []
+        cmd_results: list[dict] = []
+        timed_out_commands: list[str] = []
+        failed_commands: list[str] = []
+        event_logs: list[str] = []
+        logs_dir = self.tdir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        total_cmds = len(self.commands)
+        try:
+            for idx, cmd in enumerate(self.commands, start=1):
+                if self._cancelled.is_set():
+                    break
+                cmd_preview = cmd if len(cmd) <= 140 else (cmd[:137] + "...")
+                event_logs.append(
+                    f"[Local Gate R{self.round_num} Try {self.attempt} Full] running cmd {idx}/{total_cmds} "
+                    f"(timeout={self.cmd_timeout}s): {cmd_preview}"
+                )
+                t_cmd = time.monotonic()
+                log_file = logs_dir / f"gate-r{self.round_num}-try{self.attempt}-full-cmd{idx}.log"
+                proc: subprocess.Popen | None = None
+                try:
+                    with self._lock:
+                        if self._cancelled.is_set():
+                            break
+                        proc = subprocess.Popen(
+                            cmd,
+                            shell=True,
+                            cwd=str(self.ws),
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            start_new_session=(os.name == "posix"),
+                        )
+                        self._proc = proc
+                    try:
+                        stdout, stderr = proc.communicate(timeout=self.cmd_timeout)
+                        elapsed = time.monotonic() - t_cmd
+                        if self._cancelled.is_set():
+                            break
+                        rc = proc.returncode if proc.returncode is not None else 1
+                        raw_log = (stdout or "") + ("\n--- STDERR ---\n" + stderr if stderr else "")
+                        log_file.write_text(raw_log, encoding="utf-8")
+                        summary = _compress_cmd_output(stdout or "", stderr or "", rc)
+                        cmd_results.append({
+                            "command": cmd,
+                            "exit_code": rc,
+                            "elapsed_seconds": round(elapsed, 2),
+                            "summary": summary,
+                            "log_path": str(log_file.relative_to(self.ws)),
+                        })
+                        event_logs.append(
+                            f"[Local Gate R{self.round_num} Try {self.attempt} Full] cmd {idx}/{total_cmds} -> "
+                            f"{'PASS' if rc == 0 else f'FAIL(exit={rc})'} ({elapsed:.1f}s)"
+                        )
+                        if rc != 0:
+                            failed_commands.append(cmd)
+                            failures.append(
+                                f"Verification command failed (exit={rc}): `{cmd}`\n"
+                                f"Log: `{log_file.relative_to(self.ws)}`\n{summary}"
+                            )
+                    except subprocess.TimeoutExpired:
+                        elapsed = time.monotonic() - t_cmd
+                        self._terminate_proc(proc)
+                        try:
+                            partial_out, partial_err = proc.communicate(timeout=2.0)
+                        except Exception:
+                            partial_out, partial_err = "", ""
+                        if self._cancelled.is_set():
+                            break
+                        timed_out_commands.append(cmd)
+                        failed_commands.append(cmd)
+                        raw_log = (partial_out or "") + ("\n--- STDERR ---\n" + partial_err if partial_err else "")
+                        log_file.write_text(raw_log + f"\n--- TIMEOUT after {self.cmd_timeout}s ---\n", encoding="utf-8")
+                        partial_tail = _compress_cmd_output(partial_out or "", partial_err or "", 124, max_err_chars=1500)
+                        cmd_results.append({
+                            "command": cmd,
+                            "exit_code": 124,
+                            "elapsed_seconds": round(elapsed, 2),
+                            "summary": f"TIMEOUT (>{self.cmd_timeout}s)\n{partial_tail}",
+                            "log_path": str(log_file.relative_to(self.ws)),
+                        })
+                        event_logs.append(
+                            f"[Local Gate R{self.round_num} Try {self.attempt} Full] cmd {idx}/{total_cmds} -> "
+                            f"TIMEOUT (>{self.cmd_timeout}s)"
+                        )
+                        failures.append(
+                            f"Verification command timed out (>{self.cmd_timeout}s): `{cmd}`\n"
+                            f"Log: `{log_file.relative_to(self.ws)}`\n"
+                            f"Partial output before timeout:\n{partial_tail}\n"
+                            f"(Hint: 若命令已输出成功但进程因残留句柄/MessageChannel/定时器不退出，可在返回 JSON 的 "
+                            f"`updated_full_verify_commands` 中为该命令补全显式退出如 `process.exit(0)`)"
+                        )
+                except Exception as exc:
+                    if proc is not None:
+                        self._terminate_proc(proc)
+                    if not self._cancelled.is_set():
+                        failed_commands.append(cmd)
+                        failures.append(f"Verification command error `{cmd}`: {exc}")
+                finally:
+                    if proc is not None:
+                        if proc.poll() is None or self._cancelled.is_set():
+                            self._terminate_proc(proc)
+                        for stream in (proc.stdout, proc.stderr):
+                            if stream is not None:
+                                try:
+                                    stream.close()
+                                except Exception:
+                                    pass
+                    with self._lock:
+                        if self._proc is proc:
+                            self._proc = None
+        finally:
+            self._result = {
+                "passed": (not self._cancelled.is_set()) and len(failures) == 0,
+                "cancelled": self._cancelled.is_set(),
+                "failures": failures,
+                "cmd_results": cmd_results,
+                "timed_out_commands": timed_out_commands,
+                "failed_commands": failed_commands,
+                "event_logs": event_logs,
+            }
+            self._done.set()
+
+    def wait_sync(self, timeout: float | None = None) -> dict | None:
+        if self._done.wait(timeout=timeout):
+            return dict(self._result)
+        return None
+
+    async def await_result(self) -> dict:
+        if not self._done.is_set():
+            await asyncio.to_thread(self._done.wait)
+        return dict(self._result)
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+        with self._lock:
+            proc = self._proc
+        if proc is not None:
+            self._terminate_proc(proc)
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+
+
+def _split_gate_commands(
+    fast_cmds: list[str],
+    full_cmds: list[str],
+    local_gate_mode: str = "auto",
+    execute_commands: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Split gate commands into (synchronous pre-review cmds, parallel full cmds)."""
+    clean_full = [str(c).strip() for c in (full_cmds or []) if str(c).strip()]
+    clean_fast = [str(c).strip() for c in (fast_cmds or []) if str(c).strip()]
+    if (not execute_commands) or local_gate_mode == "serial" or (not clean_fast) or (not clean_full):
+        return clean_full, []
+    fast_sigs = {_normalize_verify_cmd_sig(c) for c in clean_fast if _normalize_verify_cmd_sig(c)}
+    extra_full = [c for c in clean_full if _normalize_verify_cmd_sig(c) not in fast_sigs]
+    if not extra_full:
+        return clean_full, []
+    return clean_fast, extra_full
+
+
+def _merge_gate_results(base_gate: dict, full_res: dict) -> dict:
+    """Merge completed parallel full_verify results into a Round's gate_res dict."""
+    merged = dict(base_gate or {})
+    merged["failures"] = list(merged.get("failures") or []) + list(full_res.get("failures") or [])
+    merged["cmd_results"] = list(merged.get("cmd_results") or []) + list(full_res.get("cmd_results") or [])
+    merged["timed_out_commands"] = list(merged.get("timed_out_commands") or []) + list(full_res.get("timed_out_commands") or [])
+    merged["failed_commands"] = list(merged.get("failed_commands") or []) + list(full_res.get("failed_commands") or [])
+    merged["pending_full_commands"] = []
+    merged["passed"] = (not full_res.get("cancelled")) and len(merged["failures"]) == 0
+    return merged
+
+
 def _format_local_gate_summary(gate_res: dict) -> str:
     """Format compact, deterministic Phase 3.5 local gate summary for shared static prefix."""
     passed = bool(gate_res.get("passed"))
@@ -1706,12 +2251,40 @@ def _format_local_gate_summary(gate_res: dict) -> str:
         elapsed = float(cr.get("elapsed_seconds") or 0.0)
         log_path = str(cr.get("log_path") or "")
         lines.append(f"- 已执行校验命令: `{cmd_disp}` -> {status_str} ({elapsed:.1f}s, log: `{log_path}`)")
+    pending_full = [str(c).strip() for c in (gate_res.get("pending_full_commands") or []) if str(c).strip()]
+    if pending_full:
+        lines.append(
+            f"- 并行运行中的全量门禁命令（Phase 4 结束后确定性汇合且必须通过后才允许 APPROVED/Closeout，严禁在 Reviewer 内重复执行）: {pending_full}"
+        )
     if has_passed_cmd:
         lines.append(
             "（以上标注 PASS 的本地门禁命令已基于本轮最新代码快照真实执行通过，非有充分怀疑或最小定向复现需要，"
             "严禁重复运行上述全量校验命令；如需查看输出请直接按需读取对应 log 文件）"
         )
     return "\n".join(lines)
+
+
+def _build_compact_plan_summary(plan_text: str, plan_path_str: str, max_chars: int = 3500) -> str:
+    """Compact long plan markdown to numbered AC lines + file path to avoid downstream token amplification."""
+    if len(plan_text) <= max_chars:
+        return plan_text
+    ac_lines = [
+        line.strip()
+        for line in plan_text.splitlines()
+        if re.search(r"\bAC-\d+\b", line)
+    ]
+    if ac_lines:
+        summary = (
+            f"（完整规划较长，已精简为 AC 摘要；完整文件位于 `{plan_path_str}`，仅按需有界 `read_file`）\n"
+            + "\n".join(ac_lines[:40])
+        )
+        if len(summary) > max_chars:
+            summary = summary[:max_chars] + f"\n... [truncated; full plan at `{plan_path_str}`]"
+        return summary
+    return (
+        plan_text[:max_chars]
+        + f"\n... [truncated; full plan at `{plan_path_str}`，仅按需有界 `read_file`]"
+    )
 
 
 def _strip_volatile_plan_headers(plan_text: str) -> str:
@@ -1800,11 +2373,20 @@ def _check_invalid_unittest_k_expr(cmd: str) -> str | None:
     return None
 
 
+PLAN_MAX_RECOMMENDED_CHARS = 7500
+
+
 def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fast_cmds: list[str], full_cmds: list[str], parallel_groups: list[dict], target_ranges: list[str] | None = None) -> dict:
     ac_ids = sorted(set(re.findall(r"\bAC-\d+\b", plan_md)))
     warnings: list[str] = []
     if not ac_ids:
         warnings.append("Plan missing numbered AC items (AC-1, AC-2...).")
+    plan_chars = len(plan_md or "")
+    if plan_chars > PLAN_MAX_RECOMMENDED_CHARS:
+        warnings.append(
+            f"Plan markdown length ({plan_chars} chars) exceeds recommended budget ({PLAN_MAX_RECOMMENDED_CHARS} chars); "
+            "keep concise to avoid downstream multi-agent context amplification."
+        )
     norm_files: list[str] = []
     missing_existing: list[str] = []
     for raw in planned_files or []:
@@ -1868,6 +2450,7 @@ def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fa
     return {
         "contract_ok": len(warnings) == 0,
         "warnings": warnings,
+        "plan_chars": plan_chars,
         "ac_ids": ac_ids,
         "planned_files": sorted(set(norm_files)),
         "missing_existing_files": missing_existing,
@@ -1901,6 +2484,7 @@ def _write_impl_handoff(
     diff_bundle: dict,
     gate_res: dict | None = None,
     preserve_suggested_commit: bool = False,
+    preserve_status: bool = False,
 ) -> str:
     tdir = ws / ".handoff" / tid
     impl_file = tdir / f"02-impl-handoff-r{round_num}.md"
@@ -1932,7 +2516,8 @@ def _write_impl_handoff(
     if validated_sc is None and preserve_suggested_commit:
         validated_sc = _validate_suggested_commit(prev_last_impl.get("suggested_commit"))
     state["round"] = round_num
-    state["status"] = "READY_FOR_REVIEW"
+    if not preserve_status:
+        state["status"] = "READY_FOR_REVIEW"
     last_impl_obj = {
         "round": round_num,
         "impl_path": rel,
@@ -2215,17 +2800,22 @@ def _render_source_excerpts(
     max_file_chars: int,
     max_total_chars: int,
     truncate_label: str,
+    prod_first: bool = False,
+    include_omitted_manifest: bool = False,
 ) -> str:
     """Render merged ±context_lines numbered source snippets within per-file and total char budgets."""
     if not intervals_by_file:
         return ""
 
-    blocks: list[str] = []
-    total_used = 0
-    for rel_path in sorted(intervals_by_file.keys()):
-        if total_used >= max_total_chars:
-            blocks.append(f"... [{truncate_label} excerpts truncated at total budget {max_total_chars} chars]")
-            break
+    ordered_paths = (
+        sorted(intervals_by_file.keys(), key=lambda p: (1 if _is_test_path(p) else 0, p))
+        if prod_first
+        else sorted(intervals_by_file.keys())
+    )
+
+    # Pre-merge ranges per valid file so budget truncation can emit an exact omitted-ranges manifest
+    prepared: list[tuple[str, list[str], list[tuple[int, int]]]] = []
+    for rel_path in ordered_paths:
         fpath = (ws_root / rel_path).resolve()
         try:
             raw_bytes = fpath.read_bytes()
@@ -2252,17 +2842,47 @@ def _render_source_excerpts(
                 merged_ranges[-1] = (merged_ranges[-1][0], max(merged_ranges[-1][1], e))
             else:
                 merged_ranges.append((s, e))
+        prepared.append((rel_path, lines, merged_ranges))
+
+    blocks: list[str] = []
+    omitted_ranges: list[str] = []
+    total_used = 0
+    total_budget_hit = False
+    for file_idx, (rel_path, lines, merged_ranges) in enumerate(prepared):
+        if total_used >= max_total_chars:
+            total_budget_hit = True
+            for rem_rel, _rem_lines, rem_ranges in prepared[file_idx:]:
+                for rs, re_ in rem_ranges:
+                    omitted_ranges.append(f"{rem_rel}:L{rs}-L{re_}")
+            blocks.append(f"... [{truncate_label} excerpts truncated at total budget {max_total_chars} chars]")
+            break
 
         file_budget = min(max_file_chars, max_total_chars - total_used)
         file_parts: list[str] = []
         file_used = 0
-        for s, e in merged_ranges:
+        for r_idx, (s, e) in enumerate(merged_ranges):
             snippet_lines = [f"{ln:4d} | {lines[ln - 1]}" for ln in range(s, e + 1)]
             section = f"### `{rel_path}` (L{s}-L{e})\n```text\n" + "\n".join(snippet_lines) + "\n```"
             if file_used + len(section) > file_budget:
                 remain = max(0, file_budget - file_used - 80)
                 if remain > 120:
-                    file_parts.append(section[:remain] + f"\n... [truncated; `{rel_path}`]\n```")
+                    nl_pos = section.rfind("\n", 0, remain)
+                    clipped = section[:nl_pos] if nl_pos > 40 else section[:remain]
+                    file_parts.append(clipped + f"\n... [truncated; `{rel_path}`]\n```")
+                    shown_lines = [
+                        int(m.group(1))
+                        for ln_txt in clipped.splitlines()
+                        if (m := re.match(r"^\s*(\d+)\s*\|", ln_txt))
+                    ]
+                    if not shown_lines:
+                        omitted_ranges.append(f"{rel_path}:L{s}-L{e}")
+                    elif shown_lines[-1] < e:
+                        omitted_ranges.append(f"{rel_path}:L{shown_lines[-1] + 1}-L{e}")
+                    for os_, oe_ in merged_ranges[r_idx + 1:]:
+                        omitted_ranges.append(f"{rel_path}:L{os_}-L{oe_}")
+                else:
+                    for os_, oe_ in merged_ranges[r_idx:]:
+                        omitted_ranges.append(f"{rel_path}:L{os_}-L{oe_}")
                 break
             file_parts.append(section)
             file_used += len(section)
@@ -2270,6 +2890,19 @@ def _render_source_excerpts(
             block = "\n\n".join(file_parts)
             blocks.append(block)
             total_used += len(block)
+
+    if include_omitted_manifest and omitted_ranges:
+        manifest_items = [f"- `{item}`" for item in omitted_ranges[:30]]
+        if len(omitted_ranges) > 30:
+            manifest_items.append(f"- ... (+{len(omitted_ranges) - 30} more)")
+        blocks.append(
+            "### 未注入的目标锚点清单（超出预注入预算，请仅针对以下区间按精确行号单轮并行 `read_file` 补读）\n"
+            + "\n".join(manifest_items)
+        )
+    elif omitted_ranges and not total_budget_hit:
+        blocks.append(
+            f"... [{truncate_label} omitted {len(omitted_ranges)} range(s) due to budget cap]"
+        )
 
     return "\n\n".join(blocks)
 
@@ -2324,9 +2957,9 @@ _TARGET_RANGE_RE = re.compile(r"^\s*`?(.+?):L?(\d+)(?:\s*-\s*L?(\d+))?`?\s*$")
 def _extract_target_range_excerpts(
     ws: Path,
     target_ranges: list[str] | None,
-    context_lines: int = 10,
-    max_file_chars: int = 6000,
-    max_total_chars: int = 16000,
+    context_lines: int = 15,
+    max_file_chars: int = 14000,
+    max_total_chars: int = 32000,
 ) -> str:
     """0-Token extraction of merged ±context_lines numbered source snippets for planned target_ranges."""
     if not target_ranges:
@@ -2374,6 +3007,8 @@ def _extract_target_range_excerpts(
         max_file_chars=max_file_chars,
         max_total_chars=max_total_chars,
         truncate_label="target",
+        prod_first=True,
+        include_omitted_manifest=True,
     )
 
 
@@ -2835,6 +3470,10 @@ max_rounds = int(args.get("max_rounds", 3))
 max_gate_retries = int(args.get("max_gate_retries", 2))
 run_local_gate = bool(args.get("run_local_gate", True))
 local_gate_timeout_seconds = int(args.get("local_gate_timeout_seconds", 90))
+local_gate_mode = str(args.get("local_gate_mode") or "auto").strip().lower()
+if local_gate_mode not in ("auto", "serial"):
+    raise ValueError(f"Invalid local_gate_mode={local_gate_mode!r}; expected 'auto' or 'serial'.")
+local_gate_parallel_grace_seconds = max(0.0, float(args.get("local_gate_parallel_grace_seconds", 10.0)))
 requested_tier = str(args.get("tier") or "auto").strip()
 profile = str(args.get("profile") or "balanced").strip().lower()
 blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
@@ -2861,6 +3500,11 @@ r2_reboot_single_turn_max_prod_bytes = int(args.get("r2_reboot_single_turn_max_p
 standards_max_chars = int(args.get("standards_max_chars", 18000))
 work_standards_max_chars = int(args.get("work_standards_max_chars", 8000))
 recheck_standards_max_chars = int(args.get("recheck_standards_max_chars", 4000))
+target_range_context_lines = int(args.get("target_range_context_lines", 15))
+target_range_max_file_chars = int(args.get("target_range_max_file_chars", 14000))
+target_range_max_total_chars = int(args.get("target_range_max_total_chars", 32000))
+new_file_inline_max_chars = int(args.get("new_file_inline_max_chars", 24000))
+prod_func_context_max_chars = int(args.get("prod_func_context_max_chars", 16000))
 inline_diff_max_bytes = int(args.get("inline_diff_max_bytes", 45_000))
 force_dual_session_review = bool(args.get("force_dual_session_review", False))
 commit_mode = str(args.get("commit_mode") or "auto").strip().lower()
@@ -3026,6 +3670,13 @@ state["context_policy"] = {
     "standards_max_chars": standards_max_chars,
     "work_standards_max_chars": work_standards_max_chars,
     "recheck_standards_max_chars": recheck_standards_max_chars,
+    "target_range_context_lines": target_range_context_lines,
+    "target_range_max_file_chars": target_range_max_file_chars,
+    "target_range_max_total_chars": target_range_max_total_chars,
+    "new_file_inline_max_chars": new_file_inline_max_chars,
+    "prod_func_context_max_chars": prod_func_context_max_chars,
+    "local_gate_mode": local_gate_mode,
+    "local_gate_parallel_grace_seconds": local_gate_parallel_grace_seconds,
     "inline_diff_max_bytes": inline_diff_max_bytes,
     "local_gate_timeout_seconds": local_gate_timeout_seconds,
     "commit_mode": commit_mode,
@@ -3555,6 +4206,7 @@ Diff 统计：
         _persist_state(workspace_root, task_id, state)
     return res
 
+active_full_gate_task: _ParallelFullGateTask | None = None
 try:
     state["engine_active"] = True
     state["engine_pid"] = os.getpid()
@@ -3692,11 +4344,15 @@ try:
 - **需求**: {requirement}
 
 输出要求：
-1. `plan_markdown` 必须保持紧凑精炼（建议 `<= 6k` 字符，聚焦契约、文件清单、关键符号/行号锚点与编号 `AC-*`，**禁止预写大段完整实现代码**），内容包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`；对每个既有目标文件与待改测试文件须提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
+1. **只读探索预算纪律（控轮次、防窗口滚雪球）**：
+   - 探索 `> 400` 行较大文件时，先用 `quick_outline(mode="skeleton")` 或 `rg` 定位目标符号与行号，随后**仅对目标函数/配置段落执行有界 `read_file(StartLine, EndLine)`（单文件累计读取原则上 `<= 300` 行），严禁先看 skeleton 又分多段整文件通读**；
+   - 只读命令探查（`rg` / `find` / `pytest --collect-only` 等）**必须加路径过滤或输出截断（如 `| head -n 40`）**，严禁把万字节列表灌入上下文；
+   - 目标在 **`<= 4–5` 轮只读探查内**完成规划；若需求已附带明确目标模块/文件/行号的审计或交接文档，仅聚焦目标文件与直接调用方，**严禁漫游无关部署脚本或外围模块**。
+2. `plan_markdown` 必须保持紧凑精炼（**硬目标 `<= 6,000` 字符，超 `7,500` 字符将触发契约告警**；聚焦契约、文件清单、关键符号/行号锚点与编号 `AC-*`，**禁止预写大段完整实现代码或大段复抄输入交接文档原文**），内容包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`；对每个既有目标文件与待改测试文件须提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
    - **迁移/重命名/替换类防漏**：若需求涉及路径、环境变量、常量或配置迁移/重命名/替换，**必须全仓检索所有调用方、测试与白名单配置并纳入文件清单与 `target_ranges`**。
-2. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）；同步填写可选字段 `target_ranges`（形如 `["path/to/file.py:100-180", ...]`），供引擎在 Work R1 0-Token 预注入目标锚点源码摘录。
-3. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令；**严禁在 Python `unittest -k` 中混用 pytest 布尔表达式如 `not`/`and`/`or`**（应显式指定模块/文件路径或改用 `pytest`）；**禁止在规划阶段执行耗时全量基线测试套件**，仅允许 `--collect-only`、单用例或语法检查（如 `py_compile`）做一次快速可执行性核验；若发现开发机环境依赖导致的既有失败用例或已知破损基线目录，**禁止将其保留在 `full_verify_commands` 中**，应输出当前环境可稳定通过的确定性测试命令或明确区分环境依赖项）。
-4. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。"""
+3. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）；同步填写可选字段 `target_ranges`（形如 `["path/to/file.py:100-180", ...]`），尽量覆盖全部待改核心函数/配置区间，供引擎在 Work R1 0-Token 预注入目标锚点源码摘录。
+4. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证及 Phase 3.5 快速前置门禁）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令；**严禁在 Python `unittest -k` 中混用 pytest 布尔表达式如 `not`/`and`/`or`**（应显式指定模块/文件路径或改用 `pytest`）；**禁止在规划阶段执行耗时全量基线测试套件**，仅允许带输出上限的 `--collect-only`、单用例或语法检查（如 `py_compile`）做一次快速可执行性核验；若发现开发机环境依赖导致的既有失败用例或已知破损基线目录，**禁止将其保留在 `full_verify_commands` 中**，应输出当前环境可稳定通过的确定性测试命令或明确区分环境依赖项）。
+5. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。"""
 
         t_plan = time.monotonic()
         plan_handle = agent(
@@ -3900,11 +4556,21 @@ try:
 
 ## 技术规划文档（`{plan_path}`）
 {static_plan_text}"""
+        compact_work_plan_text = (
+            _build_compact_plan_summary(static_plan_text, plan_path, max_chars=3500)
+            if len(static_plan_text) > 4000
+            else static_plan_text
+        )
+        work_cold_fix_static_prefix = f"""## 仓库既有编码与工程规范（静态基线，编码必须严格遵循；已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
+{work_standards_excerpt}{work_build_env_block}
+
+## 技术规划摘要（`{plan_path}`）
+{compact_work_plan_text}"""
         p2_work_static_prefix = f"""## 仓库既有编码与工程规范（紧凑基线，编码必须严格遵循；完整文件按需有界 `read_file`）
 {compact_standards_excerpt}{work_build_env_block}
 
 ## 技术规划文档（`{plan_path}`）
-{static_plan_text}"""
+{compact_work_plan_text}"""
         active_full_verify_note = (
             f"\n- **当前最新生效全量门禁命令（`full_verify_commands`）**: {full_verify_cmds}"
             "（禁止将其改回初始规划中的旧命令；常规修复回合无需返回 `updated_full_verify_commands`）"
@@ -3934,7 +4600,11 @@ try:
 
         prev_commit_context_block = ""
         if p2_fix_mode:
-            prev_diff_bundle = _capture_task_diff_bundle(workspace_root, git_baseline.get("initial_dirty_files") or [])
+            prev_diff_bundle = _capture_task_diff_bundle(
+                workspace_root,
+                git_baseline.get("initial_dirty_files") or [],
+                new_file_inline_max_chars=new_file_inline_max_chars,
+            )
             prev_patch_file = task_dir / "diffs" / f"r{start_round - 1}.patch"
             if prev_patch_file.exists():
                 prev_patch_text = prev_patch_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -4002,14 +4672,17 @@ try:
             r1_target_excerpts = _extract_target_range_excerpts(
                 workspace_root,
                 plan_contract.get("target_ranges") or [],
+                context_lines=target_range_context_lines,
+                max_file_chars=target_range_max_file_chars,
+                max_total_chars=target_range_max_total_chars,
             )
             r1_target_excerpt_block = (
-                f"\n\n## 目标代码锚点源码摘录（0-Token 预注入；对已预注入范围禁止无界整文件重读，仅需追外部调用方/补充上下文时按精确行号区间补读）\n{r1_target_excerpts}"
+                f"\n\n## 目标代码锚点源码摘录（0-Token 预注入；对已预注入范围禁止无界整文件重读或重复 `read_file`；若下方含「未注入的目标锚点清单」，仅针对该清单或外部调用方单轮并行按精确行号补读）\n{r1_target_excerpts}"
                 if r1_target_excerpts
                 else ""
             )
             r1_preinject_guard = (
-                "（**已预注入范围禁止无界整文件重读**，仅需追外部调用方/补充上下文时按精确行号区间补读）"
+                "（**已预注入范围禁止无界整文件重读**，禁止重复 `read_file` 已注入行段，仅针对未注入目标锚点清单或外部调用方单轮并行按精确行号补读）"
                 if r1_target_excerpts
                 else ""
             )
@@ -4029,21 +4702,70 @@ try:
             impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, IMPL_SCHEMA, "Implement R1")
 
 
+    def _update_failed_verify_sigs_from_gate(g_res: dict) -> None:
+        passed_sigs = {
+            _normalize_verify_cmd_sig(cr.get("command") or "")
+            for cr in (g_res.get("cmd_results") or [])
+            if cr.get("exit_code") == 0 and _normalize_verify_cmd_sig(cr.get("command") or "")
+        }
+        new_failed_sigs = {
+            _normalize_verify_cmd_sig(fc)
+            for fc in (g_res.get("failed_commands") or [])
+            if _normalize_verify_cmd_sig(fc)
+        }
+        prev_failed_sigs = set(failed_verify_cmd_sigs)
+        failed_verify_cmd_sigs.difference_update(passed_sigs)
+        failed_verify_cmd_sigs.update(new_failed_sigs)
+        if failed_verify_cmd_sigs != prev_failed_sigs:
+            state["failed_verify_cmd_sigs"] = sorted(failed_verify_cmd_sigs)
+            _persist_state(workspace_root, task_id, state)
+
+    def _build_local_gate_fix_prompts(round_num: int, failure_text: str, surgeon_advice: str, bundle: dict) -> tuple[str, str]:
+        warm_gate_fix = f"""Phase 3.5 本地确定性质量门禁未通过（未消耗 Review 额度），请直接修复以下硬性失败项并重新跑通校验：
+
+{failure_text}{surgeon_advice}
+
+要求：
+1. 若为业务代码或测试缺陷，仅修复失败项并重新跑通校验；
+2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；
+3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
+
+        p2_commit_reboot_block = f"\n\n{prev_commit_context_block}" if (p2_fix_mode and prev_commit_context_block) else ""
+        cold_gate_fix = f"""{p2_work_static_prefix if p2_fix_mode else work_cold_fix_static_prefix}{p2_commit_reboot_block}
+
+## 当前仓库变更概览
+{bundle.get("diff_stat") or bundle.get("status")}
+
+---
+{warm_gate_fix}"""
+        return warm_gate_fix, cold_gate_fix
+
     async def _ensure_local_gate_and_handoff(
         round_num: int,
         current_impl_res: dict,
         preserve_suggested_commit: bool = False,
-    ) -> tuple[dict, dict, dict, str]:
-        """Run Phase 3.5 0-Token local gate; bounce back at 0 Review cost on failure; persist impl handoff."""
-        consecutive_gate_fails = 0
+        allow_parallel_full: bool = True,
+        initial_gate_fails: int = 0,
+        initial_prev_timeout_sig: tuple[str, tuple[str, ...]] | None = None,
+        allow_adopt_updated_cmds: bool = False,
+        handoff_round_if_changed: int | None = None,
+        baseline_patch_for_round: str | None = None,
+    ) -> tuple[dict, dict, dict, str, _ParallelFullGateTask | None]:
+        """Run Phase 3.5 0-Token local gate (with optional grace-window parallel full_verify); bounce back on failure."""
+        consecutive_gate_fails = int(initial_gate_fails)
         latest_impl = current_impl_res
-        prev_timeout_sig: tuple[str, tuple[str, ...]] | None = None
+        prev_timeout_sig: tuple[str, tuple[str, ...]] | None = initial_prev_timeout_sig
         while True:
-            # Support self-healing verify commands returned by Work Agent (R1 initial impl or gate-fix bounce-back)
+            # Support self-healing verify commands returned by Work Agent (R1 initial impl, gate-fix bounce-back, or folded async-gate fix)
             # guarded by syntax check and task-level failed_verify_cmd_sigs blacklist.
             updated_cmds = [str(c).strip() for c in (latest_impl.get("updated_full_verify_commands") or []) if str(c).strip()]
             is_r1_initial_impl = (round_num == 1 and not p2_fix_mode and not skip_impl and consecutive_gate_fails == 0)
-            allow_adopt_updated_cmds = is_r1_initial_impl or (consecutive_gate_fails > 0) or (not full_verify_cmds)
+            can_adopt_updated_cmds = (
+                is_r1_initial_impl
+                or (consecutive_gate_fails > 0)
+                or (not full_verify_cmds)
+                or allow_adopt_updated_cmds
+            )
             adopted = False
             if updated_cmds and updated_cmds != full_verify_cmds:
                 invalid_syntax_msgs = [msg for c in updated_cmds if (msg := _check_invalid_unittest_k_expr(c))]
@@ -4066,7 +4788,7 @@ try:
                         f"[Local Gate R{round_num}] rejected updated_full_verify_commands containing blacklisted "
                         f"failed command(s): {blacklisted_cmds!r}"
                     )
-                elif allow_adopt_updated_cmds:
+                elif can_adopt_updated_cmds:
                     full_verify_cmds[:] = updated_cmds
                     state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
                     _persist_state(workspace_root, task_id, state)
@@ -4088,7 +4810,20 @@ try:
                 except Exception:
                     pass
 
-            diff_bundle = _capture_task_diff_bundle(workspace_root, git_baseline.get("initial_dirty_files") or [])
+            diff_bundle = _capture_task_diff_bundle(
+                workspace_root,
+                git_baseline.get("initial_dirty_files") or [],
+                new_file_inline_max_chars=new_file_inline_max_chars,
+            )
+            handoff_round = (
+                handoff_round_if_changed
+                if (
+                    handoff_round_if_changed is not None
+                    and baseline_patch_for_round is not None
+                    and (diff_bundle.get("full_patch") or "") != baseline_patch_for_round
+                )
+                else round_num
+            )
 
             # Anti-deadlock guard: never blindly re-run the exact same hanging command(s) when neither
             # code diff nor verify commands changed since the previous timeout.
@@ -4106,13 +4841,22 @@ try:
                     ),
                     "cmd_results": [],
                     "timed_out_commands": [],
+                    "failed_commands": [],
                 }
                 impl_rel = _write_impl_handoff(
-                    workspace_root, task_id, round_num, state, latest_impl, diff_bundle, deadlock_gate,
+                    workspace_root, task_id, handoff_round, state, latest_impl, diff_bundle, deadlock_gate,
                     preserve_suggested_commit=preserve_suggested_commit,
                 )
                 log(f"[Local Gate R{round_num}] ANTI-DEADLOCK STOP -> unchanged diff & hanging command; skipping redundant retry -> {impl_rel}")
-                return latest_impl, diff_bundle, deadlock_gate, impl_rel
+                return latest_impl, diff_bundle, deadlock_gate, impl_rel, None
+
+            effective_mode = local_gate_mode if allow_parallel_full else "serial"
+            pre_cmds, extra_full_cmds = _split_gate_commands(
+                fast_verify_cmds,
+                full_verify_cmds,
+                local_gate_mode=effective_mode,
+                execute_commands=run_local_gate,
+            )
 
             gate_res = _run_local_quality_gate(
                 ws=workspace_root,
@@ -4120,46 +4864,75 @@ try:
                 round_num=round_num,
                 attempt=consecutive_gate_fails + 1,
                 impl_tests_passed=bool(latest_impl.get("tests_passed", True)),
-                verify_commands=full_verify_cmds,
+                verify_commands=pre_cmds,
                 diff_bundle=diff_bundle,
                 planned_files=planned_files,
                 execute_commands=run_local_gate,
                 cmd_timeout=local_gate_timeout_seconds,
             )
-            passed_sigs = {
-                _normalize_verify_cmd_sig(cr.get("command") or "")
-                for cr in (gate_res.get("cmd_results") or [])
-                if cr.get("exit_code") == 0 and _normalize_verify_cmd_sig(cr.get("command") or "")
-            }
-            new_failed_sigs = {
-                _normalize_verify_cmd_sig(fc)
-                for fc in (gate_res.get("failed_commands") or [])
-                if _normalize_verify_cmd_sig(fc)
-            }
-            prev_failed_sigs = set(failed_verify_cmd_sigs)
-            failed_verify_cmd_sigs.difference_update(passed_sigs)
-            failed_verify_cmd_sigs.update(new_failed_sigs)
-            if failed_verify_cmd_sigs != prev_failed_sigs:
-                state["failed_verify_cmd_sigs"] = sorted(failed_verify_cmd_sigs)
-                _persist_state(workspace_root, task_id, state)
-            if gate_res["passed"]:
+            _update_failed_verify_sigs_from_gate(gate_res)
+
+            if gate_res["passed"] and extra_full_cmds:
+                bg_task = _ParallelFullGateTask(
+                    ws=workspace_root,
+                    tdir=task_dir,
+                    round_num=round_num,
+                    attempt=consecutive_gate_fails + 1,
+                    commands=extra_full_cmds,
+                    cmd_timeout=local_gate_timeout_seconds,
+                )
+                bg_task.start()
+                grace = max(0.0, float(local_gate_parallel_grace_seconds))
+                try:
+                    done_res = (await asyncio.to_thread(bg_task.wait_sync, grace)) if grace > 0 else None
+                except BaseException:
+                    bg_task.cancel()
+                    raise
+                if done_res is not None:
+                    for ev in done_res.get("event_logs") or []:
+                        log(ev)
+                    gate_res = _merge_gate_results(gate_res, done_res)
+                    _update_failed_verify_sigs_from_gate(gate_res)
+                    if gate_res["passed"]:
+                        impl_rel = _write_impl_handoff(
+                            workspace_root, task_id, handoff_round, state, latest_impl, diff_bundle, gate_res,
+                            preserve_suggested_commit=preserve_suggested_commit,
+                        )
+                        log(f"[Local Gate R{round_num}] PASS -> {impl_rel} (changed={len(diff_bundle['changed_files'])}, patch={diff_bundle['patch_bytes']}B)")
+                        return latest_impl, diff_bundle, gate_res, impl_rel, None
+                    # Fast failure / short timeout inside grace window -> fall through to 0-Review-Token bounce-back!
+                else:
+                    gate_res["pending_full_commands"] = list(extra_full_cmds)
+                    gate_res["parallel_full_gate"] = True
+                    impl_rel = _write_impl_handoff(
+                        workspace_root, task_id, handoff_round, state, latest_impl, diff_bundle, gate_res,
+                        preserve_suggested_commit=preserve_suggested_commit,
+                    )
+                    log(
+                        f"[Local Gate R{round_num}] FAST_PASS -> {impl_rel} "
+                        f"(changed={len(diff_bundle['changed_files'])}, patch={diff_bundle['patch_bytes']}B); "
+                        f"overlapping {len(extra_full_cmds)} full_verify cmd(s) with Phase 4 Review "
+                        f"(grace={grace:.1f}s, TTL protection)"
+                    )
+                    return latest_impl, diff_bundle, gate_res, impl_rel, bg_task
+            elif gate_res["passed"]:
                 impl_rel = _write_impl_handoff(
-                    workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res,
+                    workspace_root, task_id, handoff_round, state, latest_impl, diff_bundle, gate_res,
                     preserve_suggested_commit=preserve_suggested_commit,
                 )
                 log(f"[Local Gate R{round_num}] PASS -> {impl_rel} (changed={len(diff_bundle['changed_files'])}, patch={diff_bundle['patch_bytes']}B)")
-                return latest_impl, diff_bundle, gate_res, impl_rel
+                return latest_impl, diff_bundle, gate_res, impl_rel, None
 
             prev_timeout_sig = curr_sig if gate_res.get("timed_out_commands") else None
             consecutive_gate_fails += 1
             log(f"[Local Gate R{round_num}] FAIL (attempt {consecutive_gate_fails}/{max_gate_retries}): {len(gate_res['failures'])} failure(s)")
             if consecutive_gate_fails > max_gate_retries:
                 impl_rel = _write_impl_handoff(
-                    workspace_root, task_id, round_num, state, latest_impl, diff_bundle, gate_res,
+                    workspace_root, task_id, handoff_round, state, latest_impl, diff_bundle, gate_res,
                     preserve_suggested_commit=preserve_suggested_commit,
                 )
                 log(f"[Local Gate R{round_num}] Exhausted local retries; proceeding to Review with recorded failures.")
-                return latest_impl, diff_bundle, gate_res, impl_rel
+                return latest_impl, diff_bundle, gate_res, impl_rel, None
 
             failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
             surgeon_advice = ""
@@ -4202,23 +4975,7 @@ try:
                 )
 
             phase(f"3.5. Local Gate Fast Fix Bounce-Back (0 Review Token · R{round_num} Try {consecutive_gate_fails})")
-            warm_gate_fix = f"""Phase 3.5 本地确定性质量门禁未通过（未消耗 Review 额度），请直接修复以下硬性失败项并重新跑通校验：
-
-{failure_text}{surgeon_advice}
-
-要求：
-1. 若为业务代码或测试缺陷，仅修复失败项并重新跑通校验；
-2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；
-3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
-
-            p2_commit_reboot_block = f"\n\n{prev_commit_context_block}" if (p2_fix_mode and prev_commit_context_block) else ""
-            cold_gate_fix = f"""{p2_work_static_prefix if p2_fix_mode else work_static_prefix}{p2_commit_reboot_block}
-
-## 当前仓库变更概览
-{diff_bundle.get("diff_stat") or diff_bundle.get("status")}
-
----
-{warm_gate_fix}"""
+            warm_gate_fix, cold_gate_fix = _build_local_gate_fix_prompts(round_num, failure_text, surgeon_advice, diff_bundle)
 
             latest_impl, _ = await work_session.run_turn(
                 warm_gate_fix,
@@ -4230,7 +4987,7 @@ try:
 
 
     if not closeout_only:
-        impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(
+        impl_res, diff_bundle, gate_res, impl_handoff_rel, active_full_gate_task = await _ensure_local_gate_and_handoff(
             start_round, impl_res, preserve_suggested_commit=bool(skip_impl or p2_fix_mode)
         )
 
@@ -4240,33 +4997,64 @@ try:
 
 
     def _build_diff_context_block(bundle: dict, patch_rel: str) -> str:
+        entries = list(bundle.get("file_patches") or [])
+        func_ctx = (
+            _extract_modified_function_context(
+                workspace_root,
+                bundle,
+                max_total_chars=prod_func_context_max_chars,
+            )
+            if prod_func_context_max_chars > 0
+            else ""
+        )
+        func_ctx_block = (
+            f"\n\n### 生产变更函数完整上下文（0-Token 预注入；已覆盖超出 -U6 视野的改动函数完整体，严禁对已完整展示的函数重复 `read_file`）\n{func_ctx}"
+            if func_ctx
+            else ""
+        )
+
         if bundle["patch_bytes"] <= inline_diff_max_bytes:
+            if entries:
+                rendered_parts = [str(e.get("prompt_text") or e.get("text") or "") for e in entries]
+                prompt_patch = "\n\n".join(p for p in rendered_parts if p) or "(empty diff)"
+            else:
+                prompt_patch = bundle.get("full_patch") or "(empty diff)"
             return f"""### 变更文件与状态
 ```text
 {bundle.get("status") or "(clean)"}
 ```
-### 任务净变更 Diff（-U6 函数上下文，完整文件亦保存于 `{patch_rel}`）
+### 任务净变更 Diff（-U6 函数上下文；新增文件 `<= {new_file_inline_max_chars}c` 完整内联防双重读，超限仅输出符号索引；完整文件亦保存于 `{patch_rel}`）
 ```diff
-{bundle.get("full_patch") or "(empty diff)"}
-```"""
+{prompt_patch}
+```{func_ctx_block}"""
 
         # Production-first tiered inlining: inline production source diffs first up to budget,
         # then test diffs if space remains, and index omitted large files instead of dropping all diffs.
-        entries = list(bundle.get("file_patches") or [])
         if entries:
             ordered = [e for e in entries if not e.get("is_test")] + [e for e in entries if e.get("is_test")]
             inlined_texts: list[str] = []
             omitted_lines: list[str] = []
             used_bytes = 0
             for idx, entry in enumerate(ordered):
-                entry_bytes = int(entry.get("bytes") or len(str(entry.get("text") or "").encode("utf-8")))
+                entry_text = str(entry.get("prompt_text") or entry.get("text") or "")
+                entry_bytes = int(entry.get("prompt_bytes") or len(entry_text.encode("utf-8")))
                 tag = "test" if entry.get("is_test") else "prod"
                 if used_bytes + entry_bytes <= inline_diff_max_bytes:
-                    inlined_texts.append(str(entry["text"]))
+                    inlined_texts.append(entry_text)
                     used_bytes += entry_bytes
                 elif idx == 0 and not entry.get("is_test"):
-                    # Ensure Reviewer always sees at least the leading production file within budget
-                    clipped = str(entry["text"])[:max(2000, inline_diff_max_bytes)] + f"\n... [truncated; full diff at `{patch_rel}`]"
+                    # Ensure Reviewer always sees at least the leading production file within UTF-8 byte budget
+                    raw_for_clip = entry_text
+                    if entry.get("complete_inlined"):
+                        raw_for_clip = re.sub(
+                            r"\(COMPLETE — [^\n)]+\)",
+                            f"(TRUNCATED — 超分层预算，完整内容请见 `{patch_rel}` 或按需 `read_file`)",
+                            raw_for_clip,
+                            count=1,
+                        )
+                    byte_cap = max(2000, inline_diff_max_bytes)
+                    clipped_body = raw_for_clip.encode("utf-8")[:byte_cap].decode("utf-8", errors="ignore")
+                    clipped = clipped_body + f"\n... [truncated; full diff at `{patch_rel}`]"
                     inlined_texts.append(clipped)
                     used_bytes += len(clipped.encode("utf-8"))
                     omitted_lines.append(f"- `{entry['path']}` ({entry_bytes}B, `{tag}`, 已截断，完整见 `{patch_rel}`)")
@@ -4286,7 +5074,7 @@ try:
 ### 优先内联 Diff（生产代码优先，-U6 上下文，已内联 {used_bytes}B）
 ```diff
 {chr(10).join(inlined_texts) or "(empty diff)"}
-```"""
+```{func_ctx_block}"""
 
         return f"""### 变更文件与统计（Diff 体积 {bundle['patch_bytes']}B 超过内联阈值 {inline_diff_max_bytes}B，已分层落盘防窗口膨胀）
 - **完整补丁文件**: `{patch_rel}`（请按需分段 `read_file` 或直读重点修改函数体）
@@ -4294,20 +5082,21 @@ try:
 ```text
 {bundle.get("diff_stat") or ""}
 {bundle.get("staged_diff_stat") or ""}
-```"""
+```{func_ctx_block}"""
 
 
     _reviewer_noise_guard = (
-        "- **定向读取防窗口膨胀**：优先基于内联 Diff；**对上方已完整内联 Diff 的文件严禁执行无界整文件 `read_file`**，"
-        "仅在上下文不足需核验调用方或外围函数逻辑时按精确局部行号范围 `read_file(StartLine, EndLine)` 读取；"
+        "- **定向读取防窗口膨胀与防双重读**：优先基于内联 Diff 与上方「生产变更函数完整上下文」；**对标注 `COMPLETE` 已完整内联的新文件及已预注入完整函数体的生产代码，严禁再次 `read_file` 重读**；"
+        "**对上方已完整内联 Diff 的文件严禁执行无界整文件 `read_file`**，"
+        "仅在上下文不足需核验外部调用方或未展示的外围逻辑时按精确局部行号范围 `read_file(StartLine, EndLine)` 读取；"
         "探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，"
         "再执行有界 `read_file(StartLine, EndLine)` 仅读取变更涉及的函数或类完整上下文，**严禁对大文件（>800 行）逐段整文件通读**；\n"
-        "- **严禁重复探测与单轮并行批量读取**：变更文件清单、Diff 快照与 Phase 3.5 已通过门禁结果均已前置注入，"
-        "**严禁重复执行 `git status`、`git branch`、`git log`、`ls` 或已通过门禁命令**；"
-        "请将所有必需的只读源码核验（`read_file`/`read_slices`/`quick_outline`）**合并在单轮内并行批量发出，严禁多轮单工具串行**，"
+        "- **严禁重复探测与单轮并行批量读取（目标 1–2 轮收敛）**：变更文件清单、Diff 快照、生产改动函数完整上下文与 Phase 3.5 门禁状态均已前置注入，"
+        "**严禁重复执行 `git status`、`git branch`、`git log`、`ls` 或已通过/并行运行中的门禁命令**；"
+        "若确需核验外部调用方，请将所有必需的只读核验**合并在至多 1 轮内并行批量发出，随后直接输出评审 JSON（严禁多轮串行翻文件）**，"
         "将 R1 评审耗时压至 `<200s` 以保全 Work Agent `270s` TTL；\n"
-        "- **复用本地门禁结果**：上方已提供 Phase 3.5 本地门禁已通过的命令、耗时与日志路径，"
-        "**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（必要时仅查日志或跑最小定向单点验证）；\n"
+        "- **复用本地门禁结果**：上方已提供 Phase 3.5 本地门禁已通过/并行运行中的命令、耗时与日志路径，"
+        "**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（含并行运行中的全量门禁，必要时仅查日志或跑最小定向单点验证）；\n"
         "- **高信噪比输出收敛（压降高价输出 Token）**：`markdown_report` 保持紧凑结论导向"
         "（无阻断通过项仅用 1 行摘要或简表收口），**严禁逐文件/逐行复述已通过代码、严禁大段抄录原 Diff/源码块**，"
         "也勿将 `p0_issues`/`p1_issues`/`p2_issues` 全文在 `markdown_report` 中重复展开两遍。"
@@ -4380,26 +5169,7 @@ try:
         patch_rel: str,
         gate_summary_text: str,
     ) -> str:
-        if len(static_plan_text) <= 3000:
-            plan_summary = static_plan_text
-        else:
-            ac_lines = [
-                line.strip()
-                for line in static_plan_text.splitlines()
-                if re.search(r"\bAC-\d+\b", line)
-            ]
-            if ac_lines:
-                plan_summary = (
-                    f"（完整规划较长，已精简为 AC 摘要；完整文件位于 `{plan_path}`，仅按需有界 `read_file`）\n"
-                    + "\n".join(ac_lines[:40])
-                )
-                if len(plan_summary) > 3000:
-                    plan_summary = plan_summary[:3000] + f"\n... [truncated; full plan at `{plan_path}`]"
-            else:
-                plan_summary = (
-                    static_plan_text[:3000]
-                    + f"\n... [truncated; full plan at `{plan_path}`，仅按需有界 `read_file`]"
-                )
+        plan_summary = _build_compact_plan_summary(static_plan_text, plan_path, max_chars=3000)
 
         stat_parts = [
             s for s in (bundle.get("diff_stat") or "", bundle.get("staged_diff_stat") or "") if s.strip()
@@ -4576,6 +5346,7 @@ try:
 5. 返回 JSON（顶层必填 `standards` 与 `spec` 两个独立对象，分别设 `axis="standards"` 与 `axis="spec"`）。"""
 
 
+    pending_veto_recheck_notes: list[str] = []
     for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1)):
         # Save round diff patch deterministically
         diffs_dir = task_dir / "diffs"
@@ -4626,6 +5397,9 @@ try:
             else ("", 0)
         )
         prev_blocking_all = [*(final_review.get("p0_issues") or []), *(final_review.get("p1_issues") or [])] if (final_review and not is_p2_first_recheck) else []
+        if pending_veto_recheck_notes:
+            prev_blocking_all = [*prev_blocking_all, *pending_veto_recheck_notes]
+            pending_veto_recheck_notes = []
         oop_files = gate_res.get("out_of_plan_files") or []
 
         is_recheck_round = (not is_first_loop_round) or p2_fix_mode
@@ -5080,8 +5854,121 @@ try:
         )
 
         if verdict == "APPROVED" and blocking_count == 0:
+            if active_full_gate_task is not None:
+                log(f"[Local Gate R{round_num} Async] awaiting parallel full_verify before APPROVED...")
+                full_res = await active_full_gate_task.await_result()
+                active_full_gate_task = None
+                for ev in full_res.get("event_logs") or []:
+                    log(ev)
+                gate_res = _merge_gate_results(gate_res, full_res)
+                _update_failed_verify_sigs_from_gate(gate_res)
+                impl_handoff_rel = _write_impl_handoff(
+                    workspace_root, task_id, round_num, state, impl_res, diff_bundle, gate_res,
+                    preserve_suggested_commit=True,
+                    preserve_status=bool(gate_res["passed"]),
+                )
+                if gate_res["passed"]:
+                    log(f"[Local Gate R{round_num} Async] PASS (overlapped with Phase 4 Review)")
+                else:
+                    log(
+                        f"[Local Gate R{round_num} Async] VETO APPROVED -> "
+                        f"{len(gate_res['failures'])} full_verify failure(s); bouncing back to Work Agent"
+                    )
+                    state["status"] = "FIXING"
+                    _persist_state(workspace_root, task_id, state)
+                    veto_failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
+                    veto_timeout_sig = (
+                        (curr_patch_text, tuple(full_verify_cmds))
+                        if gate_res.get("timed_out_commands")
+                        else None
+                    )
+                    phase(f"3.5. Async Full Gate Veto Fix Bounce-Back ({models['implementer']} · R{round_num})")
+                    warm_veto_fix, cold_veto_fix = _build_local_gate_fix_prompts(
+                        round_num, veto_failure_text, "", diff_bundle
+                    )
+                    veto_impl_res, _ = await work_session.run_turn(
+                        warm_veto_fix,
+                        cold_veto_fix,
+                        IMPL_SCHEMA,
+                        f"AsyncGateVetoFix R{round_num}",
+                        watermark_override=local_gate_fix_watermark_tokens,
+                    )
+                    veto_impl_res, veto_diff_bundle, veto_gate_res, veto_impl_rel, _ = await _ensure_local_gate_and_handoff(
+                        round_num,
+                        veto_impl_res,
+                        preserve_suggested_commit=True,
+                        allow_parallel_full=False,
+                        initial_gate_fails=1,
+                        initial_prev_timeout_sig=veto_timeout_sig,
+                        allow_adopt_updated_cmds=True,
+                        handoff_round_if_changed=(round_num + 1 if round_num < loop_end_round else round_num),
+                        baseline_patch_for_round=curr_patch_text,
+                    )
+                    impl_res = veto_impl_res
+                    diff_bundle = veto_diff_bundle
+                    gate_res = veto_gate_res
+                    impl_handoff_rel = veto_impl_rel
+                    new_patch_after_veto = diff_bundle.get("full_patch") or ""
+                    if gate_res["passed"] and new_patch_after_veto == curr_patch_text:
+                        state["status"] = "APPROVED"
+                        _persist_state(workspace_root, task_id, state)
+                        log(f"[Local Gate R{round_num} Async] VETO RESOLVED (no code diff change; full_verify PASS) -> APPROVED")
+                        log(f"[Done] Task {task_id} APPROVED with 0 blocking issues at Round {round_num} (optional P2={p2_count}).")
+                        break
+                    if gate_res["passed"] and round_num < loop_end_round:
+                        prev_standards_passed = False
+                        prev_spec_passed = False
+                        pending_veto_recheck_notes = [
+                            f"[LocalGate] Round {round_num} 并行全量门禁 VETO 失败后，Work Agent 已修改代码并通过全量校验（新交接：`{impl_handoff_rel}`）；请重点核验本次增量修复是否符合规范且未破坏既有 AC。"
+                        ]
+                        log(f"[Local Gate R{round_num} Async] VETO fixed with code diff -> continuing to Round {round_num + 1} incremental re-review")
+                        continue
+                    final_review = dict(final_review)
+                    final_review["verdict"] = "ESCALATED"
+                    final_review["blocking_count"] = max(1, len(gate_res.get("failures") or []))
+                    state["status"] = "ESCALATED"
+                    state["last_review"] = final_review
+                    _persist_state(workspace_root, task_id, state)
+                    log(
+                        f"[Escalated] Task {task_id} vetoed by parallel full_verify at Round {round_num} "
+                        f"(gate_passed={gate_res['passed']})."
+                    )
+                    break
+
             log(f"[Done] Task {task_id} APPROVED with 0 blocking issues at Round {round_num} (optional P2={p2_count}).")
             break
+
+        async_gate_failures_block = ""
+        folded_async_timeout_sig: tuple[str, tuple[str, ...]] | None = None
+        if active_full_gate_task is not None:
+            if active_full_gate_task.is_done():
+                full_res = active_full_gate_task.wait_sync(0.0) or {}
+                active_full_gate_task = None
+                for ev in full_res.get("event_logs") or []:
+                    log(ev)
+                gate_res = _merge_gate_results(gate_res, full_res)
+                _update_failed_verify_sigs_from_gate(gate_res)
+                if round_num >= loop_end_round:
+                    impl_handoff_rel = _write_impl_handoff(
+                        workspace_root, task_id, round_num, state, impl_res, diff_bundle, gate_res,
+                        preserve_suggested_commit=True,
+                        preserve_status=True,
+                    )
+                if not gate_res["passed"]:
+                    log(f"[Local Gate R{round_num} Async] FAIL detected during Review -> folding into Phase 5 Fix")
+                    if full_res.get("timed_out_commands"):
+                        folded_async_timeout_sig = (curr_patch_text, tuple(full_verify_cmds))
+                    async_gate_failures_block = (
+                        "\n- **并行全量门禁同步检出失败项（请在本轮一并修复；若确系命令环境缺陷，允许在 `updated_full_verify_commands` 中返回修正命令）**：\n"
+                        + "\n".join(f"  - {f}" for f in (full_res.get("failures") or []))
+                    )
+            else:
+                log(
+                    f"[Local Gate R{round_num} Async] cancelling in-flight full_verify "
+                    "(Review requested changes -> freeing workspace & preserving Work Agent TTL)"
+                )
+                active_full_gate_task.cancel()
+                active_full_gate_task = None
 
         if round_num >= loop_end_round:
             log(
@@ -5146,8 +6033,14 @@ try:
         p1_bullets = "\n".join(f"- [P1] {item}" for item in p1_issues) or "- 无"
 
         active_full_verify_note = (
-            f"\n- **当前最新生效全量门禁命令（`full_verify_commands`）**: {full_verify_cmds}"
-            "（禁止将其改回初始规划中的旧命令；常规修复回合无需返回 `updated_full_verify_commands`）"
+            (
+                f"\n- **当前最新生效全量门禁命令（`full_verify_commands`）**: {full_verify_cmds}"
+                + (
+                    "（本轮含并行全量门禁失败折叠项：若确系命令环境缺陷，可在 `updated_full_verify_commands` 中返回修正后的完整命令列表，禁止回填已失败黑名单命令）"
+                    if async_gate_failures_block
+                    else "（禁止将其改回初始规划中的旧命令；常规修复回合无需返回 `updated_full_verify_commands`）"
+                )
+            )
             if full_verify_cmds
             else ""
         )
@@ -5157,7 +6050,7 @@ try:
 - **P0 阻断性问题**：
 {p0_bullets}
 - **P1 重要问题**{"（门禁必修复）" if blocking_policy != "P0" else "（当前 P0-only 策略可选）"}：
-{p1_bullets}{surgeon_block}{active_full_verify_note}
+{p1_bullets}{async_gate_failures_block}{surgeon_block}{active_full_verify_note}
 
 要求：
 1. 逐条彻底修复全部必修复项（P2 暂不改动，留待收尾后汇报用户）。
@@ -5173,7 +6066,7 @@ try:
             else ""
         )
         # Compact Checkpoint Reboot Prompt (only used if Work Agent cache TTL expired or context > watermark)
-        cold_fix_prompt = f"""{p2_work_static_prefix if p2_fix_mode else work_static_prefix}{p2_commit_reboot_block}
+        cold_fix_prompt = f"""{p2_work_static_prefix if p2_fix_mode else work_cold_fix_static_prefix}{p2_commit_reboot_block}
 
 ## 当前仓库净变更概览（Checkpoint Clean Reboot）
 {diff_bundle.get("diff_stat") or diff_bundle.get("status")}{cold_excerpt_block}
@@ -5182,8 +6075,12 @@ try:
 {warm_fix_prompt}"""
 
         impl_res, _ = await work_session.run_turn(warm_fix_prompt, cold_fix_prompt, IMPL_SCHEMA, f"Fix R{next_round}")
-        impl_res, diff_bundle, gate_res, impl_handoff_rel = await _ensure_local_gate_and_handoff(
-            next_round, impl_res, preserve_suggested_commit=bool(p2_fix_mode)
+        impl_res, diff_bundle, gate_res, impl_handoff_rel, active_full_gate_task = await _ensure_local_gate_and_handoff(
+            next_round,
+            impl_res,
+            preserve_suggested_commit=bool(p2_fix_mode),
+            allow_adopt_updated_cmds=bool(async_gate_failures_block),
+            initial_prev_timeout_sig=folded_async_timeout_sig,
         )
 
     final_review = final_review or {
@@ -5469,6 +6366,12 @@ try:
     if final_p2 and not ((p2_fix_mode or closeout_only) and closeout_result.get("cleaned")):
         log("OPTIONAL_P2_ISSUES:\n" + "\n".join(f"- P2-{idx}: {item}" for idx, item in enumerate(final_p2, start=1)))
 finally:
+    if active_full_gate_task is not None:
+        try:
+            active_full_gate_task.cancel()
+        except Exception:
+            pass
+        active_full_gate_task = None
     if state_path.exists():
         try:
             _exit_state = json.loads(state_path.read_text(encoding="utf-8"))

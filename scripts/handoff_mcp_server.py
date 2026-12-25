@@ -770,6 +770,9 @@ def _check_invalid_unittest_k_expr(cmd: str) -> str | None:
     return None
 
 
+PLAN_MAX_RECOMMENDED_CHARS = 7500
+
+
 def validate_plan_contract(
     workspace: Path,
     content: str,
@@ -785,6 +788,12 @@ def validate_plan_contract(
     warnings: list[str] = []
     if not ac_ids:
         warnings.append("Plan Handoff missing numbered acceptance criteria (expected AC-1, AC-2, ...).")
+    plan_chars = len(content or "")
+    if plan_chars > PLAN_MAX_RECOMMENDED_CHARS:
+        warnings.append(
+            f"Plan markdown length ({plan_chars} chars) exceeds recommended budget ({PLAN_MAX_RECOMMENDED_CHARS} chars); "
+            "keep concise to avoid downstream multi-agent context amplification."
+        )
 
     placeholder_patterns = ("<command>", "<test command>", "<lint", "运行测试", "运行相关测试", "tbd", "todo")
 
@@ -859,6 +868,7 @@ def validate_plan_contract(
     return {
         "contract_ok": len(warnings) == 0,
         "warnings": warnings,
+        "plan_chars": plan_chars,
         "ac_ids": ac_ids,
         "planned_files": sorted(set(norm_planned)),
         "missing_existing_files": missing_existing,
@@ -1234,6 +1244,13 @@ def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
             "standards_max_chars": 18000,
             "work_standards_max_chars": 8000,
             "recheck_standards_max_chars": 4000,
+            "target_range_context_lines": 15,
+            "target_range_max_file_chars": 14000,
+            "target_range_max_total_chars": 32000,
+            "new_file_inline_max_chars": 24000,
+            "prod_func_context_max_chars": 16000,
+            "local_gate_mode": "auto",
+            "local_gate_parallel_grace_seconds": 10.0,
             "inline_diff_max_bytes": 25000,
         },
         "git_baseline": git_baseline,

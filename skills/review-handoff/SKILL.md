@@ -15,7 +15,7 @@ description: >-
    - Round 1：调用 `get_workflow_state(task_id=..., docs_filter=["plan", "impl"])`；
    - Round ≥ 2（温热会话）：仅调用 `get_workflow_state(task_id=..., docs_filter=["impl"])` 并查看增量 Diff。
 3. **执行证据驱动的双轴评审**（中等及以下载荷建议单会话两轮：先审 Standards 轴、再审 Spec 轴以最大化前缀缓存；大 Diff > 35k 或 L 级建议并行双子审查员，且共享静态前缀前置）：
-   - **Axis 1 — Standards 轴**：用 `git diff -U6`（含 `--cached` 与新增未跟踪文件）及 `read_file` **读取复杂改动处的完整函数体/类上下文**，对照仓库规范文档、正确性/安全/并发底线与 Fowler Code Smells 基线。
+   - **Axis 1 — Standards 轴**：优先基于内联 Diff、新增文件 `COMPLETE` 完整内联（超 `24k` 仅给符号索引防双重读）与 0-Token 预注入的生产变更函数完整上下文审查，**严禁重复 `read_file` 已完整内联的新文件或已预注入完整函数体**；仅在需核验外部调用方时单轮并行有界读取（目标 1–2 轮收敛），对照仓库规范文档、正确性/安全/并发底线与 Fowler Code Smells 基线。
    - **Axis 2 — Spec 轴**：对照 `01-plan-handoff.md`、`AC-*` 与越界改动预警，核查缺失/部分实现、范围蔓延、行为偏差及复审修复验证（绝不被 Standards 轴掩盖）。
    - **证据门槛（强制）**：每条 P0/P1 必须具备 `file:line` + 可复现触发场景/违反条款 + 可验收修复标准；无实证的主观风格建议归入 P2，且 `p2_issues` 仅收录需要修改代码的可行动改进建议（经核验属合理必要适配、无需修改的说明仅写入 `markdown_report`）。
    - **Scope Lock（Round ≥ 2）**：禁止对未改动的老代码新开主观 P1，仅核验上轮阻断项与本轮修复引入的新回归。

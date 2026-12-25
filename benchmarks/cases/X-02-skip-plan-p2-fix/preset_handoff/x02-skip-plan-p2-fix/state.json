@@ -6,6 +6,21 @@
   "primary_implementer_model": "Gemini Helium (High)",
   "created_at": "2026-12-25T00:00:00+00:00",
   "updated_at": "2026-12-25T00:02:00+00:00",
+  "artifacts": {
+    "plan_handoff": ".handoff/x02-skip-plan-p2-fix/01-plan-handoff.md",
+    "impl_handoffs": [
+      ".handoff/x02-skip-plan-p2-fix/02-impl-handoff-r1.md"
+    ],
+    "reviews": [
+      ".handoff/x02-skip-plan-p2-fix/03-review-r1.md"
+    ],
+    "diffs": []
+  },
+  "sessions": {
+    "planner_session_id": null,
+    "implementer_session_id": null,
+    "reviewer_session_ids": []
+  },
   "last_review": {
     "verdict": "APPROVED",
     "p0_count": 0,

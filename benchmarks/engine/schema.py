@@ -23,7 +23,7 @@ VALID_CASE_KINDS: tuple[str, ...] = (
     "continuation",
 )
 VALID_ARM_KINDS: tuple[str, ...] = ("pdd", "baseline")
-VALID_PDD_PROFILES: tuple[str, ...] = ("balanced", "economy", "quality")
+VALID_PDD_PROFILES: tuple[str, ...] = ("balanced", "economy", "lean", "quality")
 
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/\-^~]+$")
 _INT_RE = re.compile(r"^-?\d+$")

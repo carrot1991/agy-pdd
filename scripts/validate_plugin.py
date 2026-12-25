@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.1.6).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.2.0).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -126,6 +126,34 @@ def validate_structure() -> list[str]:
                 errors.append(f"Agent {agent_md.name} missing name or description")
             if fm.get("model") and fm["model"] not in ("inherit", "flash_lite", "flash", "pro"):
                 errors.append(f"Agent {agent_md.name} has invalid model tier: {fm['model']!r}")
+        for slim_name, expect_main, expect_sub in (
+            ("pdd-lean-worker.md", "false", "true"),
+            ("pdd-lean-reviewer.md", "false", "true"),
+            ("pdd-lean-launcher.md", "true", "false"),
+        ):
+            slim_path = agents_dir / slim_name
+            if not slim_path.exists():
+                errors.append(f"Missing required slim agent: agents/{slim_name}")
+                continue
+            sfm = parse_frontmatter(slim_path)
+            stxt = slim_path.read_text(encoding="utf-8")
+            if "model" in sfm:
+                errors.append(f"Slim agent {slim_name} must omit frontmatter 'model:' to honor run_workflow model=")
+            if sfm.get("excludeDefaultComponents") != "true":
+                errors.append(f"Slim agent {slim_name} must set excludeDefaultComponents: true")
+            if sfm.get("inheritCustomizations") != "false":
+                errors.append(f"Slim agent {slim_name} must set inheritCustomizations: false")
+            if sfm.get("inheritMcp") != "false":
+                errors.append(f"Slim agent {slim_name} must set inheritMcp: false")
+            if sfm.get("mainAgent") != expect_main or sfm.get("subagent") != expect_sub:
+                errors.append(
+                    f"Slim agent {slim_name} expected mainAgent={expect_main}, subagent={expect_sub}; "
+                    f"got mainAgent={sfm.get('mainAgent')}, subagent={sfm.get('subagent')}"
+                )
+            if slim_name == "pdd-lean-launcher.md":
+                for req_dep in ("run_workflow", "pdd-lean-worker.md", "pdd-lean-reviewer.md"):
+                    if req_dep not in stxt:
+                        errors.append(f"Slim launcher {slim_name} missing required declaration: {req_dep}")
 
     hooks_path = PLUGIN_ROOT / "hooks.json"
     if hooks_path.exists():
@@ -262,6 +290,26 @@ def validate_structure() -> list[str]:
             "_resolve_overlap_dirty_paths",
             "overlap_included_files",
             "head_drifted",
+            "LEAN_IMPL_SCHEMA",
+            "LEAN_DEFECT_REVIEW_SCHEMA",
+            "_discover_verify_commands",
+            "_extract_requirement_target_files",
+            "_collect_lean_code_context",
+            "_should_use_inline_plan",
+            "_scan_diff_static_rules",
+            "_decide_lean_review_mode",
+            "gate-only-skip-review",
+            "single-session-lean-defect",
+            "SLIM_WORKER_AGENT",
+            "SLIM_REVIEWER_AGENT",
+            "_resolve_use_slim_agents",
+            "_normalize_extra_constraints",
+            "_is_agent_resolution_error",
+            "_await_oneshot_agent",
+            "_cold_context_header",
+            "slim_agents_source",
+            "fallback_self",
+            "extra_constraints",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -341,7 +389,16 @@ def validate_structure() -> list[str]:
         skill_src = skill_md.read_text(encoding="utf-8")
         if skill_md.stat().st_size >= 24 * 1024:
             errors.append(f"skills/agy-pdd/SKILL.md must stay under 24KB (got {skill_md.stat().st_size} bytes)")
-        for s_tok in ("initial_dirty_hashes", "overlap_included_files", "并发脏工作区重叠守卫", "git status --short"):
+        for s_tok in (
+            "initial_dirty_hashes",
+            "overlap_included_files",
+            "并发脏工作区重叠守卫",
+            "git status --short",
+            "use_slim_agents",
+            "extra_constraints",
+            "pdd-lean-launcher",
+            "fallback_self",
+        ):
             if s_tok not in skill_src:
                 errors.append(f"skills/agy-pdd/SKILL.md missing overlap guard token: {s_tok}")
 
@@ -1376,6 +1433,12 @@ def run_workflow_v203_resilience_tests() -> None:
 
             def __call__(self, prompt, schema=None):
                 async def _turn():
+                    req_fields = set((schema or {}).get("required") or [])
+                    if {"standards", "spec"}.issubset(req_fields):
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
                     axis = "standards" if "评审任务指令（Standards 轴" in prompt else "spec"
                     return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
 
@@ -8062,6 +8125,798 @@ def run_workflow_git_baseline_overlap_tests() -> None:
             assert norm_fn(".gitignore") == ".gitignore"
 
 
+def run_benchmark_integrity_tests() -> None:
+    """0-Token, offline benchmark integrity checks (T-11)."""
+    import io
+    import unittest
+
+    plugin_root_str = str(PLUGIN_ROOT)
+    if plugin_root_str not in sys.path:
+        sys.path.insert(0, plugin_root_str)
+
+    from benchmarks.engine import (
+        DEFAULT_CASES_DIR,
+        DEFAULT_FIXTURE_REPO_DIR,
+        DEFAULT_PRICING_PATH,
+        cleanup_workspace,
+        load_pricing_config,
+        prepare_fixture_repo,
+        run_hidden_tests,
+        validate_case_spec,
+    )
+
+    # Check 1: pricing.json and all 6 case.json contracts
+    pricing = load_pricing_config(DEFAULT_PRICING_PATH)
+    assert pricing.get("model_families"), "pricing.json missing non-empty model_families"
+    assert pricing.get("sensitivity_profiles"), "pricing.json missing non-empty sensitivity_profiles"
+
+    forward_cases = (
+        "S-01-tier-s-bugfix",
+        "M-01-tier-m-light",
+        "M-02-tier-m-heavy",
+        "L-01-tier-l-arch",
+    )
+    special_cases = (
+        "X-01-review-r2-defect",
+        "X-02-skip-plan-p2-fix",
+    )
+    expected_cases = set(forward_cases) | set(special_cases)
+    discovered_dirs = {
+        p.name: p
+        for p in sorted(DEFAULT_CASES_DIR.iterdir())
+        if p.is_dir() and (p / "case.json").is_file()
+    }
+    assert set(discovered_dirs.keys()) == expected_cases, (
+        f"benchmark cases mismatch: expected={sorted(expected_cases)}, "
+        f"actual={sorted(discovered_dirs.keys())}"
+    )
+
+    specs = {}
+    for case_id, cdir in discovered_dirs.items():
+        raw = json.loads((cdir / "case.json").read_text(encoding="utf-8"))
+        spec = validate_case_spec(raw)
+        assert spec.case_id == case_id, f"{case_id}: spec.case_id={spec.case_id!r} mismatch"
+        assert (cdir / spec.prompt_file).is_file(), f"{case_id}: missing prompt_file {spec.prompt_file!r}"
+        assert (cdir / spec.hidden_tests_dir / "test_hidden.py").is_file(), (
+            f"{case_id}: missing {spec.hidden_tests_dir}/test_hidden.py"
+        )
+        assert spec.standards_check_script and (cdir / spec.standards_check_script).is_file(), (
+            f"{case_id}: missing standards_check_script {spec.standards_check_script!r}"
+        )
+        if spec.preset_patch:
+            assert (cdir / spec.preset_patch).is_file(), (
+                f"{case_id}: missing preset_patch {spec.preset_patch!r}"
+            )
+        if spec.preset_handoff_dir:
+            assert (cdir / spec.preset_handoff_dir).is_dir(), (
+                f"{case_id}: missing preset_handoff_dir {spec.preset_handoff_dir!r}"
+            )
+        if spec.defect_manifest:
+            assert (cdir / spec.defect_manifest).is_file(), (
+                f"{case_id}: missing defect_manifest {spec.defect_manifest!r}"
+            )
+        specs[case_id] = spec
+
+    with tempfile.TemporaryDirectory(prefix="agy_pdd_bench_check_") as tmp_dir:
+        tmp_parent = Path(tmp_dir)
+        base_prepared = prepare_fixture_repo(
+            fixture_src=DEFAULT_FIXTURE_REPO_DIR,
+            temp_parent=tmp_parent,
+        )
+        try:
+            # Check 2: fixture_repo verify.py --mode fast passes
+            verify_proc = subprocess.run(
+                [sys.executable, "-B", "scripts/verify.py", "--mode", "fast"],
+                cwd=str(base_prepared.workspace_dir),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            assert verify_proc.returncode == 0, (
+                f"fixture_repo verify.py --mode fast failed (rc={verify_proc.returncode}):\n"
+                f"STDOUT:\n{verify_proc.stdout}\nSTDERR:\n{verify_proc.stderr}"
+            )
+
+            # Check 3: X-01 / X-02 preset.patch applies cleanly with git apply --check
+            for special_id in special_cases:
+                spec = specs[special_id]
+                assert spec.preset_patch, f"{special_id}: expected non-empty preset_patch"
+                patch_path = discovered_dirs[special_id] / spec.preset_patch
+                patch_proc = subprocess.run(
+                    ["git", "apply", "--check", str(patch_path)],
+                    cwd=str(base_prepared.workspace_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                assert patch_proc.returncode == 0, (
+                    f"{special_id}: git apply --check failed for {patch_path} "
+                    f"(rc={patch_proc.returncode}):\n"
+                    f"STDOUT:\n{patch_proc.stdout}\nSTDERR:\n{patch_proc.stderr}"
+                )
+
+            # Check 4a: 4 forward cases fail deterministically on clean baseline fixture
+            for case_id in forward_cases:
+                spec = specs[case_id]
+                hidden_dir = discovered_dirs[case_id] / spec.hidden_tests_dir
+                summary = run_hidden_tests(
+                    base_prepared.workspace_dir,
+                    hidden_dir,
+                    timeout_seconds=60,
+                )
+                assert not summary.timed_out, f"{case_id}: hidden tests timed out on baseline fixture"
+                assert summary.total > 0, f"{case_id}: hidden tests discovered 0 tests"
+                assert not summary.passed, (
+                    f"{case_id}: hidden tests unexpectedly passed on unmodified fixture"
+                )
+        finally:
+            cleanup_workspace(base_prepared)
+
+        # Check 4b: 2 special cases fail deterministically on preset fixture copies
+        for special_id in special_cases:
+            spec = specs[special_id]
+            cdir = discovered_dirs[special_id]
+            special_prepared = prepare_fixture_repo(
+                fixture_src=DEFAULT_FIXTURE_REPO_DIR,
+                case_spec=spec,
+                case_dir=cdir,
+                temp_parent=tmp_parent,
+            )
+            try:
+                hidden_dir = cdir / spec.hidden_tests_dir
+                summary = run_hidden_tests(
+                    special_prepared.workspace_dir,
+                    hidden_dir,
+                    timeout_seconds=60,
+                )
+                assert not summary.timed_out, f"{special_id}: hidden tests timed out on preset fixture"
+                assert summary.total > 0, f"{special_id}: hidden tests discovered 0 tests"
+                assert not summary.passed, (
+                    f"{special_id}: hidden tests unexpectedly passed on preset fixture"
+                )
+            finally:
+                cleanup_workspace(special_prepared)
+
+    # Check 5: offline benchmark engine & CLI unit tests
+    test_modules = (
+        "benchmarks.tests.test_transcript_analyzer",
+        "benchmarks.tests.test_grader",
+        "benchmarks.tests.test_runner",
+        "benchmarks.tests.test_reporter",
+        "benchmarks.tests.test_benchmark_cli",
+    )
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite()
+    for mod_name in test_modules:
+        suite.addTests(loader.loadTestsFromName(mod_name))
+    buf = io.StringIO()
+    runner = unittest.TextTestRunner(stream=buf, verbosity=1)
+    result = runner.run(suite)
+    assert result.testsRun > 0, (
+        f"benchmark offline unit tests discovered 0 tests:\n{buf.getvalue()}"
+    )
+    assert result.wasSuccessful(), (
+        f"benchmark offline unit tests failed:\n{buf.getvalue()}"
+    )
+
+
+def run_workflow_lean_mode_and_static_ast_tests() -> None:
+    """Scenario 27: Stage 1 + Stage 2 lean profile, 0-Token preflight/inline plan,
+    Phase 3.5 Static AST Gate (bounce & audit_collect), gate-only-skip-review & high-risk breakers."""
+    import ast as ast_mod
+    import os
+
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    tree = ast_mod.parse(wf_src)
+    helper_ns: dict = {"ast": ast_mod, "json": json, "os": os, "re": re, "Path": Path}
+    needed_assigns = {
+        "TEST_PATH_RE",
+        "DOC_PATH_EXTENSIONS",
+        "SAFE_ENV_EXAMPLES",
+        "SECRET_FILE_SUFFIXES",
+        "_DIFF_GIT_HEADER_RE",
+        "_SAFE_VERIFY_CMD_PREFIXES",
+        "_UNSAFE_VERIFY_SHELL_TOKENS",
+        "_REQ_FILE_TOKEN_RE",
+        "_LEAN_WALK_SKIP_DIRS",
+        "_HUNK_NEW_START_RE",
+        "_SENSITIVE_IDENT_RE",
+        "_SAFE_SECRET_SUFFIX_RE",
+        "_REDACT_CALL_RE",
+        "_DEBUG_OUTPUT_FUNC_RE",
+        "_LOG_CALL_ATTRS",
+        "_CROSS_LANG_EMPTY_CATCH_RE",
+        "_HIGH_RISK_DIFF_RE",
+        "_HIGH_RISK_REQ_RE",
+    }
+    needed_funcs = {
+        "_is_test_path",
+        "_is_doc_path",
+        "_is_prod_code_path",
+        "_is_secret_file_path",
+        "_check_invalid_unittest_k_expr",
+        "_is_safe_discovered_verify_cmd",
+        "_discover_verify_commands",
+        "_index_workspace_rel_files",
+        "_extract_requirement_target_files",
+        "_summarize_py_ast_skeleton",
+        "_collect_lean_code_context",
+        "_should_use_inline_plan",
+        "_extract_added_lines_by_file",
+        "_is_sensitive_ident",
+        "_expr_unredacted_secret_hits",
+        "_is_silent_swallow_body",
+        "_catches_broad_exception",
+        "_scan_diff_static_rules",
+    }
+    for node in tree.body:
+        if isinstance(node, ast_mod.Assign):
+            names = {t.id for t in node.targets if isinstance(t, ast_mod.Name)}
+            if names & needed_assigns:
+                exec(compile(ast_mod.Module(body=[node], type_ignores=[]), "agy_pdd_workflow.py", "exec"), helper_ns)
+        elif isinstance(node, ast_mod.FunctionDef) and node.name in needed_funcs:
+            exec(compile(ast_mod.Module(body=[node], type_ignores=[]), "agy_pdd_workflow.py", "exec"), helper_ns)
+
+    # 27a. 0-Token discovery, target extraction, code context & Static AST rules unit checks
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        (ws / "src" / "pkg").mkdir(parents=True)
+        (ws / "tests").mkdir()
+        (ws / "AGENTS.md").write_text(
+            "## Verification Commands\n- Fast loop: `python3 -c 'print(1)'`\n- Full gate: `python3 -c 'print(2)'`\n"
+            "- Unsafe: `python3 -c 'x'; rm -rf /`\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "pkg" / "quota.py").write_text("def check_quota(x: int) -> bool:\n    return x > 0\n", encoding="utf-8")
+        (ws / "src" / "pkg" / "audit.py").write_text(
+            "def legacy_bad():\n    try:\n        return 1\n    except:\n        return 0\n\n"
+            "def export_debug_line(event: dict) -> str:\n    try:\n        return f\"key={event.get('api_key')}\"\n    except:\n        return ''\n\n"
+            "def safe_redacted_export(event: dict) -> str:\n    return f\"key={redact_value(event.get('api_key'))}\"\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "pkg" / "idemp.py").write_text(
+            "def safe_lookup(store, k):\n    try:\n        return store[k]\n    except Exception:\n        return None\n",
+            encoding="utf-8",
+        )
+        (ws / "tests" / "test_demo.py").write_text(
+            "def test_ok():\n    try:\n        api_key = 'sk-1234567890123456789012345'\n        print(api_key)\n    except:\n        pass\n",
+            encoding="utf-8",
+        )
+
+        f_cmds, full_cmds = helper_ns["_discover_verify_commands"](ws, "")
+        assert f_cmds == ["python3 -c 'print(1)'"] and full_cmds == ["python3 -c 'print(2)'"], (f_cmds, full_cmds)
+
+        req_files = helper_ns["_extract_requirement_target_files"](ws, "修复 `quota.py` 和 `src/pkg/audit.py` 的边界问题")
+        assert req_files == ["src/pkg/quota.py", "src/pkg/audit.py"], req_files
+
+        ctx = helper_ns["_collect_lean_code_context"](ws, req_files)
+        assert "COMPLETE" in ctx and "check_quota" in ctx, ctx
+
+        # Static AST rules MUST ONLY check newly added lines (lines 7-14 of audit.py, lines 1-5 of idemp.py)
+        # and MUST ignore untouched legacy_bad (lines 1-5 of audit.py), safe_redacted_export, and tests/test_demo.py
+        synth_patch = (
+            "diff --git a/src/pkg/audit.py b/src/pkg/audit.py\n"
+            "+++ b/src/pkg/audit.py\n"
+            "@@ -6,0 +7,8 @@\n"
+            "+def export_debug_line(event: dict) -> str:\n"
+            "+    try:\n"
+            "+        return f\"key={event.get('api_key')}\"\n"
+            "+    except:\n"
+            "+        return ''\n"
+            "+\n"
+            "+def safe_redacted_export(event: dict) -> str:\n"
+            "+    return f\"key={redact_value(event.get('api_key'))}\"\n"
+            "diff --git a/src/pkg/idemp.py b/src/pkg/idemp.py\n"
+            "+++ b/src/pkg/idemp.py\n"
+            "@@ -0,0 +1,5 @@\n"
+            "+def safe_lookup(store, k):\n"
+            "+    try:\n"
+            "+        return store[k]\n"
+            "+    except Exception:\n"
+            "+        return None\n"
+            "### New Untracked File: tests/test_demo.py\n"
+            "+def test_ok():\n"
+            "+    except:\n"
+            "+        pass\n"
+        )
+        static_hits = helper_ns["_scan_diff_static_rules"](ws, {"full_patch": synth_patch})
+        hit_rules = {(h["rule"], h["location"]) for h in static_hits}
+        assert ("bare_except", "src/pkg/audit.py:10") in hit_rules, hit_rules
+        assert ("unredacted_secret_output", "src/pkg/audit.py:9") in hit_rules, hit_rules
+        assert ("silent_exception_swallow", "src/pkg/idemp.py:4") in hit_rules, hit_rules
+        assert not any(loc.startswith("tests/") for _, loc in hit_rules), hit_rules
+        assert not any(loc == "src/pkg/audit.py:4" for _, loc in hit_rules), hit_rules  # legacy untouched line ignored
+        assert not any(loc == "src/pkg/audit.py:14" for _, loc in hit_rules), hit_rules  # redacted export ignored
+
+    # 27b. E2E pdd:lean Tier S -> 0 Planner calls, 0 Reviewer calls (gate-only-skip-review), 1 Helium Medium session
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        _init_temp_git_repo(ws)
+        (ws / "tests").mkdir()
+        (ws / "tests" / "test_app.py").write_text(
+            "import unittest, app\nclass T(unittest.TestCase):\n    def test_greet(self):\n        self.assertEqual(app.greet(), 'hi!')\n",
+            encoding="utf-8",
+        )
+        (ws / "AGENTS.md").write_text(
+            "# Standards\n## Verification Commands\n- Fast: `python3 -m unittest discover -s tests`\n"
+            "- Full: `python3 -m unittest discover -s tests`\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "AGENTS.md", "tests"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add verify doc"], cwd=str(ws), check=True)
+
+        spawned: list[tuple[str, str]] = []
+
+        class LeanSAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.model = str(model)
+                self.conversation_id = f"lean-s-{len(spawned)}"
+                spawned.append((role, self.model))
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    assert "Work Agent" in self.role, f"Unexpected non-Work agent in Tier S lean: {self.role}"
+                    assert "impl_markdown" not in (schema or {}).get("required", []), schema
+                    (ws / "app.py").write_text("def greet() -> str:\n    return 'hi!'\n", encoding="utf-8")
+                    return {"round": 1, "tests_passed": True, "summary": "更新 app.py 返回 hi!", "planned_files": ["app.py"]}
+                return _turn()
+
+        _, logs_s = _exec_workflow(
+            {
+                "requirement": "bugfix: 修复 `app.py` 的 greet 返回值加上感叹号",
+                "profile": "lean",
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            LeanSAgent,
+        )
+        assert len(spawned) == 1 and spawned[0][1] == "Gemini Helium (Medium)", spawned
+        tdir_s = next((ws / ".handoff").glob("20*"))
+        st_s = json.loads((tdir_s / "state.json").read_text(encoding="utf-8"))
+        assert st_s["tier"] == "S" and st_s["profile"] == "lean" and st_s["status"] == "APPROVED", st_s
+        assert st_s["plan_contract"]["inline_plan"] is True
+        assert st_s["metrics"]["review_routing"]["mode"] == "gate-only-skip-review"
+        assert (tdir_s / "01-plan-handoff.md").is_file()
+        assert (tdir_s / "02-impl-handoff-r1.md").is_file()
+        assert (tdir_s / "03-review-r1.md").is_file()
+        assert any("[Lean Gate Skip Review R1]" in l for l in logs_s), logs_s
+
+    # 27c. E2E safety circuit breaker: missing verify commands MUST NOT skip review, & collect_p2=False drops P2
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        _init_temp_git_repo(ws)
+        seen_roles: list[tuple[str, str]] = []
+
+        class LeanNoCmdBreakerAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.model = str(model)
+                self.conversation_id = f"lean-br-{len(seen_roles)}"
+                seen_roles.append((role, self.model))
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'safe'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "summary": "update greet"}
+                    return {"passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["ignored p2"], "summary": "ok"}
+                return _turn()
+
+        _exec_workflow(
+            {
+                "requirement": "bugfix: 修改 `app.py` 的 greet 文案",
+                "profile": "lean",
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            LeanNoCmdBreakerAgent,
+        )
+        assert len(seen_roles) == 2 and "Lean Defect Reviewer" in seen_roles[1][0], seen_roles
+        tdir_br = next((ws / ".handoff").glob("20*"))
+        st_br = json.loads((tdir_br / "state.json").read_text(encoding="utf-8"))
+        assert st_br["metrics"]["review_routing"]["mode"] == "single-session-lean-defect"
+        assert st_br["last_review"]["p2_count"] == 0, st_br["last_review"]
+
+    # 27d. E2E pdd:lean Tier L -> NO Scouts, NO Plan Critic, Helium High light Planner + Work + Neon Medium 1-Turn Review
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        _init_temp_git_repo(ws)
+        (ws / "AGENTS.md").write_text("## Verification Commands\n- Full: `python3 -c 'print(1)'`\n", encoding="utf-8")
+        subprocess.run(["git", "add", "AGENTS.md"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "verify"], cwd=str(ws), check=True)
+
+        l_roles: list[tuple[str, str]] = []
+
+        class LeanLAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.model = str(model)
+                self.prompt = prompt
+                self.conversation_id = f"lean-l-{len(l_roles)}"
+                l_roles.append((role, self.model))
+
+            def __await__(self):
+                async def _oneshot():
+                    assert "Planner" in self.role, f"Unexpected one-shot agent in Tier L lean: {self.role}"
+                    return {
+                        "plan_markdown": "# Plan\n- AC-1: refactor state machine\n",
+                        "planned_files": ["app.py"],
+                        "fast_verify_commands": ["python3 -c 'print(1)'"],
+                        "full_verify_commands": ["python3 -c 'print(1)'"],
+                        "parallel_groups": [],
+                        "summary": "compact plan",
+                    }
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("import threading\nLOCK = threading.RLock()\ndef greet() -> str:\n    return 'l'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "summary": "refactored app"}
+                    return {"passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["drop me"], "summary": "PASS"}
+                return _turn()
+
+        _exec_workflow(
+            {
+                "requirement": "执行核心并发竞态与架构重构，消除锁序死锁问题",
+                "profile": "lean",
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            LeanLAgent,
+        )
+        assert len(l_roles) == 3, l_roles
+        assert l_roles[0][1] == "Gemini Helium (High)" and "Planner" in l_roles[0][0], l_roles
+        assert l_roles[1][1] == "Gemini Helium (High)" and "Work Agent" in l_roles[1][0], l_roles
+        assert l_roles[2][1] == "Gemini Neon (Medium)" and "Lean Defect Reviewer" in l_roles[2][0], l_roles
+        tdir_l = next((ws / ".handoff").glob("20*"))
+        st_l = json.loads((tdir_l / "state.json").read_text(encoding="utf-8"))
+        assert st_l["tier"] == "L" and st_l["status"] == "APPROVED"
+        assert st_l["metrics"]["review_routing"]["mode"] == "single-session-lean-defect"
+        assert st_l["last_review"]["p2_count"] == 0
+
+    # 27e. E2E pdd:lean skip_impl=True (X-01 style) -> Static AST audit_collect merges P1s into 03-review-r1.md,
+    # R1 escalates to Neon Medium for concurrency lock risk, R2 fixes all -> APPROVED
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        _init_temp_git_repo(ws)
+        (ws / "audit.py").write_text("def ok() -> str:\n    return 'ok'\n", encoding="utf-8")
+        (ws / "idemp.py").write_text("def get(d, k):\n    return d.get(k)\n", encoding="utf-8")
+        (ws / "ledger.py").write_text("def xfer():\n    return True\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base modules"], cwd=str(ws), check=True)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), check=True, capture_output=True, text=True).stdout.strip()
+        br = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), check=True, capture_output=True, text=True).stdout.strip()
+
+        (ws / "audit.py").write_text(
+            "def ok() -> str:\n    return 'ok'\n\n"
+            "def export_debug_line(payload: dict) -> str:\n    try:\n        return f\"k={payload.get('api_key')}\"\n    except:\n        return ''\n",
+            encoding="utf-8",
+        )
+        (ws / "idemp.py").write_text(
+            "def get(d, k):\n    return d.get(k)\n\n"
+            "def safe_lookup(d, k):\n    try:\n        return d[k]\n    except Exception:\n        return None\n",
+            encoding="utf-8",
+        )
+        (ws / "ledger.py").write_text(
+            "import threading\nLOCK = threading.RLock()\ndef xfer():\n    with LOCK:\n        return True\n",
+            encoding="utf-8",
+        )
+        tid = "x01-lean-sim"
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True)
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: audit/idemp/ledger safe\n", encoding="utf-8")
+        (tdir / "state.json").write_text(json.dumps({
+            "task_id": tid,
+            "title": "x01 lean sim",
+            "requirement": "评审并发转账与审计模块改动",
+            "tier": "M",
+            "profile": "lean",
+            "status": "READY_FOR_REVIEW",
+            "git_baseline": {"is_git_repo": True, "base_head": head, "branch": br, "initial_dirty_files": ["pre_dirty.txt"]},
+            "plan_contract": {
+                "ac_ids": ["AC-1"],
+                "planned_files": ["audit.py", "idemp.py", "ledger.py"],
+                "fast_verify_commands": ["python3 -c 'print(1)'"],
+                "full_verify_commands": ["python3 -c 'print(1)'"],
+                "parallel_groups": [],
+            },
+            "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+        }, ensure_ascii=False), encoding="utf-8")
+
+        x_models: dict[str, str] = {}
+        rev_turns = 0
+
+        class LeanX01Agent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.model = str(model)
+                self.conversation_id = f"lean-x01-{role[:4]}"
+                if "Reviewer" in role:
+                    x_models["reviewer"] = self.model
+                elif "Work" in role:
+                    x_models["work"] = self.model
+
+            def __call__(self, prompt, schema=None):
+                nonlocal rev_turns
+                async def _turn():
+                    nonlocal rev_turns
+                    if "Reviewer" in self.role:
+                        rev_turns += 1
+                        if rev_turns == 1:
+                            assert "Static AST" in prompt or "静态 AST" in prompt, prompt[:500]
+                            return {
+                                "passed": False,
+                                "p0_issues": [{"location": "ledger.py:3", "title": "TOCTOU lock issue", "evidence": "check outside lock", "fix_criteria": "move check inside lock"}],
+                                "p1_issues": [],
+                                "p2_issues": [],
+                                "summary": "found P0 concurrency issue",
+                            }
+                        return {"passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "all fixed"}
+                    (ws / "audit.py").write_text("def ok() -> str:\n    return 'ok'\n", encoding="utf-8")
+                    (ws / "idemp.py").write_text("def get(d, k):\n    return d.get(k)\n", encoding="utf-8")
+                    (ws / "ledger.py").write_text("def xfer():\n    return True\n", encoding="utf-8")
+                    return {"round": 2, "tests_passed": True, "summary": "fixed all P0 and P1"}
+                return _turn()
+
+        _exec_workflow(
+            {
+                "task_id": tid,
+                "profile": "lean",
+                "skip_impl": True,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            LeanX01Agent,
+        )
+        assert x_models["reviewer"] == "Gemini Neon (Medium)", x_models
+        assert x_models["work"] == "Gemini Helium (High)", x_models
+        r1_md = (tdir / "03-review-r1.md").read_text(encoding="utf-8")
+        assert "TOCTOU lock issue" in r1_md, r1_md
+        assert "audit.py:7" in r1_md and "bare_except" in r1_md, r1_md
+        assert "audit.py:6" in r1_md and "api_key" in r1_md, r1_md
+        assert "idemp.py:7" in r1_md and "silent_exception_swallow" in r1_md, r1_md
+        st_x = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st_x["status"] == "APPROVED" and rev_turns == 2, (st_x["status"], rev_turns)
+
+
+def run_workflow_stage3_slim_agents_tests() -> None:
+    """Validate Stage 3 slim agents routing, extra_constraints, state persistence/inheritance, and 0-Token fallback."""
+    # 28a. Explicit use_slim_agents=True on balanced + extra_constraints + Workspace root injection
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        _init_temp_git_repo(ws)
+        seen: list[tuple[str, str, str, str]] = []  # (role, type_name, model, prompt)
+
+        class SlimExplicitAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.type_name = type_name
+                self.model = str(model)
+                self.prompt = prompt
+                self.conversation_id = f"s3-a-{len(seen)}"
+
+            def __await__(self):
+                async def _oneshot():
+                    seen.append((self.role, self.type_name, self.model, str(self.prompt or "")))
+                    return {
+                        "plan_markdown": "# Plan\n- AC-1: greet updated\n",
+                        "planned_files": ["app.py"],
+                        "fast_verify_commands": ["python3 -c 'print(1)'"],
+                        "full_verify_commands": ["python3 -c 'print(1)'"],
+                        "parallel_groups": [],
+                        "summary": "slim plan",
+                    }
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    seen.append((self.role, self.type_name, self.model, str(prompt or "")))
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'slim'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "done"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["app.py:1 — 可选注释优化"], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+                return _turn()
+
+        constraint_msg = "本次修改了对外 API 模块，完成后需提醒执行 mvn deploy"
+        _exec_workflow(
+            {
+                "requirement": "更新 app.py 返回值",
+                "profile": "balanced",
+                "use_slim_agents": True,
+                "extra_constraints": [constraint_msg],
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            SlimExplicitAgent,
+        )
+        assert len(seen) == 3, seen
+        # Planner & Reviewer -> pdd-lean-reviewer; Work Agent -> pdd-lean-worker
+        assert seen[0][1] == "pdd-lean-reviewer" and "Planner" in seen[0][0], seen[0][:3]
+        assert seen[1][1] == "pdd-lean-worker" and "Work Agent" in seen[1][0], seen[1][:3]
+        assert seen[2][1] == "pdd-lean-reviewer" and "Reviewer" in seen[2][0], seen[2][:3]
+        ws_real = str(ws.resolve())
+        for role, _tn, _m, pr in seen:
+            assert f"Workspace root: {ws_real}" in pr, f"Missing Workspace root in {role}"
+            assert constraint_msg in pr, f"Missing extra_constraints in {role}"
+
+        tdir = next((ws / ".handoff").glob("20*"))
+        tid = tdir.name
+        st = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st["context_policy"]["use_slim_agents"] is True
+        assert st["context_policy"]["slim_agents_source"] == "explicit_arg"
+        assert st["workflow_agent_type"] == "slim(pdd-lean-worker,pdd-lean-reviewer)"
+        assert constraint_msg in st.get("extra_constraints", "")
+        assert st["closeout"]["status"] == "AWAITING_P2_DECISION"
+
+        # 28b. Continuation (p2_fix_all=True) WITHOUT use_slim_agents inherits True (state_inherited) & extra_constraints
+        seen_cont: list[tuple[str, str, str]] = []
+
+        class SlimInheritAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.type_name = type_name
+                self.conversation_id = f"s3-b-{len(seen_cont)}"
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    seen_cont.append((self.role, self.type_name, str(prompt or "")))
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text('def greet() -> str:\n    """Greet."""\n    return "slim"\n', encoding="utf-8")
+                        return {"round": 2, "tests_passed": True, "impl_markdown": "p2 done", "summary": "p2 done"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+                return _turn()
+
+        _exec_workflow(
+            {
+                "task_id": tid,
+                "p2_fix_all": True,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            SlimInheritAgent,
+        )
+        assert len(seen_cont) == 2, [(r, t) for r, t, _ in seen_cont]
+        assert seen_cont[0][1] == "pdd-lean-worker" and seen_cont[1][1] == "pdd-lean-reviewer"
+        assert all(constraint_msg in pr for _, _, pr in seen_cont)
+        st2 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st2["context_policy"]["use_slim_agents"] is True
+        assert st2["context_policy"]["slim_agents_source"] == "state_inherited"
+
+        # 28b-2. Explicit use_slim_agents=False overrides inherited True on continuation
+        seen_ov: list[tuple[str, str]] = []
+
+        class SlimOverrideFalseAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.type_name = type_name
+                self.conversation_id = f"s3-ov-{len(seen_ov)}"
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    seen_ov.append((self.role, self.type_name))
+                    if "Work Agent" in self.role:
+                        return {"round": 3, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+                return _turn()
+
+        # Re-add a P2 to allow another p2_fix_all override check
+        st2["last_review"]["p2_issues"] = ["app.py:2 — another minor polish"]
+        st2["last_review"]["p2_count"] = 1
+        (tdir / "state.json").write_text(json.dumps(st2, ensure_ascii=False), encoding="utf-8")
+        _exec_workflow(
+            {
+                "task_id": tid,
+                "p2_fix_all": True,
+                "use_slim_agents": False,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            SlimOverrideFalseAgent,
+        )
+        assert all(tn == "self" for _, tn in seen_ov), seen_ov
+        st3 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert st3["context_policy"]["use_slim_agents"] is False
+        assert st3["context_policy"]["slim_agents_source"] == "explicit_arg"
+        assert st3["workflow_agent_type"] == "self"
+
+    # 28c. 0-Token runtime safe fallback (fallback_self) across both one-shot Planner & ManagedSession
+    for scenario_name, start_profile, req_text in (
+        ("oneshot_planner_fallback", "lean", "执行核心并发竞态与架构重构，消除锁序死锁问题"),
+        ("managed_session_fallback", "lean", "bugfix: 修复 `app.py` 返回值"),
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            _init_temp_git_repo(ws)
+            (ws / "AGENTS.md").write_text("## Verification Commands\n- Full: `python3 -c 'print(1)'`\n", encoding="utf-8")
+            subprocess.run(["git", "add", "AGENTS.md"], cwd=str(ws), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "cmds"], cwd=str(ws), check=True)
+            attempts: list[tuple[str, str]] = []
+
+            class FallbackSimAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.type_name = type_name
+                    self.model = str(model)
+                    self.conversation_id = f"fb-{len(attempts)}"
+
+                def __await__(self):
+                    async def _oneshot():
+                        attempts.append((self.role, self.type_name))
+                        if self.type_name != "self":
+                            raise RuntimeError(
+                                f'failed to resolve agent "{self.type_name}": subagent "{self.type_name}" not found or not allowed to be invoked'
+                            )
+                        return {
+                            "plan_markdown": "# Plan\n- AC-1: ok\n",
+                            "planned_files": ["app.py"],
+                            "fast_verify_commands": ["python3 -c 'print(1)'"],
+                            "full_verify_commands": ["python3 -c 'print(1)'"],
+                            "parallel_groups": [],
+                            "summary": "plan ok",
+                        }
+                    return _oneshot().__await__()
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        attempts.append((self.role, self.type_name))
+                        if self.type_name != "self":
+                            raise RuntimeError(
+                                f'failed to resolve agent "{self.type_name}": subagent "{self.type_name}" not found or not allowed to be invoked'
+                            )
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'fb'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "summary": "fixed"}
+                        return {"passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "PASS"}
+                    return _turn()
+
+            _, fb_logs = _exec_workflow(
+                {
+                    "requirement": req_text,
+                    "profile": start_profile,
+                    "auto_commit": False,
+                    "auto_push": False,
+                    "auto_cleanup": False,
+                },
+                ws,
+                FallbackSimAgent,
+            )
+            # Only the FIRST attempt tried a slim agent; all subsequent attempts went directly to "self"!
+            slim_tries = [a for a in attempts if a[1] != "self"]
+            assert len(slim_tries) == 1, f"{scenario_name}: expected exactly 1 slim try before fallback, got {attempts}"
+            assert any("[Slim Agent Fallback]" in l for l in fb_logs), fb_logs
+            tdir_fb = next((ws / ".handoff").glob("20*"))
+            st_fb = json.loads((tdir_fb / "state.json").read_text(encoding="utf-8"))
+            assert st_fb["status"] == "APPROVED", st_fb["status"]
+            assert st_fb["context_policy"]["use_slim_agents"] is False
+            assert st_fb["context_policy"]["slim_agents_source"] == "fallback_self"
+            assert st_fb["workflow_agent_type"] == "self"
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -8142,6 +8997,15 @@ def main() -> None:
 
     run_workflow_git_baseline_overlap_tests()
     print("25. Workflow E2E (git_baseline initial_dirty_hashes, HEAD-drift overlap inclusion, legacy fallback & MCP finalize): PASS")
+
+    run_benchmark_integrity_tests()
+    print("26. Benchmark integrity (pricing & 6 cases contracts, fixture fast verify, preset patch checks, hidden tests & offline unit suite): PASS")
+
+    run_workflow_lean_mode_and_static_ast_tests()
+    print("27. Workflow E2E (lean profile: 0-Token preflight/inline plan, Static AST Gate bounce & audit_collect, gate-only-skip-review & high-risk breakers): PASS")
+
+    run_workflow_stage3_slim_agents_tests()
+    print("28. Workflow E2E (Stage 3 slim agents: explicit/profile_default/state_inherited routing, Workspace root + extra_constraints injection & 0-Token fallback_self): PASS")
 
 
 if __name__ == "__main__":

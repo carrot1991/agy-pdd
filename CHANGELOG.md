@@ -9,6 +9,27 @@
 
 ## [Unreleased]
 
+## [v2.2.0] - 2026-12-25
+
+### 新增
+- **`lean` 极省主力档与 0-Token 静态门禁（Stage 1 + Stage 2）**：新增 `profile="lean"`（单桶锁模：Tier S 全员 `Helium Medium`、Tier M 全员 `Helium High`、Tier L `Helium High` 轻规划/实施 + `Neon Medium` 单 Turn 审；默认关闭 L 级 Scout / Plan Critic 与 P2 收集、`plan_max_chars=2500`、`max_rounds=2`、精简 `LEAN_IMPL_SCHEMA` / `LEAN_DEFECT_REVIEW_SCHEMA`）；支持 S 级与明确需求 M 级 0-Token 预注测试命令与目标文件骨架直通单会话 `Plan-Then-Act`（`inline_plan_mode="auto"`）；S/M 轻/局部 P2 在全量测试与 0-Token AST 静态门禁全绿且无高危并发/安全信号时走 `gate-only-skip-review` 免审直通，高危/无测试信号自动熔断升级 LLM 缺陷评审。全档位默认开启 Phase 3.5 `enable_static_ast_gate=True`（0-Token Python AST 静态拦截新增生产代码裸 `except:`、静默吞异常、未脱敏密钥输出，`skip_impl=True` 自动进入 `audit_collect` 合并入 `03-review-r1.md`）。
+- **极简子 Agent 冷启动压缩体系与 0-Token 安全回退（Stage 3）**：新增 `agents/pdd-lean-worker.md`（读写+命令 5 工具）、`agents/pdd-lean-reviewer.md`（只读+命令 3 工具）与 CLI 专用极简调度外壳 `agents/pdd-lean-launcher.md`（均开启 `excludeDefaultComponents: true`、`inheritCustomizations: false`、`inheritMcp: false` 且省略 `model:` 字段，实测子会话冷启动从 `31.2k` 压至 `3.4k–4.3k`、降幅 `-86% ~ -89%`，CLI 外壳冷启动从 `32.4k` 压至 `1.1k`、降幅 `-96.6%` 并精确服从调用方 `(model, effort)`）。
+  - **三层决策与持久化继承**：主 Agent 显式传入 `Args["use_slim_agents"]`（`explicit_arg`） > 续跑任务继承 `state["context_policy"]["use_slim_agents"]`（`state_inherited`，防 `skip_impl`/`p2_fix_all` 模式漂移） > `profile` 兜底（`lean`/`economy` → `True`，`balanced`/`quality` → `False`，`profile_default`）；
+  - **全局规则透传与去 `pwd` 优化**：新增 `Args["extra_constraints"]` 透传 1–2 句个人全局规则摘要（持久化于 `state["extra_constraints"]`），冷启动首行自动注入 `Workspace root: <abs>` 消除多余 `pwd` 探测；
+  - **0-Token 静默安全回退**：运行期若未注册极简 Agent，自动降级至 `type_name="self"` 并落盘 `slim_agents_source="fallback_self"`。
+- **双轨基准测试体系与 `v2.1.6` / `v2.2.0-lean` 脱敏基线快照**：新增零外部依赖 `benchmarks/` 套件与统一 CLI `scripts/benchmark.py`（`list` / `run` / `prepare` / `grade` / `analyze` / `compare` / `snapshot`），内置多模块靶场 `ledgerflow` 6 题场景与物理隔离隐藏测试，支持 `--pdd-wrapper-model` / `--pdd-wrapper-agent` 精细配置；固化 `benchmarks/baselines/v2.1.6.{json,md}` 与 `benchmarks/baselines/v2.2.0-lean.{json,md}`（`v2.2.0-lean` 实测 `6/6 PASS`，全量 6 题较 `v2.1.6` 降耗 `-78.6%`、正向 4 题降耗 `-80.0%`、较无评审基线降耗 `-62.2%` 且提速 `-31.7%`）。
+
+### 优化
+- **跨会话同族系统前缀缓存治理**：持久化 `state["model_last_active_at"]`，在 `cross_session_prefix_cache_ttl_seconds=180` 温热窗内自动保活/复用同族温热前缀缓存（跳过轻量 P2 冷降档、复用温热同族 `p2_reviewer` / `Plan Critic` / Committer），并同步观测 `cold_start_cache`。
+- **分层并行本地门禁与 Work/Reviewer 0-Token 预注入**：默认 `local_gate_mode="auto"` 先跑快速门禁并在 10s 宽限后将额外耗时全量命令与 Phase 4 Review 并行重叠保 TTL（`APPROVED` 前强制汇合可 VETO）；Work R1 支持 `target_ranges` 0-Token 源码摘录预注入（`14k`/`32k` 预算 + 未注入清单）；Phase 4 预注入改动生产函数完整上下文（`prod_func_context_max_chars=16000`）并对 `<=24k` 新增文件标注 `COMPLETE` 禁双重读；按角色分级规范预算（`18k`/`8k`/`4k`）并折叠非编码知识文档；`skills/agy-pdd/SKILL.md` 严控 `< 24KB` 加载上限。
+
+### 修复
+- **并发脏工作区重叠文件防漏审漏提**：`git_baseline` 新增 `initial_dirty_hashes`（SHA-256），当初始脏文件被本任务二次修改或中途并发提交引起 `HEAD` 相对 `base_head` 漂移后重叠文件被重新修改时，自动纳入评审 Diff、密钥守卫与暂存提交，并输出 `overlap_included_files` 诊断。
+- **TTL、R2 收敛与可观测性口径加固**：以 `idle` 作为分段 TTL 主判据（`240s`/`210s`/`150s`）；R2+ 双会话均过期且生产净增量 `<= 15KB` 自动收敛为单 Turn 合并复审；保留 `primary_implementer_model` 防止轻量 P2 降档覆盖 `AI-Model` Trailer；`obs(calls, cold_start_in, eff_in)` 仅统计本次运行 `run_session_ids`。
+
+### 工程化
+- **回归测试扩展至 28 组 E2E + 79 项基准单测**：`scripts/validate_plugin.py` 扩展至 28 组全链路校验（新增阶段 1/2/3 与基准完整性回归），`benchmarks/tests/` 补齐 79 项零 Token 单元测试。
+
 ## [v2.1.6] - 2026-12-24
 
 ### 优化
@@ -130,7 +151,8 @@
 ### 新增
 - 重构为 Cache-First、Tier-Routed（S/M/L）、0-Token 本地门禁与 0-Token Python Gatekeeper 双轴评审闭环架构。
 
-[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.1.6...main
+[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.2.0...main
+[v2.2.0]: https://github.com/carrot1991/agy-pdd/compare/v2.1.6...v2.2.0
 [v2.1.6]: https://github.com/carrot1991/agy-pdd/compare/v2.1.5...v2.1.6
 [v2.1.5]: https://github.com/carrot1991/agy-pdd/compare/v2.1.4...v2.1.5
 [v2.1.4]: https://github.com/carrot1991/agy-pdd/compare/v2.1.3...v2.1.4

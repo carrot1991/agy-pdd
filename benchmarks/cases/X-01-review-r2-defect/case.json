@@ -16,6 +16,7 @@
     "skip_impl": true
   },
   "workflow_args": {
+    "task_id": "x01-review-r2-defect",
     "skip_impl": true
   },
   "applicable_arms": ["pdd"]

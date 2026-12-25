@@ -8,13 +8,13 @@ description: >-
   planning, implementation, independent dual-axis review, and P0/P1-gated fix loops.
 ---
 
-# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.1.6）
+# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.2.0）
 
 当用户触发 `/agy-pdd <需求描述>` 时，按「**省（分级模型路由 + 前缀缓存最大化 + 实测水位熔断）> 好（规范前置 + 0-Token 本地门禁 + 证据驱动双轴评审）> 快（0-Token Gatekeeper + 生产优先分层 Diff + 动态单/双会话 + 增量复审）**」架构执行全自动闭环。
 
 ## 分级模型路由与缓存/窗口约定
 
-工作流支持 `tier`（`auto` | `S` | `M` | `L`）与 `profile`（`balanced` 默认 | `economy` | `quality`）：
+工作流支持 `tier`（`auto` | `S` | `M` | `L`）与 `profile`（`balanced` 默认 | `economy` | `lean` 极省主力档 | `quality`）：
 
 | 阶段 / 策略 | **Tier S（轻量改动）** | **Tier M（标准功能，默认）** | **Tier L（复杂/高危）** |
 |---|---|---|---|
@@ -30,7 +30,7 @@ description: >-
 
 > **关键缓存纪律**：持久 Work Agent 与独立 Reviewer 严禁中途切模；TTL 以 `idle = now_ts - last_active_ts` 为主判据（日志附基于 `turn_t0` 的 `prefix_age`），默认 `cache_ttl_tiered=True` 分段收紧（`ctx < 80k` → `240s`、`80k–120k` → `210s`、`>= 120k` → `150s`，上限 `270s`）；`idle >= eff_ttl` 或活跃上下文（优先读 `transcript.jsonl`）`>= 140k`（`LocalGateFix` 为 `135k`）触发 **Checkpoint Clean Reboot**（预注入 `±40` 行源码，禁无界整文件重读）。R2+ 双会话均过期且 `0 < inc_prod_bytes <= r2_reboot_single_turn_max_prod_bytes`（`15000`）时收敛为单 Turn 合并复审。跨会话通过 `state["model_last_active_at"]` 在 `cross_session_prefix_cache_ttl_seconds=180` 内保活/复用同族温热系统前缀缓存（跳过轻量 P2 Work 冷降档、复用温热同族 `p2_reviewer`/`Plan Critic`/Phase 6 Committer，不跨族、不降质、不覆盖显式指定；实测首轮缓存记入 `cold_start_cache`）。Reviewer 优先复用内联 Diff、新增文件 `COMPLETE`/索引与生产函数上下文，禁重复 `git status`/`git branch`/`git log`/`ls` 或已通过/并行门禁命令，单轮批量探查压至 `<200s` 保 `270s` TTL。
 >
-> **通道模型路由**：通道 A（`run_workflow`）使用 `type_name="self"` 直传精确模型与强度（避开自定义 Agent `model: inherit` 覆盖），不可用时自动降级 `flash_lite`/`flash`/`pro`。
+> **通道模型路由与极简子 Agent**：通道 A（`run_workflow`）支持在 `type_name="self"` 与极简子 Agent（`pdd-lean-worker` / `pdd-lean-reviewer`，开启 `excludeDefaultComponents: true`、`inheritCustomizations: false`、`inheritMcp: false` 且省略 `model:` 字段，实测冷启动压缩 `-86% ~ -89%` 且精确服从 `model=` 参数）之间按任务动态路由，不可用时自动 0-Token 回退 `self` 并支持模型降级 `flash_lite`/`flash`/`pro`。
 
 ## 执行步骤
 
@@ -72,7 +72,13 @@ description: >-
   - 修复指定 P2：`Args = {"task_id": "<task-id>", "p2_fix_items": [1, "P2-3"]}`（支持 1-based 序号、`P2-N`、精确/子串文本）
 - **跳过 P2 一键极省收尾**（跳过 Phase 1–5，要求状态已 `APPROVED`，仅 1 次 `Helium Low` 提交/推送/清理）：`Args = {"task_id": "<task-id>", "closeout_only": True}`
 - 常用可调参数（完整语义见 `rules/handoff-protocol.md`）：
-  - `tier`: `"auto"` / `"S"` / `"M"` / `"L"`；`profile`: `"balanced"` / `"economy"` / `"quality"`；`blocking_policy`: `"P0+P1"`（默认）/ `"P0"`
+  - `tier`: `"auto"` / `"S"` / `"M"` / `"L"`；`profile`: `"balanced"` / `"economy"` / `"lean"` / `"quality"`；`blocking_policy`: `"P0+P1"`（默认）/ `"P0"`
+  - **`use_slim_agents` 主 Agent 零调研判定清单（最高优先级，启动 `run_workflow` 时显式传入 `Args["use_slim_agents"]`）**：
+    - **传 `True`（纯本地代码闭环）**：需求只在当前仓库读/写代码与跑命令测试；若涉及外部文档（Confluence/Figma/日志等），已由主会话先提取完摘要写入 `requirement` 或 `01-plan-handoff.md`。
+    - **传 `False`（需完整工具/规则生态）**：子 Agent 执行途中仍需主动调用 MCP（如 Doris/Apollo/GitLab/知识图谱）、联网检索（`search_web`）、浏览器或特定外部 Skill，或任务强依赖未写入仓库 `AGENTS.md` 的个人全局规则。
+    - **全局规则补齐（`extra_constraints`）**：判定走 `use_slim_agents=True` 但当前任务命中某条个人全局规则（如「本次改了对外 API 模块，最后需执行 Maven deploy」）时，将该 1–2 句规则摘要传入 `Args["extra_constraints"]`（或并入 `requirement`），不足 100 tokens 即可透传给规划/实施/评审全部极简子 Agent（并自动持久化供续跑继承）。
+    - **兜底、继承与外壳边界**：未传或传 `"auto"` 时，续跑任务优先继承 `state["context_policy"]["use_slim_agents"]`（防 `skip_impl`/`p2_fix_all` 模式漂移），新任务按 `profile` 默认（`lean`/`economy` → `True`，`balanced`/`quality` → `False`）；运行期若环境未注册极简 Agent，自动 0-Token 静默回退 `type_name="self"`（`slim_agents_source="fallback_self"`）。Desktop App / IDE / 默认 CLI 主会话可自由传 `True`/`False`；仅 CLI 自动化/评测挂载 `--agent pdd-lean-launcher` 极简外壳时内部无法回退 `self`，故该外壳仅在 `use_slim_agents=True` 场景挂载。
+  - **`lean` 极省主力档（目标降耗 ~75%）**：单桶锁模（S 全员 `Helium Medium`、M 全员 `Helium High`、L `Helium High` 轻规划/实施 + `Neon Medium` 单 Turn 审），默认 `enable_scouts=False`、`enable_plan_critique=False`、`plan_max_chars=2500`、`inline_plan_mode="auto"`（S 级与明确需求 M 级 0-Token 预注测试命令与目标文件骨架直通单会话 `Plan-Then-Act`）、`lean_review_policy="auto"`（S/M轻/局部 P2 满足全量测试 + 0-Token AST 静态门禁全绿且无高危并发/安全信号时走 `gate-only-skip-review`，其余走单 Turn `LEAN_DEFECT_REVIEW_SCHEMA`）、`collect_p2=False`、`max_rounds=2`、Phase 6 兜底 `0-token-template`；全档位默认开启 `enable_static_ast_gate=True`（Phase 3.5 0-Token AST 静态检查新增生产代码裸 `except:`、静默吞异常、未脱敏密钥输出，`skip_impl=True` 自动进入 `audit_collect` 合并入 `03-review-r1.md`）。
   - `run_local_gate`: `True`；`local_gate_mode`: `"auto"`（快门禁同步 + 额外全量超宽限与 Review 并行保 TTL，APPROVED 前汇合/VETO，CHANGES_REQUESTED 取消在途）/ `"serial"`；`local_gate_parallel_grace_seconds`: `10.0`；`local_gate_timeout_seconds`: `90`
   - `inline_diff_max_bytes`: `45000`（超限生产优先内联）；`new_file_inline_max_chars`: `24000`（`<=24k` `COMPLETE` 完整内联禁重读，`>24k` 仅符号索引）；`prod_func_context_max_chars`: `16000`（生产变更函数完整体预注入，`<=0` 关闭）
   - `force_dual_session_review`: `False`（默认按载荷 >35k、`prod_patch_bytes > 45KB`、`patch_bytes > 120KB && prod_patch_bytes >= 15KB` 或首轮 `prod_files >= 6 && prod_patch_bytes >= 20KB` 拆双并行）

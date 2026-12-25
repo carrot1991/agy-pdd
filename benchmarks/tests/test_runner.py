@@ -330,10 +330,14 @@ class TestPrepareExecuteGrade(unittest.TestCase):
             self.tmp_dir / "timeout_agy.py",
             f"""
             import json, os, subprocess, sys, time
-            from pathlib import Path
             if "hang" in " ".join(sys.argv):
                 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-                Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+                pid_path = {str(child_pid_file)!r}
+                tmp_path = pid_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as fh:
+                    fh.write(str(child.pid))
+                    fh.flush()
+                os.replace(tmp_path, pid_path)
                 time.sleep(30)
             print(json.dumps({{"conversation_id": "ok-after-timeout"}}))
             """,
@@ -352,22 +356,25 @@ class TestPrepareExecuteGrade(unittest.TestCase):
         prepared.cli_args[-1] = "please hang now"
         try:
             start = time.monotonic()
-            outcome = execute_case_run(prepared, agy_bin=str(timeout_agy), timeout_seconds=0.3)
+            outcome = execute_case_run(prepared, agy_bin=str(timeout_agy), timeout_seconds=1.0)
             elapsed = time.monotonic() - start
             self.assertEqual(outcome.status, "TIMEOUT")
             self.assertLess(elapsed, 5.0)
             # Confirm grandchild process was terminated with process group
-            if child_pid_file.is_file():
-                gpid = int(child_pid_file.read_text(encoding="utf-8").strip())
-                time.sleep(0.15)
+            self.assertTrue(
+                child_pid_file.is_file(),
+                "timeout_agy should have atomically written grandchild.pid before timeout",
+            )
+            gpid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            time.sleep(0.15)
+            alive = True
+            try:
+                os.kill(gpid, 0)
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
                 alive = True
-                try:
-                    os.kill(gpid, 0)
-                except ProcessLookupError:
-                    alive = False
-                except PermissionError:
-                    alive = True
-                self.assertFalse(alive, f"grandchild pid {gpid} should have been killed")
+            self.assertFalse(alive, f"grandchild pid {gpid} should have been killed")
 
             record = grade_case_run(prepared, outcome)
             self.assertEqual(record.status, "TIMEOUT")
@@ -382,11 +389,18 @@ class TestPrepareExecuteGrade(unittest.TestCase):
         batch_agy = _write_executable(
             self.tmp_dir / "batch_agy.py",
             f"""
-            import json, time
-            from pathlib import Path
-            cf = Path({str(counter_file)!r})
-            n = int(cf.read_text()) + 1 if cf.exists() else 1
-            cf.write_text(str(n))
+            import json, os, time
+            cf_path = {str(counter_file)!r}
+            if os.path.isfile(cf_path):
+                with open(cf_path, "r", encoding="utf-8") as fh:
+                    n = int(fh.read().strip()) + 1
+            else:
+                n = 1
+            tmp_path = cf_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(str(n))
+                fh.flush()
+            os.replace(tmp_path, cf_path)
             if n == 1:
                 time.sleep(10)
             print(json.dumps({{"conversation_id": f"batch-{{n}}"}}))
@@ -553,6 +567,103 @@ class TestRepeatsAggregation(unittest.TestCase):
         self.assertEqual(agg["by_case_arm"]["S-01-tier-s-bugfix::pdd:balanced"]["pass_at_k"], 1.0)
         self.assertEqual(agg["by_case_arm"]["M-01-tier-m-light::pdd:balanced"]["pass_at_k"], 0.0)
         self.assertEqual(agg["by_arm"]["pdd:balanced"]["pass_at_k"], 0.5)
+
+    def test_lean_profile_and_pdd_wrapper_model(self) -> None:
+        s01 = discover_cases(DEFAULT_CASES_DIR, case_ids=["S-01-tier-s-bugfix"])[0]
+        with tempfile.TemporaryDirectory(prefix="agy-pdd-lean-wrap-") as tmp:
+            tdir = Path(tmp)
+            p_lean = prepare_case_run(s01.case_spec, s01.case_dir, "pdd:lean", tdir / "lean", repo_root=REPO_ROOT)
+            try:
+                self.assertEqual(p_lean.workflow_args["profile"], "lean")
+                self.assertNotIn("wrapper_model", p_lean.workflow_args)
+                self.assertNotIn("wrapper_agent", p_lean.workflow_args)
+                self.assertIn("--agent", p_lean.cli_args)
+                aidx = p_lean.cli_args.index("--agent")
+                self.assertEqual(p_lean.cli_args[aidx + 1], "pdd-lean-launcher")
+                self.assertIn("--model", p_lean.cli_args)
+                idx = p_lean.cli_args.index("--model")
+                self.assertEqual(p_lean.cli_args[idx + 1], "gemini-helium-low")
+                self.assertIn("--effort", p_lean.cli_args)
+                eidx = p_lean.cli_args.index("--effort")
+                self.assertEqual(p_lean.cli_args[eidx + 1], "low")
+            finally:
+                _cleanup_prepared(p_lean)
+
+            p_lean_no_wrap = prepare_case_run(
+                s01.case_spec,
+                s01.case_dir,
+                "pdd:lean:override=wrapper_agent=none",
+                tdir / "lean-nowrap",
+                repo_root=REPO_ROOT,
+            )
+            try:
+                self.assertNotIn("wrapper_agent", p_lean_no_wrap.workflow_args)
+                self.assertNotIn("--agent", p_lean_no_wrap.cli_args)
+            finally:
+                _cleanup_prepared(p_lean_no_wrap)
+
+            # Safety boundary: use_slim_agents=false MUST NOT auto-attach pdd-lean-launcher
+            p_lean_noslim = prepare_case_run(
+                s01.case_spec,
+                s01.case_dir,
+                "pdd:lean:override=use_slim_agents=false",
+                tdir / "lean-noslim",
+                repo_root=REPO_ROOT,
+            )
+            try:
+                self.assertIs(p_lean_noslim.workflow_args["use_slim_agents"], False)
+                self.assertNotIn("--agent", p_lean_noslim.cli_args)
+            finally:
+                _cleanup_prepared(p_lean_noslim)
+
+            # Safety boundary: historical git_ref MUST NOT auto-attach pdd-lean-launcher
+            p_hist = prepare_case_run(
+                s01.case_spec,
+                s01.case_dir,
+                "pdd@HEAD:lean",
+                tdir / "lean-hist",
+                repo_root=REPO_ROOT,
+            )
+            try:
+                self.assertNotIn("--agent", p_hist.cli_args)
+            finally:
+                _cleanup_prepared(p_hist)
+
+            p_bal = prepare_case_run(s01.case_spec, s01.case_dir, "pdd:balanced", tdir / "bal", repo_root=REPO_ROOT)
+            try:
+                self.assertNotIn("--model", p_bal.cli_args)
+                self.assertNotIn("--agent", p_bal.cli_args)
+            finally:
+                _cleanup_prepared(p_bal)
+
+            p_bal_slim = prepare_case_run(
+                s01.case_spec,
+                s01.case_dir,
+                "pdd:balanced:override=use_slim_agents=true",
+                tdir / "bal-slim",
+                repo_root=REPO_ROOT,
+            )
+            try:
+                self.assertIs(p_bal_slim.workflow_args["use_slim_agents"], True)
+                self.assertIn("--agent", p_bal_slim.cli_args)
+                self.assertEqual(p_bal_slim.cli_args[p_bal_slim.cli_args.index("--agent") + 1], "pdd-lean-launcher")
+            finally:
+                _cleanup_prepared(p_bal_slim)
+
+            p_ov = prepare_case_run(
+                s01.case_spec,
+                s01.case_dir,
+                "pdd:balanced:override=wrapper_model=helium-low;max_rounds=2",
+                tdir / "ov",
+                repo_root=REPO_ROOT,
+            )
+            try:
+                self.assertNotIn("wrapper_model", p_ov.workflow_args)
+                self.assertEqual(p_ov.workflow_args["max_rounds"], 2)
+                idx = p_ov.cli_args.index("--model")
+                self.assertEqual(p_ov.cli_args[idx + 1], "gemini-helium-low")
+            finally:
+                _cleanup_prepared(p_ov)
 
 
 if __name__ == "__main__":

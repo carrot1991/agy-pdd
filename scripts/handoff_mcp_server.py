@@ -3,7 +3,7 @@
 
 Manages the deterministic, cache-first, tier-routed workflow state machine under
 `<workspace>/.handoff/<task-id>/`:
-  - Tiered model & effort routing (`S` / `M` / `L` / `auto` x `economy` / `balanced` / `quality`)
+  - Tiered model & effort routing (`S` / `M` / `L` / `auto` x `economy` / `balanced` / `lean` / `quality`)
   - Baseline git snapshot (`base_head`, `initial_dirty_files`) & repo standards discovery
   - Plan contract verification (`save_plan_handoff`: AC checks, existing file verification, commands)
   - Implementation handoff with staged+unstaged+untracked diff stats & out-of-plan file detection
@@ -150,6 +150,44 @@ TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
             "reviewer": "Gemini Neon (High)",
             "p2_reviewer": "Gemini Neon (Medium)",
             "standards_reviewer": "Gemini Neon (High)",
+            "spec_reviewer": "Gemini Neon (Medium)",
+            "committer": "Gemini Helium (Low)",
+        },
+    },
+    "lean": {
+        "S": {
+            "scout": "Gemini Helium (Medium)",
+            "planner": "Gemini Helium (Medium)",
+            "plan_critic": "Gemini Helium (Medium)",
+            "implementer": "Gemini Helium (Medium)",
+            "surgeon": "Gemini Neon (Medium)",
+            "reviewer": "Gemini Helium (Medium)",
+            "p2_reviewer": "Gemini Helium (Medium)",
+            "standards_reviewer": "Gemini Helium (Medium)",
+            "spec_reviewer": "Gemini Helium (Medium)",
+            "committer": "Gemini Helium (Low)",
+        },
+        "M": {
+            "scout": "Gemini Helium (High)",
+            "planner": "Gemini Helium (High)",
+            "plan_critic": "Gemini Helium (High)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (Medium)",
+            "reviewer": "Gemini Helium (High)",
+            "p2_reviewer": "Gemini Helium (High)",
+            "standards_reviewer": "Gemini Helium (High)",
+            "spec_reviewer": "Gemini Helium (High)",
+            "committer": "Gemini Helium (Low)",
+        },
+        "L": {
+            "scout": "Gemini Helium (High)",
+            "planner": "Gemini Helium (High)",
+            "plan_critic": "Gemini Helium (High)",
+            "implementer": "Gemini Helium (High)",
+            "surgeon": "Gemini Neon (Medium)",
+            "reviewer": "Gemini Neon (Medium)",
+            "p2_reviewer": "Gemini Helium (High)",
+            "standards_reviewer": "Gemini Neon (Medium)",
             "spec_reviewer": "Gemini Neon (Medium)",
             "committer": "Gemini Helium (Low)",
         },
@@ -2233,7 +2271,7 @@ TOOLS: list[dict[str, Any]] = [
                 "title": {"type": "string", "description": "Optional short human-readable task title."},
                 "task_id": {"type": "string", "description": "Optional custom kebab-case task identifier."},
                 "tier": {"type": "string", "enum": ["auto", "S", "M", "L"], "default": "auto"},
-                "profile": {"type": "string", "enum": ["economy", "balanced", "quality"], "default": "balanced"},
+                "profile": {"type": "string", "enum": ["economy", "balanced", "lean", "quality"], "default": "balanced"},
                 "blocking_policy": {"type": "string", "enum": ["P0+P1", "P0"], "default": "P0+P1"},
                 "max_rounds": {"type": "integer", "default": 3, "minimum": 1, "maximum": 10},
             },

@@ -612,7 +612,7 @@ def sanitize_payload(obj: Any) -> Any:
 
 
 def resolve_brain_dir(brain_dir: Path | str | None = None) -> Path:
-    """Resolve Antigravity ``brain`` directory from arg, env vars, or default."""
+    """Resolve primary Antigravity ``brain`` directory from arg, env vars, or default."""
     if brain_dir is not None:
         return Path(brain_dir).expanduser()
     for env_key in ("AGY_APP_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR"):
@@ -620,6 +620,36 @@ def resolve_brain_dir(brain_dir: Path | str | None = None) -> Path:
         if val:
             return Path(val).expanduser() / "brain"
     return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def resolve_brain_dirs(brain_dir: Path | str | None = None) -> list[Path]:
+    """Resolve candidate ``brain`` directories (Desktop + sibling CLI brain)."""
+    if brain_dir is not None:
+        return [Path(brain_dir).expanduser()]
+    for env_key in ("AGY_APP_DATA_DIR", "ANTIGRAVITY_APP_DATA_DIR"):
+        val = str(os.environ.get(env_key) or "").strip()
+        if val:
+            app_dir = Path(val).expanduser()
+            roots = [app_dir / "brain"]
+            if app_dir.name == "antigravity":
+                cli_brain = app_dir.parent / "antigravity-cli" / "brain"
+                if cli_brain not in roots:
+                    roots.append(cli_brain)
+            return roots
+    return [
+        Path.home() / ".gemini" / "antigravity" / "brain",
+        Path.home() / ".gemini" / "antigravity-cli" / "brain",
+    ]
+
+
+def _find_transcript_path(brain_roots: Sequence[Path], session_id: str) -> Path:
+    """Locate ``transcript.jsonl`` across candidate brain roots, falling back to the first."""
+    for root in brain_roots:
+        candidate = _transcript_path(root, session_id)
+        is_file, _ = _safe_path_is_file(candidate)
+        if is_file:
+            return candidate
+    return _transcript_path(brain_roots[0], session_id)
 
 
 def _is_valid_session_id(cid: Any) -> bool:
@@ -888,7 +918,7 @@ def collect_run_session_ids(
                     filtered.append(cid)
         return filtered
 
-    brain_root = resolve_brain_dir(brain_dir)
+    brain_roots = resolve_brain_dirs(brain_dir)
     seeds: list[str] = []
     if isinstance(conversation_id, str) and _is_valid_session_id(conversation_id):
         seeds.append(conversation_id.strip())
@@ -912,7 +942,7 @@ def collect_run_session_ids(
         cid, depth = queue.popleft()
         if depth >= depth_limit:
             continue
-        tx_path = _transcript_path(brain_root, cid)
+        tx_path = _find_transcript_path(brain_roots, cid)
         for child_cid in _extract_child_session_ids_from_transcript(tx_path, cid):
             if child_cid not in visited:
                 visited.add(child_cid)
@@ -1684,19 +1714,19 @@ def analyze_run(
     warnings: list[str] = []
     pricing_cfg = pricing if pricing is not None else load_pricing_config()
     resolved_state = state if state is not None else _load_state_file(state_path, warnings)
-    brain_root = resolve_brain_dir(brain_dir)
+    brain_roots = resolve_brain_dirs(brain_dir)
 
     session_ids = collect_run_session_ids(
         conversation_id=conversation_id,
         state=resolved_state,
         run_session_ids=run_session_ids,
-        brain_dir=brain_root,
+        brain_dir=brain_dir,
     )
 
     events_by_session: dict[str, list[dict[str, Any]]] = {}
     metas: list[dict[str, Any]] = []
     for sid in session_ids:
-        tx_path = _transcript_path(brain_root, sid)
+        tx_path = _find_transcript_path(brain_roots, sid)
         sref = _session_ref(sid)
         is_file, stat_err = _safe_path_is_file(tx_path)
         if stat_err is not None:
@@ -1916,28 +1946,36 @@ def scan_local_transcripts(
     since_dt = _parse_time_bound(since, now=ref_now, is_until=False)
     until_dt = _parse_time_bound(until, now=ref_now, is_until=True)
 
-    brain_root = resolve_brain_dir(brain_dir)
-    root_is_dir, root_err = _safe_path_is_dir(brain_root)
-    if root_err is not None:
-        return LocalScanReport(
-            skipped_files=[
+    brain_roots = resolve_brain_dirs(brain_dir)
+    scanned_count = 0
+    skipped_files: list[dict[str, str]] = []
+    candidates: list[tuple[datetime | None, LocalSessionSummary]] = []
+    entries: list[Path] = []
+    seen_session_names: set[str] = set()
+
+    for brain_root in brain_roots:
+        root_is_dir, root_err = _safe_path_is_dir(brain_root)
+        if root_err is not None:
+            skipped_files.append(
                 {
                     "session_ref": "<brain_dir>",
                     "reason": sanitize_text(root_err),
                 }
-            ]
-        )
-    if not root_is_dir:
-        return LocalScanReport()
+            )
+            continue
+        if not root_is_dir:
+            continue
+        try:
+            root_entries = sorted(brain_root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in root_entries:
+            if entry.name not in seen_session_names:
+                seen_session_names.add(entry.name)
+                entries.append(entry)
 
-    scanned_count = 0
-    skipped_files: list[dict[str, str]] = []
-    candidates: list[tuple[datetime | None, LocalSessionSummary]] = []
-
-    try:
-        entries = sorted(brain_root.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return LocalScanReport()
+    if not entries:
+        return LocalScanReport(skipped_files=skipped_files)
 
     for entry in entries:
         entry_is_dir, entry_err = _safe_path_is_dir(entry)

@@ -52,6 +52,8 @@ DEFAULT_RUNS_DIR = REPO_ROOT / "benchmarks" / "runs"
 DEFAULT_WORKFLOW_SCRIPT = REPO_ROOT / "scripts" / "agy_pdd_workflow.py"
 DEFAULT_BASELINE_ARM = "baseline:neon-high"
 DEFAULT_ARMS: tuple[str, ...] = ("baseline:neon-high", "pdd:balanced")
+DEFAULT_LEAN_WRAPPER_MODEL = "helium-low"
+DEFAULT_LEAN_WRAPPER_AGENT = "pdd-lean-launcher"
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CONVERSATION_ID_KEYS = (
@@ -417,6 +419,82 @@ def is_arm_applicable(arm: ArmSpec, case_spec: CaseSpec) -> bool:
     return arm.kind in allowed or arm.raw in allowed
 
 
+def resolve_pdd_wrapper_cli_model(
+    arm: ArmSpec,
+    *,
+    pdd_wrapper_model: str | None = None,
+    pricing: dict[str, Any] | None = None,
+) -> tuple[str, str | None] | None:
+    """Resolve optional CLI wrapper (model, effort) for a ``pdd`` arm.
+
+    Priority: ``arm.overrides['wrapper_model']`` > explicit ``pdd_wrapper_model``
+    > default ``helium-low`` when ``arm.profile == 'lean'`` > ``None`` (CLI default).
+    Passing ``"default"`` or ``"none"`` explicitly disables wrapper pinning.
+    """
+    raw_override = arm.overrides.get("wrapper_model") if isinstance(arm.overrides, dict) else None
+    raw_spec = str(raw_override).strip() if raw_override is not None else ""
+    if not raw_spec and pdd_wrapper_model:
+        raw_spec = str(pdd_wrapper_model).strip()
+    if not raw_spec and arm.profile == "lean":
+        raw_spec = DEFAULT_LEAN_WRAPPER_MODEL
+    if not raw_spec or raw_spec.lower() in {"default", "none", "auto"}:
+        return None
+    pseudo_arm = parse_arm_spec(_normalize_baseline_override(raw_spec))
+    return resolve_baseline_cli_model(pseudo_arm, pricing=pricing)
+
+
+def _is_slim_agents_enabled_for_arm(
+    arm: ArmSpec,
+    workflow_args: Mapping[str, Any] | None = None,
+) -> bool:
+    """Determine whether slim subagents are effectively enabled for a pdd arm."""
+    raw = None
+    if isinstance(workflow_args, Mapping) and "use_slim_agents" in workflow_args:
+        raw = workflow_args.get("use_slim_agents")
+    elif isinstance(arm.overrides, dict) and "use_slim_agents" in arm.overrides:
+        raw = arm.overrides.get("use_slim_agents")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"true", "1", "yes", "on"}:
+            return True
+        if norm in {"false", "0", "no", "off"}:
+            return False
+    return arm.profile == "lean"
+
+
+def resolve_pdd_wrapper_cli_agent(
+    arm: ArmSpec,
+    *,
+    pdd_wrapper_agent: str | None = None,
+    workflow_args: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Resolve optional CLI ``--agent`` wrapper for a ``pdd`` arm.
+
+    Priority: ``arm.overrides['wrapper_agent']`` > explicit ``pdd_wrapper_agent``
+    > default ``pdd-lean-launcher`` ONLY when running current workspace script
+    (no historical ``git_ref``) AND slim subagents are effectively enabled.
+    Because ``pdd-lean-launcher`` strips default components and only declares
+    ``pdd-lean-worker`` / ``pdd-lean-reviewer``, it cannot invoke ``type_name="self"``;
+    therefore it is never auto-attached when ``use_slim_agents=False`` or on historical refs.
+    Passing ``"default"``, ``"none"``, ``"off"``, or ``"auto"`` disables ``--agent`` pinning.
+    """
+    raw_override = arm.overrides.get("wrapper_agent") if isinstance(arm.overrides, dict) else None
+    raw_spec = str(raw_override).strip() if raw_override is not None else ""
+    if not raw_spec and pdd_wrapper_agent:
+        raw_spec = str(pdd_wrapper_agent).strip()
+    if raw_spec:
+        if raw_spec.lower() in {"default", "none", "off", "auto"}:
+            return None
+        return raw_spec
+    if arm.git_ref:
+        return None
+    if _is_slim_agents_enabled_for_arm(arm, workflow_args=workflow_args):
+        return DEFAULT_LEAN_WRAPPER_AGENT
+    return None
+
+
 def _build_workflow_args(
     case_spec: CaseSpec,
     arm: ArmSpec,
@@ -428,6 +506,8 @@ def _build_workflow_args(
         merged["profile"] = arm.profile
     if arm.overrides:
         merged.update(dict(arm.overrides))
+    merged.pop("wrapper_model", None)
+    merged.pop("wrapper_agent", None)
     # Mandatory safety overrides: never push or clean up benchmark artifacts
     merged["auto_push"] = False
     merged["auto_cleanup"] = False
@@ -455,34 +535,53 @@ def _build_cli_args(
     prompt: str,
     timeout_seconds: int,
     *,
+    pdd_wrapper_model: str | None = None,
+    pdd_wrapper_agent: str | None = None,
+    workflow_args: Mapping[str, Any] | None = None,
     pricing: dict[str, Any] | None = None,
 ) -> list[str]:
     timeout_flag = f"{int(timeout_seconds)}s"
     if arm.kind == "pdd":
-        return [
-            "-p",
+        cmd = [
             "--output-format",
             "json",
             "--mode",
             "auto",
-            "--print-timeout",
-            timeout_flag,
-            prompt,
+            "--dangerously-skip-permissions",
         ]
+        wrapper_agent = resolve_pdd_wrapper_cli_agent(
+            arm,
+            pdd_wrapper_agent=pdd_wrapper_agent,
+            workflow_args=workflow_args,
+        )
+        if wrapper_agent:
+            cmd.extend(["--agent", wrapper_agent])
+        wrapper = resolve_pdd_wrapper_cli_model(
+            arm,
+            pdd_wrapper_model=pdd_wrapper_model,
+            pricing=pricing,
+        )
+        if wrapper is not None:
+            w_model, w_effort = wrapper
+            cmd.extend(["--model", w_model])
+            if w_effort:
+                cmd.extend(["--effort", w_effort])
+        cmd.extend(["--print-timeout", timeout_flag, "-p", prompt])
+        return cmd
     model, effort = resolve_baseline_cli_model(arm, pricing=pricing)
     cmd = [
-        "-p",
         "--output-format",
         "json",
         "--mode",
         "auto",
+        "--dangerously-skip-permissions",
         "--disable-slash-commands",
         "--model",
         model,
     ]
     if effort:
         cmd.extend(["--effort", effort])
-    cmd.extend(["--print-timeout", timeout_flag, prompt])
+    cmd.extend(["--print-timeout", timeout_flag, "-p", prompt])
     return cmd
 
 
@@ -502,6 +601,8 @@ def prepare_case_run(
     external_repo_path: Path | str | None = None,
     base_commit: str | None = None,
     baseline_model: str | None = None,
+    pdd_wrapper_model: str | None = None,
+    pdd_wrapper_agent: str | None = None,
     timeout_seconds: int | None = None,
     repo_root: Path | str = REPO_ROOT,
     pricing: dict[str, Any] | None = None,
@@ -555,7 +656,15 @@ def prepare_case_run(
             workflow_args = {}
             rendered_prompt = prompt_text
 
-        cli_args = _build_cli_args(arm_spec, rendered_prompt, eff_timeout, pricing=pricing)
+        cli_args = _build_cli_args(
+            arm_spec,
+            rendered_prompt,
+            eff_timeout,
+            pdd_wrapper_model=pdd_wrapper_model,
+            pdd_wrapper_agent=pdd_wrapper_agent,
+            workflow_args=workflow_args,
+            pricing=pricing,
+        )
         rdir.mkdir(parents=True, exist_ok=True)
         manifest_path = rdir / "run_manifest.json"
         prepared = PreparedCaseRun(
@@ -1175,6 +1284,8 @@ def run_benchmark(
     case_ids: Sequence[str] | Iterable[str] | None = None,
     arms: Sequence[str] | None = None,
     baseline_model: str | None = None,
+    pdd_wrapper_model: str | None = None,
+    pdd_wrapper_agent: str | None = None,
     repeats: int = 1,
     repo_mode: str = "fixture",
     external_repo_path: Path | str | None = None,
@@ -1255,6 +1366,8 @@ def run_benchmark(
                         repo_mode=repo_mode,
                         external_repo_path=external_repo_path,
                         base_commit=base_commit,
+                        pdd_wrapper_model=pdd_wrapper_model,
+                        pdd_wrapper_agent=pdd_wrapper_agent,
                         timeout_seconds=(
                             int(math.ceil(timeout_seconds))
                             if timeout_seconds is not None

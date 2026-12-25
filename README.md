@@ -5,7 +5,7 @@
   <p>缓存优先、分级路由（S/M/L）、0-Token 本地门禁、独立双轴 Code Review、极省自动收尾与 P2 顺手修复闭环</p>
   <!-- plugin-badges:start -->
   <p>
-    <a href="https://github.com/carrot1991/agy-pdd/-/releases"><img src="https://img.shields.io/badge/Release-v2.1.6-2563eb" height="20" alt="Release v2.1.6" /></a>
+    <a href="https://github.com/carrot1991/agy-pdd/-/releases"><img src="https://img.shields.io/badge/Release-v2.2.0-2563eb" height="20" alt="Release v2.2.0" /></a>
     <a href="https://github.com/carrot1991/agy-pdd/-/tags"><img src="https://img.shields.io/badge/Tags-SemVer-0ea5e9" height="20" alt="Tags SemVer" /></a>
     <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-Keep%20a%20Changelog-16a34a" height="20" alt="Changelog" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
@@ -20,6 +20,7 @@
     <a href="#插件组件一览">插件组件</a> |
     <a href="#安装与验证">安装与验证</a> |
     <a href="#快速使用">快速使用</a> |
+    <a href="#基准测试与效果量化">基准测试</a> |
     <a href="#版本管理与发布">版本管理</a> |
     <a href="#更新日志">更新日志</a>
   </p>
@@ -113,7 +114,8 @@
 | 插件清单 | `plugin.json` | Antigravity v1 规范清单与版本号单一真相源（SSOT） |
 | 主编排技能 | `skills/agy-pdd/SKILL.md` | `/agy-pdd` 全自动闭环入口与防重复调研路由指引 |
 | 分阶段技能 | `skills/{plan,impl,review}-handoff/SKILL.md` | `/plan-handoff`、`/impl-handoff`、`/review-handoff` 独立阶段入口 |
-| 自定义 Agent | `agents/code-implementer.md`、`agents/planner-reviewer.md` | 锁模 Work Agent 与只读 Scout/Planner/Critic/Surgeon/Dual-Axis Reviewer |
+| 自定义 Agent | `agents/code-implementer.md`、`agents/planner-reviewer.md`、`agents/pdd-lean-{worker,reviewer,launcher}.md` | 常规锁模 Work/Reviewer 与极简子 Agent / CLI 外壳（剥离默认组件/自定义/MCP，冷启动降 `-86% ~ -96.6%`） |
+| 基准测试与基线 | `benchmarks/`、`scripts/benchmark.py` | 零外部依赖双轨基准套件（6 题隔离靶场、隐藏验收、离线轨迹分析与 `v2.1.6`/`v2.2.0-lean` 脱敏快照） |
 | 本地 MCP 服务 | `mcp_config.json` + `scripts/handoff_mcp_server.py` | 零依赖 Python 3 状态机：分级路由、Git 基线、Plan 契约校验、并集合并、按需文档过滤、`cleanup_workflow`/`finalize_workflow` 安全收尾、`agy` CLI 桥接 |
 | 生命周期钩子 | `hooks.json` + `scripts/handoff_stop_guard.py` | `Stop` 钩子：动态读取 `tier`/`models`/`blocking_policy` 及托管引擎 PID，阻断未清零的必修复项提前结束（P2 不阻断） |
 | 动态工作流引擎 | `scripts/agy_pdd_workflow.py` | 供 `/run-workflow` 运行：全套分级路由 + Phase 0 环境探测 + Phase 3.5 本地门禁 + 分层 Diff 内联 + `tokens_used()` 水位熔断 + 分模型指标落盘 |
@@ -164,9 +166,11 @@ python3 scripts/release.py check
 | 分类 | 参数 | 默认值 | 说明 |
 |---|---|---|---|
 | **分级与策略** | `tier` | `"auto"` | `"auto"` / `"S"` / `"M"` / `"L"` |
-| | `profile` | `"balanced"` | `"balanced"` / `"economy"` / `"quality"` |
+| | `profile` | `"balanced"` | `"balanced"` / `"economy"` / `"lean"`（极省主力档）/ `"quality"` |
+| | `use_slim_agents` | `"auto"` | 主 Agent 显式控制极简子 Agent（`True`/`False`/`"auto"`）；未传时续跑继承 `state.json`，新任务 `lean`/`economy` 默认 `True`、`balanced`/`quality` 默认 `False`，不可用自动 0-Token 回退 `self` |
+| | `extra_constraints` | `""` | 走极简子 Agent 时透传 1–2 句个人全局规则摘要（支持字符串或数组，持久化供续跑继承） |
 | | `blocking_policy` | `"P0+P1"` | `"P0+P1"`（默认）或 `"P0"` |
-| | `max_rounds` | `3` | 最大评审返工轮次 |
+| | `max_rounds` | `3` | 最大评审返工轮次（`lean` 档默认 `2`） |
 | **断点与跳过** | `skip_plan` | `False` | 已有计划时跳过 Phase 1 |
 | | `skip_impl` | `False` | 已有代码改动时跳过 Phase 1 与首轮 Work Agent，直达本地门禁 + 双轴评审 |
 | **本地门禁与评审** | `run_local_gate` | `True` | 开启 Phase 3.5 确定性本地门禁 |
@@ -197,6 +201,47 @@ python3 scripts/release.py check
 | | `commit_mode` | `"auto"` | `"auto"`（优先 `0-token-work-agent`）/ `"llm"` / `"template"` |
 | | `commit_model` | `""` | 可选覆盖 Phase 6 `committer` 模型（默认 `Gemini Helium (Low)`） |
 | | `auto_commit` / `auto_push` / `auto_cleanup` | `True` | Phase 6 自动提交 / 推送 / 清理 `.handoff` 开关 |
+
+---
+
+## 基准测试与效果量化
+
+`agy-pdd` 内置零外部依赖的双轨基准测试体系（详阅 [benchmarks/README.md](benchmarks/README.md)）：
+- **轨道 A（固定多模块靶场真跑）**：基于隔离的 Python 零依赖靶场 `ledgerflow`，覆盖 `S-01` / `M-01` / `M-02` / `L-01` 正向开发及 `X-01`（预埋缺陷 Review 检出与 R2 修复）、`X-02`（`skip_plan` 轻量 P2 续跑降档）共 6 题场景，并执行物理隔离隐藏测试 + 规范检查 + 质量一票否决门禁。
+- **轨道 B（离线轨迹分析）**：直接解析本机 Antigravity Desktop / CLI 的 `transcript.jsonl` 与 `.handoff/state.json`，量化分模型消耗、Prompt Cache 命中率、前缀对齐率及多权重敏感性折算额度。
+
+### v2.2.0-lean vs v2.1.6 脱敏基线实测对比
+
+完整脱敏快照见 [benchmarks/baselines/v2.2.0-lean.md](benchmarks/baselines/v2.2.0-lean.md)（[JSON](benchmarks/baselines/v2.2.0-lean.json)）与 [benchmarks/baselines/v2.1.6.md](benchmarks/baselines/v2.1.6.md)（[JSON](benchmarks/baselines/v2.1.6.json)），全部 100% 命中真实 `transcript.jsonl` 精确归因：
+
+| 场景 | Tier | `baseline:neon-high`（无评审基线） | `v2.1.6` (`pdd:balanced`) | **`v2.2.0-lean` (`pdd:lean` · Stage 3)** | 较 `v2.1.6` 降耗 | 较基线 | 耗时变化 |
+|---|---|---:|---:|---:|---:|---:|---|
+| `S-01-tier-s-bugfix` | S | PASS · 457k | PASS · 533k | **PASS · 56.4k** | **`-89.4%`** | `-87.7%` | 120.3s → 32.5s (`-73.0%`) |
+| `M-01-tier-m-light` | M | PASS · 565k | PASS · 865k | **PASS · 122.9k** | **`-85.8%`** | `-78.2%` | 200.9s → 65.7s (`-67.3%`) |
+| `M-02-tier-m-heavy` | M | PASS · 970k | PASS · 2,116k | **PASS · 337.5k** | **`-84.0%`** | `-65.2%` | 504.2s → 165.9s (`-67.1%`) |
+| `L-01-tier-l-arch` | L | PASS · 1,250k | PASS · 2,596k | **PASS · 707.5k** | **`-72.8%`** | `-43.4%` | 624.8s → 278.3s (`-55.5%`) |
+| **正向 4 题合计** | — | **4/4 · 3,243k** | **4/4 · 6,110k** | **4/4 · 1,224.4k** | **`-80.0%`** | **`-62.2%`** | **1,450s → 542s (`-62.6%`)** |
+| `X-01-review-r2-defect` | X（专项） | — | FAIL · 812k | **PASS · 307.6k** | **`-62.1%`** | — | 244.1s → 122.5s (`-49.8%`) |
+| `X-02-skip-plan-p2-fix` | X（专项） | — | PASS · 443k | **PASS · 41.6k** | **`-90.6%`** | — | 78.6s → 23.0s (`-70.8%`) |
+| **全量 6 题合计** | — | — | **5/6 · 7,365k** | **6/6 · 1,573.6k** | **`-78.6%`** | — | **1,773s → 688s (`-61.2%`)** |
+
+> 3 组敏感性权重（`standard` `-78.6%` / `conservative_cache` `-73.1%` / `high_output_premium` `-81.5%`）方向 100% 一致；正向 4 题冷启动输入 `cold_start_in` 从 `861k` 压至 `137k`（`-84.1%`），端到端耗时比无评审裸奔基线（`794s`）还快 `31.7%`。
+
+### 本地复现与离线分析
+
+```bash
+# 查看全部基准场景与套件
+python3 scripts/benchmark.py list
+
+# 执行全量 pdd:lean 回归测试（默认自动启用极简子 Agent 与 pdd-lean-launcher 外壳）
+python3 scripts/benchmark.py run --suite core --arms pdd:lean
+
+# 对比 v2.1.6 与 v2.2.0-lean 脱敏基线快照
+python3 scripts/benchmark.py compare --before benchmarks/baselines/v2.1.6.json --after benchmarks/baselines/v2.2.0-lean.json --before-arm pdd:balanced --after-arm pdd:lean
+
+# 离线分析本机近期 Antigravity 历史会话（0 Token，只读脱敏）
+python3 scripts/benchmark.py analyze --local --recent 10
+```
 
 ---
 
@@ -231,15 +276,18 @@ python3 scripts/release.py sync-gitlab-releases
 
 完整变更记录请查看 [CHANGELOG.md](CHANGELOG.md) 或 [GitLab Releases](https://github.com/carrot1991/agy-pdd/-/releases)。
 
-### v2.1.6（最新）
+### v2.2.0（最新）
 
-**优化与修复**
-- **按 `turn_t0` 计龄与活跃水位分段 TTL**：`ManagedSession` 以请求发起时刻 `turn_t0` 计算 `prefix_age` 并默认开启 `cache_ttl_tiered=True`（`<80k:150s` / `80k–120k:90s` / `>=120k:60s`），避免长输出耗时漏计造成大窗口热复用缓存归零。
-- **放宽 Tier M 单会话双轮复审路由**：`dual_session_patch_bytes` 放宽至 `45000`，`dual_session_raw_patch_bytes` 上调至 `120000` 且要求 `prod_patch_bytes >= 15000` 才触发总补丁兜底，避免大体积测试 diff 误拆双并行；评审提示词禁止对完整内联 diff 文件无界整读。
-- **跨轮 P2 行号偏移去重与测试 Fixture 密钥门禁豁免**：修复 R2+ 行号偏移导致同轴 P2 重复计数（含中文全角冒号剥离）；Phase 3.5 密钥扫描改为按文件分段，测试路径通用密钥赋值降级为非阻塞 warning，高置信度密钥仍全路径硬拦截。
+**核心发布亮点**
+- **全新 `lean` 极省主力档 + 0-Token AST 静态门禁（Stage 1 + Stage 2）**：单桶锁模、S/M 清晰需求单会话 `Plan-Then-Act`、S/M轻/局部 P2 满足全量单测与 0-Token AST 静态门禁全绿时 `gate-only-skip-review` 免审直通（高危/缺测试自动熔断升级 LLM 评审）；全档位启用新增生产代码 AST 静态硬检（拦截裸 `except:`、静默吞异常、未脱敏密钥输出），`X-01` 缺陷召回率跃升至 100%。
+- **极简子 Agent 冷启动压缩与主 Agent 显式决策（Stage 3）**：新增 `pdd-lean-worker` / `pdd-lean-reviewer` / `pdd-lean-launcher`（冷启动压降 `-86% ~ -96.6%`），支持主 Agent 显式 `Args["use_slim_agents"]` + `Args["extra_constraints"]` 全局规则透传、续跑继承 `state.json` 及未注册环境 0-Token 安全回退 `self`。
+- **双轨基准测试体系与 `v2.2.0-lean` 实测达标**：内置 `benchmarks/` 6 题隔离靶场与 `scripts/benchmark.py` 统一 CLI；`v2.2.0-lean` 全量 `6/6 PASS`，较 `v2.1.6` 整体降耗 **`-78.6%`**（正向 4 题 **`-80.0%`**，比无评审裸奔基线还省 **`-62.2%`** 且提速 **`-31.7%`**）。
+- **并发脏工作区重叠守卫与缓存治理增强**：基于 `initial_dirty_hashes` + `HEAD` 漂移防漏审漏提；跨会话同族前缀缓存保活（180s）、分层并行本地门禁保 TTL、Work R1 `target_ranges` 与生产函数完整上下文 0-Token 预注入。
 
 <details>
-<summary>查看历史版本摘要（v2.0.0 - v2.1.5）</summary>
+<summary>查看历史版本摘要（v2.0.0 - v2.1.6）</summary>
+
+- **v2.1.6**：按 `turn_t0` 计龄与活跃水位分段 TTL（`cache_ttl_tiered=True`）；放宽 Tier M 单会话双轮复审路由（`45KB` 生产补丁 / `120KB` 兜底）；跨轮 P2 行号偏移去重与测试 Fixture 密钥门禁分段豁免。
 
 - **v2.1.5**：R1/P2 单 Turn 独立双轴合并（Tier S + Tier M 轻生产改动 + P2 轻增量）；生产补丁分流；`transcript.jsonl` 实测水位（140k/135k）；冷重启 `±40` 行源码摘录；轻量 P2 单点微调自动降档 `Helium Medium`；门禁命令自愈、跨轴 `[Standards+Spec]` 合并与 `obs(calls/cold_start_in/eff_in)` 观测口径补齐。
 

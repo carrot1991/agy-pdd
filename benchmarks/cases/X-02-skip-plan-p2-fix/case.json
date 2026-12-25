@@ -16,6 +16,7 @@
     "p2_fix_all": true
   },
   "workflow_args": {
+    "task_id": "x02-skip-plan-p2-fix",
     "skip_plan": true,
     "p2_fix_all": true
   },

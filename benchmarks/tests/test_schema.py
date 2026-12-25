@@ -237,6 +237,10 @@ class TestParseArmSpec(unittest.TestCase):
         self.assertEqual(a2.git_ref, "v2.1.6")
         self.assertEqual(a2.profile, "economy")
 
+        a_lean = parse_arm_spec("pdd:lean")
+        self.assertEqual(a_lean.kind, "pdd")
+        self.assertEqual(a_lean.profile, "lean")
+
         a3 = parse_arm_spec(
             "pdd:balanced:override=cache_ttl_tiered=false;max_rounds=2;ratio=0.75;label=exp1"
         )

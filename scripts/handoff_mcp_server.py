@@ -1224,6 +1224,7 @@ def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
         "context_policy": {
             "cache_ttl_seconds": 270,
             "cache_ttl_tiered": True,
+            "cross_session_prefix_cache_ttl_seconds": 180,
             "context_watermark_tokens": 140000,
             "local_gate_fix_watermark_tokens": 135000,
             "single_session_review_max_tokens": 35000,

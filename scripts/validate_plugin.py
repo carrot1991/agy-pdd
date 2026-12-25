@@ -251,6 +251,11 @@ def validate_structure() -> list[str]:
             "禁止在规划阶段执行耗时全量基线测试套件",
             "禁止预写大段完整实现代码",
             "已预注入范围禁止无界整文件重读",
+            "cross_session_prefix_cache_ttl_seconds",
+            "model_last_active_at",
+            "_select_warm_same_family_model",
+            "cold_start_cache",
+            "prefix_cache_decisions",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -283,6 +288,7 @@ def validate_structure() -> list[str]:
             "r1_tier_m_single_turn_max_payload_tokens",
             "p2_light_work_max_items",
             "p2_light_work_localized_max_items",
+            "cross_session_prefix_cache_ttl_seconds",
             "cache_ttl_tiered",
             "dual_session_raw_min_prod_patch_bytes",
             "r2_reboot_single_turn_max_prod_bytes",
@@ -908,7 +914,7 @@ def run_workflow_l_tier_full_tests() -> None:
                 return _turn()
 
         _, logs = _exec_workflow(
-            {"requirement": "核心安全鉴权架构重构", "tier": "L", "profile": "balanced", "max_rounds": 3, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"requirement": "核心安全鉴权架构重构", "tier": "L", "profile": "balanced", "max_rounds": 3, "cross_session_prefix_cache_ttl_seconds": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             FakeAgent,
         )
@@ -1447,7 +1453,7 @@ def run_workflow_v210_closeout_and_p2_tests() -> None:
 
                 return _turn()
 
-        _, logs = _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0}, ws, CleanAutoCloseAgent)
+        _, logs = _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "cross_session_prefix_cache_ttl_seconds": 0}, ws, CleanAutoCloseAgent)
         assert len(commit_calls) == 1 and commit_calls[0][0] == "Gemini Helium (Low)", f"commit_calls={commit_calls}"
         assert any("closeout_status=COMPLETED" in l and "push_status=PUSHED" in l and "cleaned=True" in l for l in logs), logs
         assert not (ws / ".handoff").exists(), ".handoff/ should be completely removed when empty"
@@ -1540,7 +1546,7 @@ def run_workflow_v210_closeout_and_p2_tests() -> None:
 
                 return _turn()
 
-        _, logs_c = _exec_workflow({"p2_fix_items": [1]}, ws, P2FixWithBounceAgent)
+        _, logs_c = _exec_workflow({"p2_fix_items": [1], "cross_session_prefix_cache_ttl_seconds": 0}, ws, P2FixWithBounceAgent)
         assert len(rev_turns_c) == 3, f"Expected R2 Std, R2 Spec, R3 Std (Spec skipped), got {len(rev_turns_c)}"
         assert any("[Axis Skip R3] Spec axis inherited PASS" in l for l in logs_c)
         assert commit_calls_c[0] == 1
@@ -2254,7 +2260,7 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
             return dict(usage_m.get(getattr(handle, "iid", -1), {}))
 
         _, logs_m = _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "commit_mode": "llm", "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "commit_mode": "llm", "r1_tier_m_single_turn_max_prod_bytes": 0, "cross_session_prefix_cache_ttl_seconds": 0, "auto_cleanup": False},
             ws,
             MetricsOrderAgent,
             fake_tokens_used=fake_tok_m,
@@ -2931,7 +2937,7 @@ def run_workflow_v213_fixes_and_savings_tests() -> None:
                         return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
                     return _turn()
 
-            _exec_workflow({"task_id": tid, "skip_plan": True, "commit_mode": mode, "profile": prof, "auto_cleanup": False}, ws, FallbackAgent)
+            _exec_workflow({"task_id": tid, "skip_plan": True, "commit_mode": mode, "profile": prof, "cross_session_prefix_cache_ttl_seconds": 0, "auto_cleanup": False}, ws, FallbackAgent)
             assert saw_committer[0] is expect_llm, (mode, prof, saw_committer[0])
             st_fb = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
             if not expect_llm:
@@ -3477,7 +3483,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
 
                     return _turn()
 
-            extra_args: dict = {"task_id": tid, "p2_fix_all": True, "commit_mode": "template", "auto_cleanup": False}
+            extra_args: dict = {"task_id": tid, "p2_fix_all": True, "commit_mode": "template", "cross_session_prefix_cache_ttl_seconds": 0, "auto_cleanup": False}
             if mode_case == "single":
                 # Keep explicit Turn-2 dedup coverage on single-session-two-turn
                 extra_args["p2_single_turn_max_bytes"] = 0
@@ -6413,7 +6419,7 @@ def run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests() -> None:
                     return _turn()
 
             _, logs_p2 = _exec_workflow(
-                {"task_id": tid, "p2_fix_all": True, "run_local_gate": False, "auto_commit": True, "auto_push": False, "auto_cleanup": False},
+                {"task_id": tid, "p2_fix_all": True, "run_local_gate": False, "cross_session_prefix_cache_ttl_seconds": 0, "auto_commit": True, "auto_push": False, "auto_cleanup": False},
                 ws, P2FixBugsAgent,
             )
             st_p2 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
@@ -7350,6 +7356,381 @@ def run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests() -> Non
             assert tok in txt, (rel_doc, tok)
 
 
+def run_workflow_v222_cross_session_prefix_cache_tests() -> None:
+    """Scenario 24: #5 Cross-session system prefix cache tracking, warm same-family reuse,
+    P2 work downgrade guard, Plan Critic/p2_reviewer/Committer warm reuse & cold_start_cache telemetry."""
+    import ast
+    import datetime as dt_mod
+    import importlib.util
+    import math as math_mod
+    import os
+    import time as time_mod
+
+    spec = importlib.util.spec_from_file_location("mcp_srv_s24", str(PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"))
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    tree = ast.parse(wf_src)
+    helper_ns: dict = {"dt": dt_mod, "math": math_mod, "re": re, "time": time_mod}
+    target_assigns = {"_MODEL_EFFORT_RANKS", "_MODEL_DISPLAY_RE"}
+    target_funcs = {
+        "_parse_epoch_ts",
+        "_record_model_activity",
+        "_get_model_warm_age_seconds",
+        "_is_model_prefix_warm",
+        "_parse_model_family_effort",
+        "_select_warm_same_family_model",
+    }
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+            if names & target_assigns:
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "agy_pdd_workflow.py", "exec"), helper_ns)
+        elif isinstance(node, ast.FunctionDef) and node.name in target_funcs:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "agy_pdd_workflow.py", "exec"), helper_ns)
+
+    # 24a. Pure helper unit tests (parsing, monotonic timestamps, warm checks, same-family selection guards)
+    assert helper_ns["_parse_epoch_ts"](1000) == 1000.0
+    assert helper_ns["_parse_epoch_ts"]("1000.5") == 1000.5
+    assert helper_ns["_parse_epoch_ts"]("2026-12-24T15:27:14Z") is not None
+    assert helper_ns["_parse_epoch_ts"](True) is None
+    assert helper_ns["_parse_epoch_ts"](float("nan")) is None
+    assert helper_ns["_parse_epoch_ts"](-1.0) is None
+    assert helper_ns["_parse_epoch_ts"]("not-a-ts") is None
+
+    act: dict[str, float] = {}
+    helper_ns["_record_model_activity"](act, "Gemini Helium (High)", now_epoch=1000.0)
+    helper_ns["_record_model_activity"](act, "Gemini Helium (High)", now_epoch=950.0)  # monotonic guard
+    helper_ns["_record_model_activity"](act, "0-token-work-agent", now_epoch=1010.0)
+    helper_ns["_record_model_activity"](act, "inherit", now_epoch=1010.0)
+    helper_ns["_record_model_activity"](act, "unknown", now_epoch=1010.0)
+    assert act == {"Gemini Helium (High)": 1000.0}, act
+
+    assert helper_ns["_get_model_warm_age_seconds"](act, "Gemini Helium (High)", now_epoch=1120.5) == 120.5
+    assert helper_ns["_get_model_warm_age_seconds"](act, "Gemini Helium (High)", now_epoch=995.0) == 0.0  # clock skew clamp
+    assert helper_ns["_is_model_prefix_warm"](act, "Gemini Helium (High)", 180, now_epoch=1179.9)[0] is True
+    assert helper_ns["_is_model_prefix_warm"](act, "Gemini Helium (High)", 180, now_epoch=1180.0)[0] is False
+    assert helper_ns["_is_model_prefix_warm"](act, "Gemini Helium (High)", 0, now_epoch=1001.0)[0] is False
+
+    assert helper_ns["_parse_model_family_effort"]("Gemini Helium (High)") == ("Gemini Helium", 3)
+    assert helper_ns["_parse_model_family_effort"]("Gemini Neon (XHigh)") == ("Gemini Neon", 4)
+    assert helper_ns["_parse_model_family_effort"]("flash") == ("", 0)
+    assert helper_ns["_parse_model_family_effort"]("0-token-template") == ("", 0)
+
+    # Same-family selection: disabled, default_already_warm, lowest-effort preference, never cross family/downgrade/XHigh
+    m_sel, info_sel = helper_ns["_select_warm_same_family_model"](act, "Gemini Helium (Low)", 0, now_epoch=1010.0)
+    assert m_sel == "Gemini Helium (Low)" and info_sel["reason"] == "disabled"
+
+    act_multi = {
+        "Gemini Helium (High)": 1050.0,
+        "Gemini Helium (Medium)": 1020.0,
+        "Gemini Neon (XHigh)": 1090.0,
+    }
+    m_pref, info_pref = helper_ns["_select_warm_same_family_model"](act_multi, "Gemini Helium (Low)", 180, now_epoch=1100.0)
+    assert m_pref == "Gemini Helium (Medium)" and info_pref["reused"] is True and info_pref["same_as_default"] is False, (m_pref, info_pref)
+
+    # Default already warm stays on default
+    m_stay, info_stay = helper_ns["_select_warm_same_family_model"](act_multi, "Gemini Helium (Medium)", 180, now_epoch=1100.0)
+    assert m_stay == "Gemini Helium (Medium)" and info_stay["reason"] == "default_already_warm"
+
+    # Never upgrade to XHigh (max_effort_rank=3)
+    m_nox, info_nox = helper_ns["_select_warm_same_family_model"](act_multi, "Gemini Neon (Medium)", 180, now_epoch=1100.0)
+    assert m_nox == "Gemini Neon (Medium)" and info_nox["reused"] is False, (m_nox, info_nox)
+
+    # Never cross family (Neon warm cannot pull Helium) & never downgrade effort (Medium warm cannot downgrade High)
+    act_neon_only = {"Gemini Neon (High)": 1090.0, "Gemini Helium (Medium)": 1095.0}
+    m_nc, _ = helper_ns["_select_warm_same_family_model"]({"Gemini Neon (High)": 1090.0}, "Gemini Helium (Low)", 180, now_epoch=1100.0)
+    assert m_nc == "Gemini Helium (Low)"
+    m_nd, _ = helper_ns["_select_warm_same_family_model"](act_neon_only, "Gemini Helium (High)", 180, now_epoch=1100.0)
+    assert m_nd == "Gemini Helium (High)"
+
+    def _setup_s24_repo(ws: Path, tid: str, tier: str = "M", profile: str = "balanced", rem: Path | None = None) -> Path:
+        _init_temp_git_repo(ws)
+        if rem is not None:
+            subprocess.run(["git", "init", "--bare", "-q", str(rem)], check=True)
+            subprocess.run(["git", "remote", "add", "origin", str(rem)], cwd=str(ws), check=True)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), check=True, capture_output=True, text=True).stdout.strip()
+        br = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws), check=True, capture_output=True, text=True).stdout.strip()
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- [ ] AC-1: update greet\n", encoding="utf-8")
+        (tdir / "state.json").write_text(json.dumps({
+            "task_id": tid,
+            "title": "s24",
+            "requirement": "update greet helper",
+            "tier": tier,
+            "profile": profile,
+            "status": "READY_FOR_IMPL",
+            "git_baseline": {"is_git_repo": True, "base_head": head, "branch": br, "initial_dirty_files": ["pre_dirty.txt"]},
+            "plan_contract": {
+                "ac_ids": ["AC-1"],
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -c 'print(1)'"],
+                "full_verify_commands": ["python3 -c 'print(1)'"],
+                "parallel_groups": [],
+            },
+            "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+        }, ensure_ascii=False), encoding="utf-8")
+        (ws / ".handoff" / ".active-workflow.json").write_text(json.dumps({"task_id": tid, "state_path": str(tdir / "state.json")}), encoding="utf-8")
+        return tdir
+
+    def _write_tx(app_dir: Path, cid: str, rows: list[tuple[int, int]]) -> None:
+        p = app_dir / "brain" / cid / ".system_generated" / "logs"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "transcript.jsonl").write_text(
+            "\n".join(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": i, "cache_read_tokens": c}) for i, c in rows) + "\n",
+            encoding="utf-8",
+        )
+
+    # 24b. E2E warm P2 continuation: skips P2 work downgrade, reuses warm Neon (High) p2_reviewer, records cold_start_cache
+    with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as app_tmp:
+        ws, app_dir = Path(ws_tmp), Path(app_tmp)
+        tid = "20261225-s24-warm-p2"
+        tdir = _setup_s24_repo(ws, tid, tier="M", profile="balanced")
+        old_env = os.environ.get("AGY_APP_DATA_DIR")
+        os.environ["AGY_APP_DATA_DIR"] = str(app_dir)
+        try:
+            _write_tx(app_dir, "s24-r1-w", [(44000, 0), (5000, 44000)])
+            _write_tx(app_dir, "s24-r1-r", [(50000, 0)])
+            _write_tx(app_dir, "s24-p2-w", [(15186, 29492), (3000, 44678)])
+            _write_tx(app_dir, "s24-p2-r", [(12000, 28000)])
+
+            class R1WarmSeedAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = "s24-r1-w" if "Work" in role else "s24-r1-r"
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'hello'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1"}
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["app.py:1 — add docstring", "app.py:2 — tidy literal"], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    return _turn()
+
+            _exec_workflow({"task_id": tid, "skip_plan": True, "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, R1WarmSeedAgent)
+            st_r1 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            assert "Gemini Helium (High)" in st_r1.get("model_last_active_at", {}), st_r1
+            assert "Gemini Neon (High)" in st_r1.get("model_last_active_at", {}), st_r1
+
+            seen_p2_models: dict[str, str] = {}
+
+            class P2WarmReuseAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = str(model)
+                    self.conversation_id = "s24-p2-w" if "Work" in role else "s24-p2-r"
+                    if "Work Agent" in role:
+                        seen_p2_models["work"] = self.model
+                    elif "Reviewer" in role:
+                        seen_p2_models["reviewer"] = self.model
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Greet.\"\"\"\n    return 'hello'\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "p2", "summary": "p2"}
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    return _turn()
+
+            _, logs_warm = _exec_workflow(
+                {"task_id": tid, "p2_fix_all": True, "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                ws, P2WarmReuseAgent,
+            )
+            st_warm = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            assert seen_p2_models == {"work": "Gemini Helium (High)", "reviewer": "Gemini Neon (High)"}, seen_p2_models
+            assert st_warm["p2_work_downgraded"] is False
+            assert st_warm["p2_work_downgrade_reason"] == "skipped_warm_prefix_cache"
+            assert st_warm["primary_implementer_model"] == "Gemini Helium (High)"
+            decisions = st_warm["metrics"]["prefix_cache_decisions"]
+            assert {d["stage"] for d in decisions} == {"p2_work_downgrade", "p2_reviewer"}, decisions
+            assert st_warm["metrics"]["cold_start_cache"] == 57492, st_warm["metrics"]
+            assert any("prefix_cache=29492" in l for l in logs_warm), logs_warm
+            assert any("[Prefix Cache Guard]" in l for l in logs_warm), logs_warm
+            assert any("[Prefix Cache Reuse] Phase 4 p2_reviewer" in l for l in logs_warm), logs_warm
+            fin_warm = [l for l in logs_warm if l.startswith("FINAL_SUMMARY:")][0]
+            assert "cold_start_cache=57492" in fin_warm, fin_warm
+
+            # Cold expiry (>180s) -> normal P2 work downgrade + default Neon (Medium) p2_reviewer
+            st_cold_seed = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            old_ts = round(time_mod.time() - 360.0, 3)
+            st_cold_seed["status"] = "APPROVED"
+            st_cold_seed["last_review"] = {"round": 1, "verdict": "APPROVED", "p0_count": 0, "p1_count": 0, "p2_count": 1, "p2_issues": ["app.py:1 — nit"], "review_path": ""}
+            st_cold_seed["model_last_active_at"] = {"Gemini Helium (High)": old_ts, "Gemini Neon (High)": old_ts}
+            (tdir / "state.json").write_text(json.dumps(st_cold_seed, ensure_ascii=False), encoding="utf-8")
+            seen_p2_models.clear()
+            _exec_workflow(
+                {"task_id": tid, "p2_fix_all": True, "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                ws, P2WarmReuseAgent,
+            )
+            st_cold = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            assert seen_p2_models == {"work": "Gemini Helium (Medium)", "reviewer": "Gemini Neon (Medium)"}, seen_p2_models
+            assert st_cold["p2_work_downgraded"] is True and st_cold["p2_work_downgrade_reason"] == "count"
+
+            # Explicit p2_reviewer_model override & target-already-warm Medium both respected
+            now_ts = round(time_mod.time() - 15.0, 3)
+            st_ov_seed = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            st_ov_seed["status"] = "APPROVED"
+            st_ov_seed["last_review"] = {"round": 1, "verdict": "APPROVED", "p0_count": 0, "p1_count": 0, "p2_count": 1, "p2_issues": ["app.py:1 — nit"], "review_path": ""}
+            st_ov_seed["model_last_active_at"] = {
+                "Gemini Helium (High)": now_ts,
+                "Gemini Helium (Medium)": now_ts,
+                "Gemini Neon (High)": now_ts,
+            }
+            (tdir / "state.json").write_text(json.dumps(st_ov_seed, ensure_ascii=False), encoding="utf-8")
+            seen_p2_models.clear()
+            _exec_workflow(
+                {"task_id": tid, "p2_fix_all": True, "p2_reviewer_model": "Gemini Neon (Medium)", "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                ws, P2WarmReuseAgent,
+            )
+            st_ov = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            assert seen_p2_models == {"work": "Gemini Helium (Medium)", "reviewer": "Gemini Neon (Medium)"}, seen_p2_models
+            assert st_ov["p2_work_downgraded"] is True
+        finally:
+            if old_env is None:
+                os.environ.pop("AGY_APP_DATA_DIR", None)
+            else:
+                os.environ["AGY_APP_DATA_DIR"] = old_env
+
+    # 24c. E2E Phase 6 1-shot Committer warm same-family reuse (prefers Medium over High, respects explicit override & auto_commit=False)
+    for case_name, seed_warm_medium, extra_cm_args, expect_cm_model in (
+        ("warm_high", False, {}, "Gemini Helium (High)"),
+        ("prefer_warm_medium", True, {}, "Gemini Helium (Medium)"),
+        ("explicit_override", False, {"commit_model": "Gemini Helium (Low)"}, "Gemini Helium (Low)"),
+        ("auto_commit_disabled", False, {"auto_commit": False, "auto_push": False}, None),
+    ):
+        with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as rem_tmp:
+            ws, rem = Path(ws_tmp), Path(rem_tmp)
+            tid = f"20261225-s24-cm-{case_name}"
+            tdir = _setup_s24_repo(ws, tid, tier="M", profile="balanced", rem=rem)
+            if seed_warm_medium:
+                st0 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+                st0["model_last_active_at"] = {"Gemini Helium (Medium)": round(time_mod.time() - 10.0, 3)}
+                (tdir / "state.json").write_text(json.dumps(st0, ensure_ascii=False), encoding="utf-8")
+            cm_models_seen: list[str] = []
+
+            class CmWarmAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = str(model)
+                    if "Committer" in role:
+                        cm_models_seen.append(self.model)
+
+                def __await__(self):
+                    async def _run():
+                        return {"commit_type": "feat", "scope": "缓存", "subject": f"复用温模型提交 {case_name}", "body": ""}
+                    return _run().__await__()
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text(f"def greet() -> str:\n    return '{case_name}'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    return _turn()
+
+            _, logs_cm = _exec_workflow(
+                {"task_id": tid, "skip_plan": True, "run_local_gate": False, "commit_mode": "llm", "auto_cleanup": False, **extra_cm_args},
+                ws, CmWarmAgent,
+            )
+            st_cm = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+            if expect_cm_model is None:
+                assert cm_models_seen == [], (case_name, cm_models_seen)
+                assert not any(d["stage"] == "committer" for d in st_cm["metrics"]["prefix_cache_decisions"])
+            else:
+                assert cm_models_seen == [expect_cm_model], (case_name, cm_models_seen)
+                assert st_cm["closeout"]["commit_model"] == expect_cm_model, st_cm["closeout"]
+                assert st_cm["metrics"]["phases"]["committer"]["model"] == expect_cm_model
+                if case_name != "explicit_override":
+                    assert any(d["stage"] == "committer" and d["to_model"] == expect_cm_model for d in st_cm["metrics"]["prefix_cache_decisions"])
+                    assert any("[Prefix Cache Reuse] Phase 6 Committer" in l for l in logs_cm)
+                else:
+                    assert not any(d["stage"] == "committer" for d in st_cm["metrics"]["prefix_cache_decisions"])
+
+    # 24d. E2E Tier L Plan Critic warm same-family reuse (balanced reuses warm Neon High; economy & override keep default)
+    for lc_name, prof, extra_lc, expect_critic in (
+        ("balanced_warm", "balanced", {}, "Gemini Neon (High)"),
+        ("economy_skip", "economy", {}, "Gemini Neon (Low)"),
+        ("explicit_override", "balanced", {"plan_critic_model": "Gemini Neon (Medium)"}, "Gemini Neon (Medium)"),
+    ):
+        with tempfile.TemporaryDirectory() as ws_tmp:
+            ws = Path(ws_tmp)
+            _init_temp_git_repo(ws)
+            critic_models: list[str] = []
+
+            class LCriticWarmAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = str(model)
+                    if "Plan Critic" in role:
+                        critic_models.append(self.model)
+
+                def _exec(self, prompt_text: str) -> dict:
+                    if "Scout" in self.role:
+                        return {"focus": self.role, "relevant_files": ["app.py"], "key_symbols": ["greet"], "test_commands": ["python3 -c 'print(1)'"], "brief_markdown": "ok"}
+                    if "Planner" in self.role:
+                        return {
+                            "plan_markdown": "# Plan\n- [ ] AC-1: secure refactor\n",
+                            "recommended_tier": "L",
+                            "planned_files": ["app.py"],
+                            "fast_verify_commands": ["python3 -c 'print(1)'"],
+                            "full_verify_commands": ["python3 -c 'print(1)'"],
+                            "parallel_groups": [],
+                            "summary": "plan",
+                        }
+                    if "Plan Critic" in self.role:
+                        return {"approved": True, "critical_gaps": [], "addendum_markdown": ""}
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'l-tier'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    axis = "standards" if "Standards" in self.role else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
+
+                def __await__(self):
+                    async def _run():
+                        return self._exec("")
+                    return _run().__await__()
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        return self._exec(prompt)
+                    return _turn()
+
+            _exec_workflow(
+                {"requirement": "核心安全鉴权架构重构", "tier": "L", "profile": prof, "enable_plan_critique": True, "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False, **extra_lc},
+                ws, LCriticWarmAgent,
+            )
+            assert critic_models == [expect_critic], (lc_name, critic_models)
+
+    # 24e. MCP init_workflow default parity + Doc parity + SKILL.md < 24KB strict limit
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        _init_temp_git_repo(ws)
+        init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "s24 parity"})
+        assert init_res["state"]["context_policy"]["cross_session_prefix_cache_ttl_seconds"] == 180
+
+    for rel_doc, tokens in (
+        ("rules/handoff-protocol.md", ("cross_session_prefix_cache_ttl_seconds", "model_last_active_at", "skipped_warm_prefix_cache", "cold_start_cache", "prefix_cache_decisions")),
+        ("skills/agy-pdd/SKILL.md", ("cross_session_prefix_cache_ttl_seconds", "model_last_active_at", "cold_start_cache")),
+    ):
+        txt = (PLUGIN_ROOT / rel_doc).read_text(encoding="utf-8")
+        for tok in tokens:
+            assert tok in txt, (rel_doc, tok)
+    assert (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").stat().st_size < 24 * 1024, "SKILL.md must stay under 24KB!"
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -7424,6 +7805,9 @@ def main() -> None:
 
     run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests()
     print("23. Workflow E2E (#1 tiered/parallel local gate TTL protection, #3 target_ranges 14k/32k & omitted manifest, #2 new-file anti-double-read & prod function context, #4 Planner exploration/length & compact plan summary): PASS")
+
+    run_workflow_v222_cross_session_prefix_cache_tests()
+    print("24. Workflow E2E (#5 cross-session system prefix cache: model_last_active_at, P2 work downgrade guard, warm same-family p2_reviewer/Plan Critic/Committer reuse & cold_start_cache telemetry): PASS")
 
 
 if __name__ == "__main__":

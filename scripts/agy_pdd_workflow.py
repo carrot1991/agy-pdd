@@ -42,6 +42,7 @@ import asyncio
 import datetime as dt
 import difflib
 import json
+import math
 import os
 import re
 import shlex
@@ -392,7 +393,7 @@ def _resolve_antigravity_app_data_dir() -> Path:
 
 
 def _read_transcript_planner_stats(conversation_id: str | None) -> dict[str, int] | None:
-    """Parse local transcript.jsonl PLANNER_RESPONSE usage into calls, cold_start_in, and last_active_tokens."""
+    """Parse local transcript.jsonl PLANNER_RESPONSE usage into calls, cold_start_in, cold_start_cache, and last_active_tokens."""
     cid = str(conversation_id or "").strip()
     if not cid or "/" in cid or "\\" in cid or ".." in cid:
         return None
@@ -409,6 +410,7 @@ def _read_transcript_planner_stats(conversation_id: str | None) -> dict[str, int
             return None
         calls = 0
         cold_start_in: int | None = None
+        cold_start_cache: int | None = None
         last_active: int | None = None
         with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -432,12 +434,14 @@ def _read_transcript_planner_stats(conversation_id: str | None) -> dict[str, int
                 calls += 1
                 if cold_start_in is None:
                     cold_start_in = inp
+                    cold_start_cache = cache
                 last_active = total_active
         if calls == 0:
             return None
         return {
             "calls": calls,
             "cold_start_in": cold_start_in or 0,
+            "cold_start_cache": cold_start_cache or 0,
             "last_active_tokens": last_active or 0,
         }
     except Exception:
@@ -456,11 +460,15 @@ def _calc_eff_in(input_tokens: int, cache_read_tokens: int) -> int:
 
 
 def _read_transcript_call_stats(conversation_id: str | None) -> dict[str, int] | None:
-    """Read total PLANNER_RESPONSE calls and first valid input_tokens (cold_start_in) from local transcript.jsonl."""
+    """Read total PLANNER_RESPONSE calls, first input_tokens (cold_start_in), and first cache_read_tokens (cold_start_cache)."""
     stats = _read_transcript_planner_stats(conversation_id)
     if stats is None:
         return None
-    return {"calls": stats["calls"], "cold_start_in": stats["cold_start_in"]}
+    return {
+        "calls": stats["calls"],
+        "cold_start_in": stats["cold_start_in"],
+        "cold_start_cache": stats["cold_start_cache"],
+    }
 
 
 def _collect_session_ids(sessions_map: dict) -> list[str]:
@@ -570,6 +578,164 @@ def _resolve_tier_models(tier_val: str, profile_val: str, overrides: dict) -> di
     resolved = dict(TIER_MODEL_MATRIX[prof][t])
     resolved.update(_extract_model_overrides(overrides))
     return resolved
+
+
+_MODEL_EFFORT_RANKS = {
+    "Low": 1,
+    "Medium": 2,
+    "High": 3,
+    "XHigh": 4,
+}
+_MODEL_DISPLAY_RE = re.compile(r"^(.+?)\s+\((Low|Medium|High|XHigh)\)$")
+
+
+def _parse_epoch_ts(val: object) -> float | None:
+    """Parse finite non-negative UTC epoch seconds from numeric or ISO-8601 values."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+        return num if (math.isfinite(num) and num >= 0.0) else None
+    if isinstance(val, str):
+        raw = val.strip()
+        if not raw:
+            return None
+        try:
+            num = float(raw)
+            return num if (math.isfinite(num) and num >= 0.0) else None
+        except ValueError:
+            pass
+        try:
+            parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            ts = parsed.timestamp()
+            return ts if (math.isfinite(ts) and ts >= 0.0) else None
+        except Exception:
+            return None
+    return None
+
+
+def _record_model_activity(
+    model_last_active: dict,
+    model_name: str | None,
+    now_epoch: float | None = None,
+) -> None:
+    """Record wall-clock completion timestamp for an active model to enable cross-session prefix cache tracking."""
+    if not isinstance(model_last_active, dict):
+        return
+    clean = str(model_name or "").strip()
+    if not clean or clean.lower() in ("inherit", "unknown") or clean.lower().startswith("0-token-"):
+        return
+    ts = _parse_epoch_ts(time.time() if now_epoch is None else now_epoch)
+    if ts is None:
+        return
+    prev = _parse_epoch_ts(model_last_active.get(clean))
+    model_last_active[clean] = round(max(prev, ts) if prev is not None else ts, 3)
+
+
+def _get_model_warm_age_seconds(
+    model_last_active: dict | None,
+    model_name: str | None,
+    now_epoch: float | None = None,
+) -> float | None:
+    """Return elapsed seconds since `model_name` last completed a turn, or None if unseen."""
+    if not isinstance(model_last_active, dict):
+        return None
+    clean = str(model_name or "").strip()
+    if not clean:
+        return None
+    prev = _parse_epoch_ts(model_last_active.get(clean))
+    if prev is None:
+        return None
+    now = _parse_epoch_ts(time.time() if now_epoch is None else now_epoch)
+    if now is None:
+        return None
+    return round(max(0.0, now - prev), 3)
+
+
+def _is_model_prefix_warm(
+    model_last_active: dict | None,
+    model_name: str | None,
+    ttl_seconds: int,
+    now_epoch: float | None = None,
+) -> tuple[bool, float | None]:
+    """Check whether `model_name` is within the cross-session system prefix cache TTL window."""
+    if int(ttl_seconds or 0) <= 0:
+        return False, None
+    age = _get_model_warm_age_seconds(model_last_active, model_name, now_epoch=now_epoch)
+    return (age is not None and age < float(ttl_seconds)), age
+
+
+def _parse_model_family_effort(model_name: str | None) -> tuple[str, int]:
+    """Extract (model_family, effort_rank) from exact display names like 'Gemini Helium (High)'."""
+    clean = str(model_name or "").strip()
+    m = _MODEL_DISPLAY_RE.match(clean)
+    if not m:
+        return "", 0
+    return m.group(1).strip(), int(_MODEL_EFFORT_RANKS.get(m.group(2), 0))
+
+
+def _select_warm_same_family_model(
+    model_last_active: dict | None,
+    default_model: str,
+    ttl_seconds: int,
+    *,
+    max_effort_rank: int = 3,
+    now_epoch: float | None = None,
+) -> tuple[str, dict]:
+    """Prefer an already-warm same-family model to harvest cross-session system prefix cache (~29.5k/session).
+
+    Never crosses model families (e.g. Helium -> Neon), never downgrades below `default_model`'s effort,
+    and never upgrades past `max_effort_rank` (default 3 = High, excluding XHigh).
+    """
+    default_clean = str(default_model or "").strip()
+    if int(ttl_seconds or 0) <= 0 or not default_clean:
+        return default_clean, {"reused": False, "same_as_default": True, "reason": "disabled"}
+
+    def_warm, def_age = _is_model_prefix_warm(
+        model_last_active, default_clean, ttl_seconds, now_epoch=now_epoch
+    )
+    if def_warm:
+        return default_clean, {
+            "reused": True,
+            "same_as_default": True,
+            "from_model": default_clean,
+            "to_model": default_clean,
+            "warm_age_seconds": round(def_age or 0.0, 1),
+            "reason": "default_already_warm",
+        }
+
+    def_fam, def_rank = _parse_model_family_effort(default_clean)
+    if not def_fam or def_rank <= 0 or not isinstance(model_last_active, dict):
+        return default_clean, {"reused": False, "same_as_default": True, "reason": "cold"}
+
+    candidates: list[tuple[int, float, str]] = []
+    for cand_key in model_last_active.keys():
+        cand_name = str(cand_key or "").strip()
+        if not cand_name or cand_name == default_clean:
+            continue
+        c_fam, c_rank = _parse_model_family_effort(cand_name)
+        if c_fam != def_fam or not (def_rank <= c_rank <= max_effort_rank):
+            continue
+        c_warm, c_age = _is_model_prefix_warm(
+            model_last_active, cand_name, ttl_seconds, now_epoch=now_epoch
+        )
+        if c_warm and c_age is not None:
+            candidates.append((c_rank, c_age, cand_name))
+
+    if not candidates:
+        return default_clean, {"reused": False, "same_as_default": True, "reason": "cold"}
+
+    _, best_age, best_name = min(candidates, key=lambda item: (item[0], item[1], item[2]))
+    return best_name, {
+        "reused": True,
+        "same_as_default": False,
+        "from_model": default_clean,
+        "to_model": best_name,
+        "warm_age_seconds": round(best_age, 1),
+        "reason": "warm_same_family_cache",
+    }
 
 
 def _run_git_raw(ws: Path, git_args: list[str], timeout: int = 30) -> tuple[int, str, str]:
@@ -3248,6 +3414,7 @@ class ManagedSession:
         display_model: str | None = None,
         ttl_tiered: bool = True,
         ttl_context_tiers: tuple[tuple[int | None, int], ...] | None = None,
+        on_turn_complete=None,
     ):
         self.role_base = role_base
         self.type_name = type_name
@@ -3257,6 +3424,7 @@ class ManagedSession:
         self.ttl_seconds = ttl_seconds
         self.ttl_tiered = bool(ttl_tiered)
         self.ttl_context_tiers = ttl_context_tiers
+        self.on_turn_complete = on_turn_complete
         self.watermark_tokens = watermark_tokens
         self.handle = None
         self.last_active_ts = 0.0
@@ -3390,6 +3558,7 @@ class ManagedSession:
                 self.est_tokens = 12000
                 self.ctx_source = "estimated"
                 self.last_turn_start_ts = 0.0
+                warm_ok = False
                 turn_t0 = time.monotonic()
                 res = await self.handle(cold_prompt, schema=schema)
                 reason = f"fallback({fallback})"
@@ -3403,6 +3572,8 @@ class ManagedSession:
         self.last_active_ts = now_done
         self.last_turn_start_ts = turn_t0
         self.turns += 1
+        if callable(self.on_turn_complete):
+            self.on_turn_complete(self.model)
         res_est = _est_tokens(json.dumps(res, ensure_ascii=False))
         usage = _read_agent_tokens(self.handle)
         if usage and (
@@ -3412,8 +3583,14 @@ class ManagedSession:
             or usage["total_tokens"] > 0
         ):
             self.last_usage = usage
-        transcript_active = _read_transcript_active_context_tokens(
+        transcript_stats = _read_transcript_planner_stats(
             getattr(self.handle, "conversation_id", None)
+        )
+        transcript_active = transcript_stats["last_active_tokens"] if transcript_stats is not None else None
+        cold_cache_hit = (
+            int(transcript_stats.get("cold_start_cache") or 0)
+            if (not warm_ok and transcript_stats is not None)
+            else 0
         )
         usage_note = ""
         if usage and (usage["input_tokens"] + usage["cache_read_tokens"]) > 0:
@@ -3422,6 +3599,7 @@ class ManagedSession:
             usage_note = f", cache_hit={hit_pct:.1f}%, out={usage['output_tokens']}"
         elif usage and usage["output_tokens"] > 0:
             usage_note = f", out={usage['output_tokens']}"
+        prefix_cache_note = f", prefix_cache={cold_cache_hit}" if cold_cache_hit > 0 else ""
         if transcript_active is not None and transcript_active > 0:
             self.est_tokens = transcript_active + res_est
             self.ctx_source = "measured_transcript"
@@ -3433,7 +3611,7 @@ class ManagedSession:
             self.ctx_source = "estimated"
         log(
             f"[Session:{self.role_base}] {turn_label} -> {reason} "
-            f"(model={self.model}, ctx={self.est_tokens} [{self.ctx_source}]{usage_note})"
+            f"(model={self.model}, ctx={self.est_tokens} [{self.ctx_source}]{usage_note}{prefix_cache_note})"
         )
         return res, reason
 
@@ -3479,6 +3657,7 @@ profile = str(args.get("profile") or "balanced").strip().lower()
 blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
 cache_ttl_seconds = int(args.get("cache_ttl_seconds", 270))
 cache_ttl_tiered = bool(args.get("cache_ttl_tiered", True))
+cross_session_prefix_cache_ttl_seconds = max(0, int(args.get("cross_session_prefix_cache_ttl_seconds", 180)))
 context_watermark_tokens = int(args.get("context_watermark_tokens", 140_000))
 local_gate_fix_watermark_tokens = int(args.get("local_gate_fix_watermark_tokens", 135_000))
 same_round_turn2_watermark_tokens = int(args.get("same_round_turn2_watermark_tokens", 180_000))
@@ -3646,9 +3825,39 @@ failed_verify_cmd_sigs: set[str] = {
     _normalize_verify_cmd_sig(c) for c in (state.get("failed_verify_cmd_sigs") or []) if _normalize_verify_cmd_sig(c)
 }
 state.setdefault("sessions", {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []})
+raw_model_active = state.get("model_last_active_at")
+model_last_active_at: dict[str, float] = {}
+if isinstance(raw_model_active, dict):
+    for mk, mv in raw_model_active.items():
+        _record_model_activity(model_last_active_at, mk, now_epoch=mv)
+state["model_last_active_at"] = model_last_active_at
+prefix_cache_decisions: list[dict] = []
+
+
+def _on_model_turn_complete(active_model: str) -> None:
+    _record_model_activity(model_last_active_at, active_model)
+
+
+def _record_warm_prefix_reuse(stage: str, log_label: str, info: dict) -> None:
+    prefix_cache_decisions.append({
+        "stage": stage,
+        "action": "reuse_warm_same_family",
+        "from_model": info["from_model"],
+        "to_model": info["to_model"],
+        "warm_age_seconds": info["warm_age_seconds"],
+        "ttl_seconds": cross_session_prefix_cache_ttl_seconds,
+    })
+    log(
+        f"[Prefix Cache Reuse] {log_label} {info['from_model']} -> {info['to_model']} "
+        f"(warm age={info['warm_age_seconds']:.0f}s < {cross_session_prefix_cache_ttl_seconds}s, "
+        "preserving cross-session system prefix cache)"
+    )
+
+
 state["context_policy"] = {
     "cache_ttl_seconds": cache_ttl_seconds,
     "cache_ttl_tiered": cache_ttl_tiered,
+    "cross_session_prefix_cache_ttl_seconds": cross_session_prefix_cache_ttl_seconds,
     "context_watermark_tokens": context_watermark_tokens,
     "local_gate_fix_watermark_tokens": local_gate_fix_watermark_tokens,
     "same_round_turn2_watermark_tokens": same_round_turn2_watermark_tokens,
@@ -3724,18 +3933,47 @@ if not str(state.get("primary_implementer_model") or "").strip():
     if (not p2_fix_mode) or bool(p2_work_downgrade_reason):
         state["primary_implementer_model"] = str(models.get("implementer") or "Gemini Helium (High)")
 if p2_work_downgrade_reason:
-    models["implementer"] = "Gemini Helium (Medium)"
-    wf_models = _resolve_workflow_models(models)
-    state["model_display_names"] = models
-    state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
-    state["workflow_model_tiers"] = wf_models
-    p2_work_downgraded = True
-    log(
-        f"[P2 Work Downgrade] p2_work_downgraded=True reason={p2_work_downgrade_reason} "
-        f"selected_count={len(selected_p2_items)} "
-        f"(max={p2_light_work_max_items}, localized_max={p2_light_work_localized_max_items}) profile={profile} "
-        f"implementer: Gemini Helium (High) -> Gemini Helium (Medium)"
+    src_warm, src_age = _is_model_prefix_warm(
+        model_last_active_at,
+        "Gemini Helium (High)",
+        cross_session_prefix_cache_ttl_seconds,
     )
+    dst_warm, _ = _is_model_prefix_warm(
+        model_last_active_at,
+        "Gemini Helium (Medium)",
+        cross_session_prefix_cache_ttl_seconds,
+    )
+    if src_warm and not dst_warm:
+        orig_reason = p2_work_downgrade_reason
+        p2_work_downgrade_reason = "skipped_warm_prefix_cache"
+        prefix_cache_decisions.append({
+            "stage": "p2_work_downgrade",
+            "action": "skip_downgrade",
+            "from_model": "Gemini Helium (High)",
+            "to_model": "Gemini Helium (High)",
+            "avoided_cold_model": "Gemini Helium (Medium)",
+            "orig_reason": orig_reason,
+            "warm_age_seconds": round(src_age or 0.0, 1),
+            "ttl_seconds": cross_session_prefix_cache_ttl_seconds,
+        })
+        log(
+            f"[Prefix Cache Guard] skipped P2 work downgrade (Gemini Helium (High) -> Gemini Helium (Medium), "
+            f"orig_reason={orig_reason}): source warm (age={src_age or 0.0:.0f}s < "
+            f"{cross_session_prefix_cache_ttl_seconds}s), preserving cross-session system prefix cache"
+        )
+    else:
+        models["implementer"] = "Gemini Helium (Medium)"
+        wf_models = _resolve_workflow_models(models)
+        state["model_display_names"] = models
+        state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
+        state["workflow_model_tiers"] = wf_models
+        p2_work_downgraded = True
+        log(
+            f"[P2 Work Downgrade] p2_work_downgraded=True reason={p2_work_downgrade_reason} "
+            f"selected_count={len(selected_p2_items)} "
+            f"(max={p2_light_work_max_items}, localized_max={p2_light_work_localized_max_items}) profile={profile} "
+            f"implementer: Gemini Helium (High) -> Gemini Helium (Medium)"
+        )
 state["p2_work_downgraded"] = p2_work_downgraded
 state["p2_work_downgrade_reason"] = p2_work_downgrade_reason
 
@@ -3901,10 +4139,19 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
             reused_suggested_commit = _validate_suggested_commit((state.get("last_impl") or {}).get("suggested_commit"))
     use_work_agent_commit = (commit_mode == "auto") and (reused_suggested_commit is not None)
     use_template_commit = (commit_mode == "template") or (commit_mode == "auto" and not use_work_agent_commit and profile == "economy")
+    effective_commit_model = commit_model
+    cm_prefix_info: dict = {}
+    if (not use_work_agent_commit) and (not use_template_commit) and (not commit_model_override):
+        effective_commit_model, cm_prefix_info = _select_warm_same_family_model(
+            model_last_active_at,
+            commit_model,
+            cross_session_prefix_cache_ttl_seconds,
+            max_effort_rank=3,
+        )
     cm_phase_label = (
         "0-token-work-agent"
         if use_work_agent_commit
-        else ("0-token-template" if use_template_commit else commit_model)
+        else ("0-token-template" if use_template_commit else effective_commit_model)
     )
     phase(f"6. Ultra-Lean Closeout ({cm_phase_label} + 0-Token Safe Git)")
     initial_dirty = git_baseline.get("initial_dirty_files") or []
@@ -4037,24 +4284,27 @@ Diff 统计：
         )
         log(f"[Closeout] commit_mode={commit_mode} profile={profile} -> using 0-token Conventional Commit template")
     else:
-        used_commit_model = commit_model
+        used_commit_model = effective_commit_model
+        if cm_prefix_info.get("reused") and not cm_prefix_info.get("same_as_default"):
+            _record_warm_prefix_reuse("committer", "Phase 6 Committer", cm_prefix_info)
         try:
             cm_handle = agent(
                 commit_prompt,
                 schema=COMMIT_MSG_SCHEMA,
-                role=f"Committer ({commit_model})",
+                role=f"Committer ({effective_commit_model})",
                 type_name="self",
                 workspace="inherit",
-                model=commit_model,
+                model=effective_commit_model,
             )
             one_shot_counters["calls"] += 1
             commit_data = await cm_handle
+            _record_model_activity(model_last_active_at, used_commit_model)
         except Exception as exc:
             err_low = str(exc).lower()
-            fallback_cm = _resolve_model_fallback(commit_model)
-            if fallback_cm and fallback_cm != commit_model and any(k in err_low for k in ("model", "invalid", "unsupported", "entitlement", "quota")):
+            fallback_cm = _resolve_model_fallback(effective_commit_model)
+            if fallback_cm and fallback_cm != effective_commit_model and any(k in err_low for k in ("model", "invalid", "unsupported", "entitlement", "quota")):
                 try:
-                    log(f"[Committer Fallback] {commit_model} -> {fallback_cm} ({exc})")
+                    log(f"[Committer Fallback] {effective_commit_model} -> {fallback_cm} ({exc})")
                     used_commit_model = fallback_cm
                     cm_handle = agent(
                         commit_prompt,
@@ -4066,6 +4316,7 @@ Diff 统计：
                     )
                     one_shot_counters["calls"] += 1
                     commit_data = await cm_handle
+                    _record_model_activity(model_last_active_at, used_commit_model)
                 except Exception as exc2:
                     log(f"[Committer Fallback Failed] using 0-token template: {exc2}")
             else:
@@ -4291,6 +4542,7 @@ try:
             t_scouts = time.monotonic()
             one_shot_counters["calls"] += len(scout_handles)
             scout_results = await parallel(scout_handles, lambda h: h)
+            _record_model_activity(model_last_active_at, scout_exec_model)
             scouts_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             for sh in scout_handles:
                 _record_session_id(state["sessions"], "scout_session_ids", sh, multi=True)
@@ -4365,6 +4617,7 @@ try:
         )
         one_shot_counters["calls"] += 1
         plan_res = await plan_handle
+        _record_model_activity(model_last_active_at, planner_exec_model)
         _record_session_id(state["sessions"], "planner_session_id", plan_handle, multi=False)
         _record_run_session_id(getattr(plan_handle, "conversation_id", None))
         phase_metrics["planner"] = _format_usage_metrics(
@@ -4387,6 +4640,16 @@ try:
         # Optional L-tier lightweight pre-implementation Plan Critique
         if tier == "L" and enable_plan_critique:
             critic_exec_model = models["plan_critic"]
+            if profile != "economy" and not _extract_model_overrides(args).get("plan_critic"):
+                critic_chosen, critic_info = _select_warm_same_family_model(
+                    model_last_active_at,
+                    critic_exec_model,
+                    cross_session_prefix_cache_ttl_seconds,
+                    max_effort_rank=3,
+                )
+                if critic_info.get("reused") and not critic_info.get("same_as_default"):
+                    critic_exec_model = critic_chosen
+                    _record_warm_prefix_reuse("plan_critic", "Phase 1b Plan Critic", critic_info)
             phase(f"1b. Pre-Impl Plan Critique ({critic_exec_model})")
             critique_prompt = f"""## 仓库规范基线（已内联核心规范摘要，禁止重复通读已内联文件）
 {standards_excerpt}
@@ -4411,6 +4674,7 @@ try:
             )
             one_shot_counters["calls"] += 1
             critique_res = await critique_handle
+            _record_model_activity(model_last_active_at, critic_exec_model)
             _record_session_id(state["sessions"], "plan_critic_session_id", critique_handle, multi=False)
             _record_run_session_id(getattr(critique_handle, "conversation_id", None))
             phase_metrics["plan_critic"] = _format_usage_metrics(
@@ -4465,6 +4729,7 @@ try:
         watermark_tokens=context_watermark_tokens,
         display_model=models["implementer"],
         ttl_tiered=cache_ttl_tiered,
+        on_turn_complete=_on_model_turn_complete,
     )
 
     start_round = 1
@@ -4536,6 +4801,7 @@ try:
             t_par = time.monotonic()
             one_shot_counters["calls"] += len(grp_handles)
             grp_results = await parallel(grp_handles, lambda h: h)
+            _record_model_activity(model_last_active_at, par_exec_model)
             par_usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             for gh in grp_handles:
                 _record_session_id(state["sessions"], "parallel_worker_session_ids", gh, multi=True)
@@ -4962,6 +5228,7 @@ try:
                 )
                 one_shot_counters["calls"] += 1
                 surgeon_res = await surgeon_handle
+                _record_model_activity(model_last_active_at, surgeon_exec_model)
                 _record_session_id(state["sessions"], "surgeon_session_ids", surgeon_handle, multi=True)
                 _record_run_session_id(getattr(surgeon_handle, "conversation_id", None))
                 phase_metrics[f"surgeon_gate_r{round_num}_{consecutive_gate_fails}"] = _format_usage_metrics(
@@ -5426,6 +5693,20 @@ try:
                 else cumulative_patch_bytes
             )
             p2_rev_model = models.get("p2_reviewer") or models.get("reviewer") or "Gemini Neon (Medium)"
+            explicit_overrides = _extract_model_overrides(args)
+            has_explicit_p2_rev_override = bool(explicit_overrides.get("p2_reviewer")) or (
+                (not models.get("p2_reviewer")) and bool(explicit_overrides.get("reviewer"))
+            )
+            if p2_fix_mode and profile != "economy" and not has_explicit_p2_rev_override:
+                p2_rev_chosen, p2_rev_info = _select_warm_same_family_model(
+                    model_last_active_at,
+                    p2_rev_model,
+                    cross_session_prefix_cache_ttl_seconds,
+                    max_effort_rank=3,
+                )
+                if p2_rev_info.get("reused") and not p2_rev_info.get("same_as_default"):
+                    p2_rev_model = p2_rev_chosen
+                    _record_warm_prefix_reuse("p2_reviewer", "Phase 4 p2_reviewer", p2_rev_info)
             single_rev_model = p2_rev_model if p2_fix_mode else models["reviewer"]
             std_rev_model = p2_rev_model if p2_fix_mode else models["standards_reviewer"]
             spec_rev_model = p2_rev_model if p2_fix_mode else models["spec_reviewer"]
@@ -5520,6 +5801,7 @@ try:
                     watermark_tokens=context_watermark_tokens,
                     display_model=std_rev_model,
                     ttl_tiered=cache_ttl_tiered,
+                    on_turn_complete=_on_model_turn_complete,
                 )
                 spec_reviewer = ManagedSession(
                     role_base=f"Spec Reviewer ({spec_rev_model})",
@@ -5529,6 +5811,7 @@ try:
                     watermark_tokens=context_watermark_tokens,
                     display_model=spec_rev_model,
                     ttl_tiered=cache_ttl_tiered,
+                    on_turn_complete=_on_model_turn_complete,
                 )
                 reviewer_label = f"Standards={std_rev_model}, Spec={spec_rev_model}"
             elif use_single_turn_combined:
@@ -5541,6 +5824,7 @@ try:
                     watermark_tokens=context_watermark_tokens,
                     display_model=single_rev_model,
                     ttl_tiered=cache_ttl_tiered,
+                    on_turn_complete=_on_model_turn_complete,
                 )
                 reviewer_label = single_rev_model
             else:
@@ -5553,6 +5837,7 @@ try:
                     watermark_tokens=context_watermark_tokens,
                     display_model=single_rev_model,
                     ttl_tiered=cache_ttl_tiered,
+                    on_turn_complete=_on_model_turn_complete,
                 )
                 reviewer_label = single_rev_model
             review_routing_metrics = {
@@ -5634,6 +5919,7 @@ try:
                                 watermark_tokens=context_watermark_tokens,
                                 display_model=r2_conv_model,
                                 ttl_tiered=cache_ttl_tiered,
+                                on_turn_complete=_on_model_turn_complete,
                             )
                         reviewer_label = r2_conv_model
                         r2_converged_combined_tail = cand_r2_tail
@@ -6016,6 +6302,7 @@ try:
             )
             one_shot_counters["calls"] += 1
             s_res = await s_handle
+            _record_model_activity(model_last_active_at, surgeon_exec_model)
             _record_session_id(state["sessions"], "surgeon_session_ids", s_handle, multi=True)
             _record_run_session_id(getattr(s_handle, "conversation_id", None))
             phase_metrics[f"surgeon_p0_r{next_round}"] = _format_usage_metrics(
@@ -6272,6 +6559,7 @@ try:
     all_cids = list(run_session_ids)
     tx_calls = 0
     tx_cold_start_in = 0
+    tx_cold_start_cache = 0
     tx_hits = 0
     for cid in all_cids:
         cs = _read_transcript_call_stats(cid)
@@ -6279,6 +6567,7 @@ try:
             tx_hits += 1
             tx_calls += int(cs.get("calls") or 0)
             tx_cold_start_in += int(cs.get("cold_start_in") or 0)
+            tx_cold_start_cache += int(cs.get("cold_start_cache") or 0)
     fallback_calls = (
         work_session.turns
         + (single_reviewer.turns if single_reviewer is not None else 0)
@@ -6290,10 +6579,12 @@ try:
         total_calls = tx_calls
         calls_source = "transcript"
         cold_start_in = tx_cold_start_in
+        cold_start_cache = tx_cold_start_cache
     else:
         total_calls = fallback_calls
         calls_source = "fallback"
         cold_start_in = 0
+        cold_start_cache = 0
 
     last_impl_meta = state.get("last_impl") if isinstance(state.get("last_impl"), dict) else {}
     summary_branch = str(
@@ -6326,6 +6617,7 @@ try:
     }
 
     total_wf_dur = time.monotonic() - wf_start_ts
+    state["model_last_active_at"] = dict(model_last_active_at)
     state["metrics"] = {
         "total_duration_seconds": round(max(0.0, total_wf_dur), 2),
         "work_reboots": work_session.reboots,
@@ -6334,7 +6626,9 @@ try:
         "calls": total_calls,
         "calls_source": calls_source,
         "cold_start_in": cold_start_in,
+        "cold_start_cache": cold_start_cache,
         "eff_in": wf_eff_in,
+        "prefix_cache_decisions": list(prefix_cache_decisions),
         "review_routing": review_routing_metrics,
         "change_summary": change_summary,
         "phases": phase_metrics,
@@ -6352,6 +6646,11 @@ try:
         + (f", secret_files={closeout_result['secret_files']}" if closeout_result.get("secret_files") else "")
     )
 
+    obs_parts = [f"calls={total_calls}", f"cold_start_in={cold_start_in}"]
+    if cold_start_cache > 0:
+        obs_parts.append(f"cold_start_cache={cold_start_cache}")
+    obs_parts.append(f"eff_in={wf_eff_in}")
+    obs_summary = "obs(" + ", ".join(obs_parts) + ")"
     log(
         f"FINAL_SUMMARY: task_id={task_id}, tier={tier}, profile={profile}, review_mode={review_mode or 'closeout-only'}, "
         f"verdict={final_review['verdict']}, p0_count={final_p0_cnt}, "
@@ -6361,7 +6660,7 @@ try:
         f"push_status={closeout_result.get('push_status', 'SKIPPED')}, cleaned={closeout_result.get('cleaned', False)}, "
         f"branch={summary_branch}, changed_files={change_overview_str}, "
         f"review={final_review.get('review_path', '')}{wf_usage_str}{by_model_str}, "
-        f"obs(calls={total_calls}, cold_start_in={cold_start_in}, eff_in={wf_eff_in})"
+        f"{obs_summary}"
     )
     if final_p2 and not ((p2_fix_mode or closeout_only) and closeout_result.get("cleaned")):
         log("OPTIONAL_P2_ISSUES:\n" + "\n".join(f"- P2-{idx}: {item}" for idx, item in enumerate(final_p2, start=1)))
@@ -6379,6 +6678,14 @@ finally:
             _exit_state = state
         _exit_state["engine_active"] = False
         _exit_state["engine_pid"] = None
+        if model_last_active_at or isinstance(_exit_state.get("model_last_active_at"), dict):
+            merged_active: dict[str, float] = {}
+            if isinstance(_exit_state.get("model_last_active_at"), dict):
+                for mk, mv in _exit_state["model_last_active_at"].items():
+                    _record_model_activity(merged_active, mk, now_epoch=mv)
+            for mk, mv in model_last_active_at.items():
+                _record_model_activity(merged_active, mk, now_epoch=mv)
+            _exit_state["model_last_active_at"] = merged_active
         state["engine_active"] = False
         state["engine_pid"] = None
         try:

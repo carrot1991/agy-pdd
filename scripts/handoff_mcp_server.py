@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -634,15 +635,139 @@ def _is_ignored_git_path(rel_path: str) -> bool:
     return bool(parts) and any(p in IGNORED_PATH_PARTS for p in parts)
 
 
+def _normalize_rel_path(rel_path: str) -> str:
+    norm = str(rel_path or "").replace("\\", "/").lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:].lstrip("/")
+    return norm.rstrip("/")
+
+
 def _is_initial_dirty(rel_path: str, initial_dirty_list: list[str]) -> bool:
-    norm = rel_path.replace("\\", "/").strip("/")
+    norm = _normalize_rel_path(rel_path)
     for init in initial_dirty_list:
-        norm_init = init.replace("\\", "/").strip("/")
+        norm_init = _normalize_rel_path(init)
         if norm == norm_init:
             return True
         if init.endswith("/") and norm_init and norm.startswith(norm_init + "/"):
             return True
     return False
+
+
+def _hash_workspace_file(ws: Path, rel_path: str) -> str:
+    """Compute deterministic content fingerprint for a workspace-relative path."""
+    norm = _normalize_rel_path(rel_path)
+    if not norm or ".." in norm.split("/"):
+        return "unreadable"
+    target = ws / norm
+    try:
+        if target.is_symlink():
+            link_target = os.readlink(target)
+            digest = hashlib.sha256(link_target.encode("utf-8", errors="surrogateescape")).hexdigest()
+            return f"symlink:{digest}"
+        if not target.exists():
+            return "deleted"
+        if target.is_dir():
+            return "dir"
+        if not target.is_file():
+            return "unreadable"
+        h = hashlib.sha256()
+        with target.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except (OSError, ValueError):
+        return "unreadable"
+
+
+def _collect_known_task_files(state: dict[str, Any] | None) -> list[str]:
+    """Collect normalized task file paths from plan_contract.planned_files and last_impl.changed_files."""
+    if not isinstance(state, dict):
+        return []
+    known: set[str] = set()
+    for item in (state.get("plan_contract") or {}).get("planned_files") or []:
+        raw = str(item or "").strip()
+        if raw.startswith("new:"):
+            raw = raw[4:].strip()
+        norm = _normalize_rel_path(raw)
+        if norm:
+            known.add(norm)
+    for item in (state.get("last_impl") or {}).get("changed_files") or []:
+        norm = _normalize_rel_path(str(item or ""))
+        if norm:
+            known.add(norm)
+    return sorted(known)
+
+
+def _resolve_overlap_dirty_paths(
+    ws: Path,
+    candidate_paths: list[str],
+    initial_list: list[str],
+    git_baseline: dict[str, Any] | None = None,
+    known_task_files: list[str] | set[str] | None = None,
+) -> dict[str, Any]:
+    """Decide which initial_dirty_files must be included due to content changes or HEAD drift."""
+    baseline = git_baseline if isinstance(git_baseline, dict) else {}
+    base_head = str(baseline.get("base_head") or "").strip()
+    raw_hashes = baseline.get("initial_dirty_hashes")
+    initial_hashes: dict[str, str] = {}
+    if isinstance(raw_hashes, dict):
+        for k, v in raw_hashes.items():
+            nk = _normalize_rel_path(str(k or ""))
+            if nk and isinstance(v, str):
+                initial_hashes[nk] = v
+
+    known_set: set[str] = set()
+    for kp in known_task_files or []:
+        raw_kp = str(kp or "").strip()
+        if raw_kp.startswith("new:"):
+            raw_kp = raw_kp[4:].strip()
+        norm_kp = _normalize_rel_path(raw_kp)
+        if norm_kp:
+            known_set.add(norm_kp)
+
+    head_drifted = False
+    diff_ok = False
+    committed_since_base: set[str] = set()
+    if base_head:
+        rc_ch, curr_head_raw = _run_git(ws, ["rev-parse", "HEAD"])
+        curr_head = curr_head_raw.strip() if rc_ch == 0 else ""
+        head_drifted = bool(curr_head and curr_head != base_head)
+        if head_drifted:
+            rc_df, diff_names = _run_git(ws, ["diff", "--name-only", f"{base_head}..HEAD"])
+            diff_ok = rc_df == 0
+            if diff_ok and diff_names:
+                for line in diff_names.splitlines():
+                    nf = _normalize_rel_path(line)
+                    if nf:
+                        committed_since_base.add(nf)
+
+    overlap_reasons: dict[str, str] = {}
+    seen: set[str] = set()
+    for p in candidate_paths:
+        norm_p = _normalize_rel_path(p)
+        if not norm_p or norm_p in seen:
+            continue
+        seen.add(norm_p)
+        if not _is_initial_dirty(p, initial_list):
+            continue
+        base_hash = initial_hashes.get(norm_p)
+        if base_hash is not None and _hash_workspace_file(ws, p) != base_hash:
+            overlap_reasons[norm_p] = "head_drifted+hash_changed" if head_drifted else "hash_changed"
+            continue
+        if head_drifted:
+            if norm_p in committed_since_base:
+                overlap_reasons[norm_p] = "head_drifted+committed_and_modified"
+            elif norm_p in known_set and (base_hash is None or not diff_ok):
+                overlap_reasons[norm_p] = "head_drifted+known_task_file"
+
+    return {
+        "head_drifted": head_drifted,
+        "overlap_included_files": sorted(overlap_reasons.keys()),
+        "overlap_reasons": overlap_reasons,
+    }
 
 
 def _extract_porcelain_entry_paths(line: str) -> list[str]:
@@ -671,15 +796,27 @@ def capture_git_baseline(workspace: Path) -> dict[str, Any]:
     rc_head, head = _run_git(workspace, ["rev-parse", "HEAD"])
     rc_branch, branch = _run_git(workspace, ["rev-parse", "--abbrev-ref", "HEAD"])
     rc_status, status = _run_git(workspace, ["status", "--porcelain", "-uall"])
+    initial_dirty = _parse_porcelain_paths(status) if rc_status == 0 else []
+    initial_dirty_hashes = {
+        _normalize_rel_path(p): _hash_workspace_file(workspace, p)
+        for p in initial_dirty
+        if _normalize_rel_path(p)
+    }
     return {
         "is_git_repo": rc_head == 0 or rc_branch == 0,
         "base_head": head.strip() if rc_head == 0 else "",
         "branch": branch.strip() if rc_branch == 0 else "",
-        "initial_dirty_files": _parse_porcelain_paths(status) if rc_status == 0 else [],
+        "initial_dirty_files": initial_dirty,
+        "initial_dirty_hashes": initial_dirty_hashes,
     }
 
 
-def capture_git_summary(workspace: Path, initial_dirty_files: list[str] | None = None) -> dict[str, Any]:
+def capture_git_summary(
+    workspace: Path,
+    initial_dirty_files: list[str] | None = None,
+    git_baseline: dict[str, Any] | None = None,
+    known_task_files: list[str] | set[str] | None = None,
+) -> dict[str, Any]:
     result: dict[str, Any] = {
         "branch": "",
         "status": "",
@@ -687,6 +824,9 @@ def capture_git_summary(workspace: Path, initial_dirty_files: list[str] | None =
         "staged_diff_stat": "",
         "untracked_files": [],
         "changed_files": [],
+        "head_drifted": False,
+        "overlap_included_files": [],
+        "overlap_reasons": {},
     }
     if not shutil.which("git"):
         return result
@@ -695,7 +835,12 @@ def capture_git_summary(workspace: Path, initial_dirty_files: list[str] | None =
     if rc_b == 0:
         result["branch"] = branch.strip()
 
-    initial_list = list(initial_dirty_files or [])
+    initial_list = list(
+        initial_dirty_files
+        if initial_dirty_files is not None
+        else ((git_baseline or {}).get("initial_dirty_files") or [])
+    )
+    all_paths: list[str] = []
     rc_s, porcelain = _run_git(workspace, ["status", "--porcelain", "-uall"])
     if rc_s == 0 and porcelain:
         filtered_lines = [
@@ -704,7 +849,6 @@ def capture_git_summary(workspace: Path, initial_dirty_files: list[str] | None =
         ]
         result["status"] = "\n".join(filtered_lines)
         all_paths = _parse_porcelain_paths(porcelain)
-        result["changed_files"] = [p for p in all_paths if not _is_initial_dirty(p, initial_list)]
 
     rc_u, diff_stat = _run_git(workspace, ["diff", "--stat", "--", ".", ":(exclude).handoff"])
     if rc_u == 0:
@@ -714,12 +858,35 @@ def capture_git_summary(workspace: Path, initial_dirty_files: list[str] | None =
     if rc_c == 0:
         result["staged_diff_stat"] = staged_stat
 
+    all_untracked: list[str] = []
     rc_ut, untracked = _run_git(workspace, ["ls-files", "--others", "--exclude-standard"])
     if rc_ut == 0 and untracked:
-        result["untracked_files"] = [
+        all_untracked = [
             f for f in untracked.splitlines()
-            if f.strip() and not _is_ignored_git_path(f) and not _is_initial_dirty(f, initial_list)
+            if f.strip() and not _is_ignored_git_path(f)
         ]
+
+    overlap_info = _resolve_overlap_dirty_paths(
+        workspace,
+        [*all_paths, *all_untracked],
+        initial_list,
+        git_baseline=git_baseline,
+        known_task_files=known_task_files,
+    )
+    overlap_included = list(overlap_info["overlap_included_files"])
+    overlap_set = set(overlap_included)
+    result["head_drifted"] = bool(overlap_info["head_drifted"])
+    result["overlap_included_files"] = overlap_included
+    result["overlap_reasons"] = dict(overlap_info["overlap_reasons"])
+
+    result["changed_files"] = [
+        p for p in all_paths
+        if not _is_initial_dirty(p, initial_list) or _normalize_rel_path(p) in overlap_set
+    ]
+    result["untracked_files"] = [
+        f for f in all_untracked
+        if not _is_initial_dirty(f, initial_list) or _normalize_rel_path(f) in overlap_set
+    ]
 
     return result
 
@@ -1367,10 +1534,21 @@ def tool_save_impl_handoff(args: dict[str, Any]) -> dict[str, Any]:
     state = read_json(state_path)
     round_num = int(args.get("round") or state.get("round") or 1)
     include_git = args.get("include_git_summary", True)
-    initial_dirty = (state.get("git_baseline") or {}).get("initial_dirty_files") or []
+    git_baseline = state.get("git_baseline") or {}
+    initial_dirty = git_baseline.get("initial_dirty_files") or []
+    known_task_files = _collect_known_task_files(state)
 
     final_content = content
-    git_summary = capture_git_summary(workspace, initial_dirty) if include_git else {}
+    git_summary = (
+        capture_git_summary(
+            workspace,
+            initial_dirty,
+            git_baseline=git_baseline,
+            known_task_files=known_task_files,
+        )
+        if include_git
+        else {}
+    )
 
     planned_files = set((state.get("plan_contract") or {}).get("planned_files") or [])
     changed_files = git_summary.get("changed_files") or []
@@ -1394,6 +1572,14 @@ def tool_save_impl_handoff(args: dict[str, Any]) -> dict[str, Any]:
         if git_summary.get("untracked_files"):
             ut_text = "\n".join(f"- `{f}`" for f in git_summary["untracked_files"])
             appendix.append(f"\n### 新增未跟踪文件\n{ut_text}")
+        if git_summary.get("overlap_included_files"):
+            ov_reasons = git_summary.get("overlap_reasons") or {}
+            ov_text = "\n".join(
+                f"- `{f}` (`{ov_reasons.get(f, 'overlap')}`)"
+                for f in git_summary["overlap_included_files"]
+            )
+            drift_note = "（检测到 HEAD 相对 base_head 漂移）" if git_summary.get("head_drifted") else ""
+            appendix.append(f"\n### 重叠脏文件已纳入本任务范围{drift_note}\n{ov_text}")
         if out_of_plan_files:
             oop_text = "\n".join(f"- `{f}`" for f in out_of_plan_files)
             appendix.append(f"\n### 越界改动预警（不在 Plan 预设清单中）\n{oop_text}")
@@ -1844,9 +2030,19 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
             write_json(state_path, state)
         return res
 
-    git_summary = capture_git_summary(workspace, initial_dirty)
+    git_summary = capture_git_summary(
+        workspace,
+        initial_dirty,
+        git_baseline=git_baseline,
+        known_task_files=_collect_known_task_files(state),
+    )
     task_files = list(git_summary.get("changed_files") or [])
     untracked_files = list(git_summary.get("untracked_files") or [])
+    overlap_meta = {
+        "head_drifted": bool(git_summary.get("head_drifted", False)),
+        "overlap_included_files": list(git_summary.get("overlap_included_files") or []),
+        "overlap_reasons": dict(git_summary.get("overlap_reasons") or {}),
+    }
 
     if not task_files:
         clean_info = _cleanup_task_handoff(workspace, tid) if auto_cleanup else {"cleaned": False}
@@ -1859,6 +2055,7 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
             "push_status": "SKIPPED_NO_CHANGES",
             "cleaned": bool(clean_info.get("cleaned", False)),
             "cleanup_detail": clean_info,
+            **overlap_meta,
         }
         if not auto_cleanup:
             state["closeout"] = {**res, "updated_at": utc_now_iso()}
@@ -1878,6 +2075,7 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
             "push_status": "SKIPPED_BLOCKED",
             "cleaned": False,
             "error": f"Refusing to commit potential secret file(s): {', '.join(secret_hits)}",
+            **overlap_meta,
         }
         state["closeout"] = {**res, "updated_at": utc_now_iso()}
         state["updated_at"] = utc_now_iso()
@@ -1893,6 +2091,7 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
             "commit_sha": "",
             "push_status": "SKIPPED_DISABLED",
             "cleaned": False,
+            **overlap_meta,
         }
         state["closeout"] = {**res, "updated_at": utc_now_iso()}
         state["updated_at"] = utc_now_iso()
@@ -1935,6 +2134,7 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
             "push_status": "SKIPPED_COMMIT_FAILED",
             "cleaned": False,
             "error": f"git add failed: {err_msg}",
+            **overlap_meta,
         }
         state["closeout"] = {**res, "updated_at": utc_now_iso()}
         state["updated_at"] = utc_now_iso()
@@ -1958,6 +2158,7 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
             "push_status": "SKIPPED_COMMIT_FAILED",
             "cleaned": False,
             "error": f"git commit failed: {err_msg}",
+            **overlap_meta,
         }
         state["closeout"] = {**res, "updated_at": utc_now_iso()}
         state["updated_at"] = utc_now_iso()
@@ -2010,6 +2211,7 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
         "cleaned": bool(clean_info.get("cleaned", False)),
         "cleanup_detail": clean_info,
         "committed_files": task_files,
+        **overlap_meta,
     }
     if not auto_cleanup:
         state["closeout"] = {**res, "updated_at": utc_now_iso()}

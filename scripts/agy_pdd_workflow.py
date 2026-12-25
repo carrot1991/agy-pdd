@@ -41,6 +41,7 @@ import ast
 import asyncio
 import datetime as dt
 import difflib
+import hashlib
 import json
 import math
 import os
@@ -964,15 +965,139 @@ def _is_ignored_git_path(rel_path: str) -> bool:
     return bool(parts) and any(p in IGNORED_PATH_PARTS for p in parts)
 
 
+def _normalize_rel_path(rel_path: str) -> str:
+    norm = str(rel_path or "").replace("\\", "/").lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:].lstrip("/")
+    return norm.rstrip("/")
+
+
 def _is_initial_dirty(rel_path: str, initial_dirty_list: list[str]) -> bool:
-    norm = rel_path.replace("\\", "/").strip("/")
+    norm = _normalize_rel_path(rel_path)
     for init in initial_dirty_list:
-        norm_init = init.replace("\\", "/").strip("/")
+        norm_init = _normalize_rel_path(init)
         if norm == norm_init:
             return True
         if init.endswith("/") and norm_init and norm.startswith(norm_init + "/"):
             return True
     return False
+
+
+def _hash_workspace_file(ws: Path, rel_path: str) -> str:
+    """Compute deterministic content fingerprint for a workspace-relative path."""
+    norm = _normalize_rel_path(rel_path)
+    if not norm or ".." in norm.split("/"):
+        return "unreadable"
+    target = ws / norm
+    try:
+        if target.is_symlink():
+            link_target = os.readlink(target)
+            digest = hashlib.sha256(link_target.encode("utf-8", errors="surrogateescape")).hexdigest()
+            return f"symlink:{digest}"
+        if not target.exists():
+            return "deleted"
+        if target.is_dir():
+            return "dir"
+        if not target.is_file():
+            return "unreadable"
+        h = hashlib.sha256()
+        with target.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except (OSError, ValueError):
+        return "unreadable"
+
+
+def _collect_known_task_files(state: dict | None) -> list[str]:
+    """Collect normalized task file paths from plan_contract.planned_files and last_impl.changed_files."""
+    if not isinstance(state, dict):
+        return []
+    known: set[str] = set()
+    for item in (state.get("plan_contract") or {}).get("planned_files") or []:
+        raw = str(item or "").strip()
+        if raw.startswith("new:"):
+            raw = raw[4:].strip()
+        norm = _normalize_rel_path(raw)
+        if norm:
+            known.add(norm)
+    for item in (state.get("last_impl") or {}).get("changed_files") or []:
+        norm = _normalize_rel_path(str(item or ""))
+        if norm:
+            known.add(norm)
+    return sorted(known)
+
+
+def _resolve_overlap_dirty_paths(
+    ws: Path,
+    candidate_paths: list[str],
+    initial_list: list[str],
+    git_baseline: dict | None = None,
+    known_task_files: list[str] | set[str] | None = None,
+) -> dict:
+    """Decide which initial_dirty_files must be included due to content changes or HEAD drift."""
+    baseline = git_baseline if isinstance(git_baseline, dict) else {}
+    base_head = str(baseline.get("base_head") or "").strip()
+    raw_hashes = baseline.get("initial_dirty_hashes")
+    initial_hashes: dict[str, str] = {}
+    if isinstance(raw_hashes, dict):
+        for k, v in raw_hashes.items():
+            nk = _normalize_rel_path(str(k or ""))
+            if nk and isinstance(v, str):
+                initial_hashes[nk] = v
+
+    known_set: set[str] = set()
+    for kp in known_task_files or []:
+        raw_kp = str(kp or "").strip()
+        if raw_kp.startswith("new:"):
+            raw_kp = raw_kp[4:].strip()
+        norm_kp = _normalize_rel_path(raw_kp)
+        if norm_kp:
+            known_set.add(norm_kp)
+
+    head_drifted = False
+    diff_ok = False
+    committed_since_base: set[str] = set()
+    if base_head:
+        rc_ch, curr_head_raw = _run_git(ws, ["rev-parse", "HEAD"])
+        curr_head = curr_head_raw.strip() if rc_ch == 0 else ""
+        head_drifted = bool(curr_head and curr_head != base_head)
+        if head_drifted:
+            rc_df, diff_names = _run_git(ws, ["diff", "--name-only", f"{base_head}..HEAD"])
+            diff_ok = rc_df == 0
+            if diff_ok and diff_names:
+                for line in diff_names.splitlines():
+                    nf = _normalize_rel_path(line)
+                    if nf:
+                        committed_since_base.add(nf)
+
+    overlap_reasons: dict[str, str] = {}
+    seen: set[str] = set()
+    for p in candidate_paths:
+        norm_p = _normalize_rel_path(p)
+        if not norm_p or norm_p in seen:
+            continue
+        seen.add(norm_p)
+        if not _is_initial_dirty(p, initial_list):
+            continue
+        base_hash = initial_hashes.get(norm_p)
+        if base_hash is not None and _hash_workspace_file(ws, p) != base_hash:
+            overlap_reasons[norm_p] = "head_drifted+hash_changed" if head_drifted else "hash_changed"
+            continue
+        if head_drifted:
+            if norm_p in committed_since_base:
+                overlap_reasons[norm_p] = "head_drifted+committed_and_modified"
+            elif norm_p in known_set and (base_hash is None or not diff_ok):
+                overlap_reasons[norm_p] = "head_drifted+known_task_file"
+
+    return {
+        "head_drifted": head_drifted,
+        "overlap_included_files": sorted(overlap_reasons.keys()),
+        "overlap_reasons": overlap_reasons,
+    }
 
 
 def _extract_porcelain_entry_paths(line: str) -> list[str]:
@@ -1001,11 +1126,18 @@ def _capture_git_baseline(ws: Path) -> dict:
     rc_h, head = _run_git(ws, ["rev-parse", "HEAD"])
     rc_b, branch = _run_git(ws, ["rev-parse", "--abbrev-ref", "HEAD"])
     rc_s, status = _run_git(ws, ["status", "--porcelain", "-uall"])
+    initial_dirty = _parse_porcelain_paths(status) if rc_s == 0 else []
+    initial_dirty_hashes = {
+        _normalize_rel_path(p): _hash_workspace_file(ws, p)
+        for p in initial_dirty
+        if _normalize_rel_path(p)
+    }
     return {
         "is_git_repo": rc_h == 0 or rc_b == 0,
         "base_head": head.strip() if rc_h == 0 else "",
         "branch": branch.strip() if rc_b == 0 else "",
-        "initial_dirty_files": _parse_porcelain_paths(status) if rc_s == 0 else [],
+        "initial_dirty_files": initial_dirty,
+        "initial_dirty_hashes": initial_dirty_hashes,
     }
 
 
@@ -1685,9 +1817,15 @@ def _capture_task_diff_bundle(
     ws: Path,
     initial_dirty: list[str],
     new_file_inline_max_chars: int = 24000,
+    git_baseline: dict | None = None,
+    known_task_files: list[str] | set[str] | None = None,
 ) -> dict:
     """Capture staged + unstaged + newly untracked net changes with -U6 function-aware context."""
-    initial_list = list(initial_dirty or [])
+    initial_list = list(
+        initial_dirty
+        if initial_dirty is not None
+        else ((git_baseline or {}).get("initial_dirty_files") or [])
+    )
     rc_s, porcelain = _run_git(ws, ["status", "--porcelain", "-uall"])
     rc_b, branch = _run_git(ws, ["rev-parse", "--abbrev-ref", "HEAD"])
     status_lines = [
@@ -1695,15 +1833,33 @@ def _capture_task_diff_bundle(
         if _extract_porcelain_entry_paths(line)
     ] if rc_s == 0 else []
     all_paths = _parse_porcelain_paths(porcelain) if rc_s == 0 else []
-    task_paths = [p for p in all_paths if not _is_initial_dirty(p, initial_list)]
 
     rc_us, unstaged_stat = _run_git(ws, ["diff", "--stat", "--", ".", ":(exclude).handoff"])
     rc_cs, staged_stat = _run_git(ws, ["diff", "--cached", "--stat", "--", ".", ":(exclude).handoff"])
     rc_ut, untracked_raw = _run_git(ws, ["ls-files", "--others", "--exclude-standard"])
-    untracked = [
+    all_untracked = [
         f for f in untracked_raw.splitlines()
-        if f.strip() and not _is_ignored_git_path(f) and not _is_initial_dirty(f, initial_list)
+        if f.strip() and not _is_ignored_git_path(f)
     ] if rc_ut == 0 else []
+
+    overlap_info = _resolve_overlap_dirty_paths(
+        ws,
+        [*all_paths, *all_untracked],
+        initial_list,
+        git_baseline=git_baseline,
+        known_task_files=known_task_files,
+    )
+    overlap_included = list(overlap_info["overlap_included_files"])
+    overlap_set = set(overlap_included)
+
+    task_paths = [
+        p for p in all_paths
+        if not _is_initial_dirty(p, initial_list) or _normalize_rel_path(p) in overlap_set
+    ]
+    untracked = [
+        f for f in all_untracked
+        if not _is_initial_dirty(f, initial_list) or _normalize_rel_path(f) in overlap_set
+    ]
 
     patch_parts: list[str] = []
     file_patches: list[dict] = []
@@ -1779,6 +1935,9 @@ def _capture_task_diff_bundle(
         "full_patch": full_patch,
         "patch_bytes": len(full_patch.encode("utf-8")),
         "file_patches": file_patches,
+        "head_drifted": bool(overlap_info["head_drifted"]),
+        "overlap_included_files": overlap_included,
+        "overlap_reasons": dict(overlap_info["overlap_reasons"]),
     }
 
 
@@ -4175,13 +4334,28 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
             _persist_state(workspace_root, task_id, state)
         return res
 
-    diff_bundle_c = _capture_task_diff_bundle(workspace_root, initial_dirty)
+    diff_bundle_c = _capture_task_diff_bundle(
+        workspace_root,
+        initial_dirty,
+        git_baseline=git_baseline,
+        known_task_files=_collect_known_task_files(state),
+    )
     task_files = list(diff_bundle_c.get("changed_files") or [])
     untracked_files = list(diff_bundle_c.get("untracked_files") or [])
+    overlap_included = list(diff_bundle_c.get("overlap_included_files") or [])
+    overlap_reasons = dict(diff_bundle_c.get("overlap_reasons") or {})
+    if overlap_included:
+        log(
+            f"[Closeout] included overlap dirty file(s): {overlap_included} "
+            f"(reasons={overlap_reasons}, head_drifted={bool(diff_bundle_c.get('head_drifted'))})"
+        )
     closeout_meta = {
         "branch": str(diff_bundle_c.get("branch") or "").strip(),
         "changed_files": list(task_files),
         "diff_stat_summary": _summarize_diff_stat(diff_bundle_c),
+        "head_drifted": bool(diff_bundle_c.get("head_drifted", False)),
+        "overlap_included_files": overlap_included,
+        "overlap_reasons": overlap_reasons,
     }
 
     if not task_files:
@@ -4870,7 +5044,16 @@ try:
                 workspace_root,
                 git_baseline.get("initial_dirty_files") or [],
                 new_file_inline_max_chars=new_file_inline_max_chars,
+                git_baseline=git_baseline,
+                known_task_files=_collect_known_task_files(state),
             )
+            if prev_diff_bundle.get("overlap_included_files"):
+                log(
+                    f"[P2 Fix R{start_round}] included overlap dirty file(s): "
+                    f"{prev_diff_bundle['overlap_included_files']} "
+                    f"(reasons={prev_diff_bundle.get('overlap_reasons')}, "
+                    f"head_drifted={bool(prev_diff_bundle.get('head_drifted'))})"
+                )
             prev_patch_file = task_dir / "diffs" / f"r{start_round - 1}.patch"
             if prev_patch_file.exists():
                 prev_patch_text = prev_patch_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -5080,7 +5263,16 @@ try:
                 workspace_root,
                 git_baseline.get("initial_dirty_files") or [],
                 new_file_inline_max_chars=new_file_inline_max_chars,
+                git_baseline=git_baseline,
+                known_task_files=_collect_known_task_files(state),
             )
+            if diff_bundle.get("overlap_included_files"):
+                log(
+                    f"[Local Gate R{round_num}] included overlap dirty file(s): "
+                    f"{diff_bundle['overlap_included_files']} "
+                    f"(reasons={diff_bundle.get('overlap_reasons')}, "
+                    f"head_drifted={bool(diff_bundle.get('head_drifted'))})"
+                )
             handoff_round = (
                 handoff_round_if_changed
                 if (

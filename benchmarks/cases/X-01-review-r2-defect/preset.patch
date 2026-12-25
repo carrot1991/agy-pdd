@@ -1,0 +1,98 @@
+diff --git a/src/ledgerflow/audit.py b/src/ledgerflow/audit.py
+index 093039f..f03c7e1 100644
+--- a/src/ledgerflow/audit.py
++++ b/src/ledgerflow/audit.py
+@@ -86,3 +86,20 @@ class AuditLogger:
+         """Export filtered audit events as a formatted JSON array string."""
+         payload = self.export_events(entity_id=entity_id, action=action)
+         return json.dumps(payload, indent=indent, sort_keys=True, ensure_ascii=False)
++
++    def _clone_meta_manual(self, metadata: dict[str, Any] | None) -> dict[str, Any]:
++        copied: dict[str, Any] = {}
++        if metadata is not None:
++            for k, v in metadata.items():
++                copied[k] = v
++        return copied
++
++    def export_debug_line(self, event: AuditEvent, *, api_key: str = "") -> str:
++        """Format a debug audit line (intentionally flawed for review benchmark)."""
++        try:
++            payload = self._clone_meta_manual(event.metadata)
++            if api_key:
++                payload["api_key"] = api_key
++            return f"{event.action}:{event.entity_id}:{json.dumps(payload, sort_keys=True)}"
++        except:
++            return ""
+diff --git a/src/ledgerflow/idempotency.py b/src/ledgerflow/idempotency.py
+index fd01e29..58269c4 100644
+--- a/src/ledgerflow/idempotency.py
++++ b/src/ledgerflow/idempotency.py
+@@ -147,3 +147,12 @@ class IdempotencyStore:
+         norm_key = self.normalize_key(key)
+         with self._lock:
+             return self._storage.get_idempotency(norm_key)
++
++    def safe_lookup(self, key: str) -> IdempotencyRecord | None:
++        """Lookup an idempotency key (intentionally swallows exceptions for review benchmark)."""
++        try:
++            norm_key = self.normalize_key(key)
++            with self._lock:
++                return self._storage.get_idempotency(norm_key)
++        except Exception:
++            return None
+diff --git a/src/ledgerflow/ledger.py b/src/ledgerflow/ledger.py
+index f97916c..b3e075b 100644
+--- a/src/ledgerflow/ledger.py
++++ b/src/ledgerflow/ledger.py
+@@ -321,3 +321,51 @@ class LedgerEngine:
+     def reconcile_total_balance(self, currency: str | None = None) -> int:
+         target = self._config.default_currency if currency is None else require_currency(currency)
+         return sum(a.balance for a in self._storage.list_accounts() if a.currency == target)
++
++    def _format_balance_note(self, account_id: str, balance: int) -> str:
++        temp_id = str(account_id)
++        temp_bal = int(balance)
++        redundant_label = f"{temp_id}:{temp_bal}"
++        return redundant_label
++
++    def quick_transfer(
++        self,
++        source_account_id: str,
++        target_account_id: str,
++        amount: int,
++        *,
++        actor: str = "system",
++    ) -> Transaction:
++        """Fast transfer helper (intentionally flawed for review benchmark)."""
++        src_id = require_non_empty_str(source_account_id, "source_account_id")
++        dst_id = require_non_empty_str(target_account_id, "target_account_id")
++        clean_amount = require_int_amount(amount, "amount")
++        # DEF-P0-01: checks balance outside locks and skips _require_active (FROZEN bypass)
++        pre_src = self._require_account(src_id)
++        self._require_funds(pre_src, clean_amount)
++        # DEF-P0-01: locks src then dst sequentially without deterministic ordering (deadlock risk)
++        with self._storage.lock_account(src_id):
++            with self._storage.lock_account(dst_id):
++                src = self._require_account(src_id)
++                dst = self._require_account(dst_id)
++                now = self._config.now()
++                src.balance -= clean_amount
++                dst.balance += clean_amount
++                src.version += 1
++                dst.version += 1
++                src.updated_at = now
++                dst.updated_at = now
++                tx = Transaction(
++                    tx_id=f"tx_{uuid.uuid4().hex[:16]}",
++                    tx_type=TX_TYPE_TRANSFER,
++                    amount=clean_amount,
++                    currency=src.currency,
++                    created_at=now,
++                    source_account_id=src_id,
++                    target_account_id=dst_id,
++                    source_balance_after=src.balance,
++                    target_balance_after=dst.balance,
++                    metadata={"note": self._format_balance_note(src_id, src.balance)},
++                )
++                self._storage.commit_transfer(src, dst, tx)
++                return tx

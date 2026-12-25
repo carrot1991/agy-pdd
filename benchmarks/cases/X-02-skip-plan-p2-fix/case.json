@@ -1,0 +1,23 @@
+{
+  "case_id": "X-02-skip-plan-p2-fix",
+  "title": "Special X-02: Skip-plan P2-only localized improvement continuation",
+  "expected_tier": "M",
+  "kind": "continuation",
+  "suite_tags": ["special", "p2-fix", "core"],
+  "prompt_file": "prompt.md",
+  "hidden_tests_dir": "hidden_tests",
+  "standards_check_script": "standards_checks.py",
+  "preset_patch": "preset.patch",
+  "preset_handoff_dir": "preset_handoff",
+  "timeout_seconds": 600,
+  "expected_routing_hints": {
+    "tier": "M",
+    "skip_plan": true,
+    "p2_fix_all": true
+  },
+  "workflow_args": {
+    "skip_plan": true,
+    "p2_fix_all": true
+  },
+  "applicable_arms": ["pdd"]
+}

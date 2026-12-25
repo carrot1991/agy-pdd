@@ -256,6 +256,12 @@ def validate_structure() -> list[str]:
             "_select_warm_same_family_model",
             "cold_start_cache",
             "prefix_cache_decisions",
+            "_hash_workspace_file",
+            "initial_dirty_hashes",
+            "_collect_known_task_files",
+            "_resolve_overlap_dirty_paths",
+            "overlap_included_files",
+            "head_drifted",
         ):
             if required_token not in wf_src:
                 errors.append(f"agy_pdd_workflow.py missing required v2 component: {required_token}")
@@ -297,6 +303,12 @@ def validate_structure() -> list[str]:
             "standards_max_chars",
             "work_standards_max_chars",
             "target_ranges",
+            "_hash_workspace_file",
+            "initial_dirty_hashes",
+            "_collect_known_task_files",
+            "_resolve_overlap_dirty_paths",
+            "overlap_included_files",
+            "head_drifted",
         ):
             if mcp_tok not in mcp_src:
                 errors.append(f"handoff_mcp_server.py missing v2.1.3 token: {mcp_tok}")
@@ -323,6 +335,22 @@ def validate_structure() -> list[str]:
                 errors.append(f"agents/code-implementer.md missing v2.1.3 guidance: {i_tok}")
 
     readme_md = PLUGIN_ROOT / "README.md"
+
+    skill_md = PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md"
+    if skill_md.exists():
+        skill_src = skill_md.read_text(encoding="utf-8")
+        if skill_md.stat().st_size >= 24 * 1024:
+            errors.append(f"skills/agy-pdd/SKILL.md must stay under 24KB (got {skill_md.stat().st_size} bytes)")
+        for s_tok in ("initial_dirty_hashes", "overlap_included_files", "并发脏工作区重叠守卫", "git status --short"):
+            if s_tok not in skill_src:
+                errors.append(f"skills/agy-pdd/SKILL.md missing overlap guard token: {s_tok}")
+
+    proto_md = PLUGIN_ROOT / "rules" / "handoff-protocol.md"
+    if proto_md.exists():
+        proto_src = proto_md.read_text(encoding="utf-8")
+        for p_tok in ("initial_dirty_hashes", "overlap_included_files", "base_head"):
+            if p_tok not in proto_src:
+                errors.append(f"rules/handoff-protocol.md missing overlap guard token: {p_tok}")
     badge_ver = version.replace("-", "--")
     if readme_md.exists():
         readme_text = readme_md.read_text(encoding="utf-8")
@@ -7731,6 +7759,309 @@ def run_workflow_v222_cross_session_prefix_cache_tests() -> None:
     assert (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").stat().st_size < 24 * 1024, "SKILL.md must stay under 24KB!"
 
 
+def run_workflow_git_baseline_overlap_tests() -> None:
+    """Scenario 25: Verify git_baseline initial_dirty_hashes & HEAD-drift overlap inclusion across
+    workflow diff capture, MCP capture_git_summary, save_impl_handoff, and finalize_workflow."""
+    import os
+
+    wf_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = wf_path.read_text(encoding="utf-8")
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_overlap_s25", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    ns: dict[str, Any] = {"WORKSPACES": [], "ARGS": {}, "phase": lambda *_a, **_kw: None, "log": lambda *_a, **_kw: None}
+    exec(compile(prefix_src, str(wf_path), "exec"), ns)
+
+    wf_hash = ns["_hash_workspace_file"]
+    wf_baseline = ns["_capture_git_baseline"]
+    wf_capture = ns["_capture_task_diff_bundle"]
+    wf_known = ns["_collect_known_task_files"]
+
+    # 25a (AC-1): _hash_workspace_file edge cases + baseline hash parity
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "tracked_mod.py").write_text("v = 1\n", encoding="utf-8")
+        (ws / "tracked_del.py").write_text("bye = 1\n", encoding="utf-8")
+        (ws / "sub_dir").mkdir()
+        (ws / "sub_dir" / "nested.txt").write_text("nested\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base s25"], cwd=ws, check=True)
+
+        (ws / "tracked_mod.py").write_text("v = 2\n", encoding="utf-8")
+        (ws / "tracked_del.py").unlink()
+        (ws / "untracked.txt").write_text("draft-1\n", encoding="utf-8")
+        (ws / "link_ok").symlink_to("tracked_mod.py")
+        (ws / "link_broken").symlink_to("missing_target.py")
+        unreadable_path = ws / "secret_unreadable.txt"
+        unreadable_path.write_text("cant-read\n", encoding="utf-8")
+        check_unreadable = hasattr(os, "geteuid") and os.geteuid() != 0
+        if check_unreadable:
+            os.chmod(unreadable_path, 0)
+        try:
+            assert wf_hash(ws, "tracked_del.py") == "deleted"
+            assert mcp_mod._hash_workspace_file(ws, "tracked_del.py") == "deleted"
+            assert wf_hash(ws, "sub_dir") == "dir"
+            assert mcp_mod._hash_workspace_file(ws, "sub_dir") == "dir"
+            assert wf_hash(ws, "link_ok").startswith("symlink:")
+            assert wf_hash(ws, "link_broken").startswith("symlink:")
+            assert wf_hash(ws, "link_ok") == mcp_mod._hash_workspace_file(ws, "link_ok")
+            assert wf_hash(ws, "link_broken") == mcp_mod._hash_workspace_file(ws, "link_broken")
+            assert wf_hash(ws, "../escape.py") == "unreadable"
+            assert len(wf_hash(ws, "tracked_mod.py")) == 64
+            assert wf_hash(ws, "tracked_mod.py") == mcp_mod._hash_workspace_file(ws, "tracked_mod.py")
+            if check_unreadable:
+                assert wf_hash(ws, "secret_unreadable.txt") == "unreadable"
+                assert mcp_mod._hash_workspace_file(ws, "secret_unreadable.txt") == "unreadable"
+
+            b_wf = wf_baseline(ws)
+            b_mcp = mcp_mod.capture_git_baseline(ws)
+            assert b_wf["base_head"] == b_mcp["base_head"] and b_wf["base_head"]
+            assert b_wf["initial_dirty_files"] == b_mcp["initial_dirty_files"]
+            assert b_wf["initial_dirty_hashes"] == b_mcp["initial_dirty_hashes"]
+            assert b_wf["initial_dirty_hashes"]["tracked_del.py"] == "deleted"
+            assert b_wf["initial_dirty_hashes"]["link_broken"].startswith("symlink:")
+            assert b_wf["initial_dirty_hashes"]["link_ok"].startswith("symlink:")
+            assert "untracked.txt" in b_wf["initial_dirty_hashes"]
+            if check_unreadable:
+                assert b_wf["initial_dirty_hashes"]["secret_unreadable.txt"] == "unreadable"
+        finally:
+            if check_unreadable and unreadable_path.exists():
+                os.chmod(unreadable_path, 0o600)
+
+    # 25b (AC-2 & AC-3): Unrelated dirty isolation + secondary edit/delete/recreate/untracked + MCP save_impl/finalize
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "overlap.py").write_text("x = 1\n", encoding="utf-8")
+        (ws / "del_then_recreate.py").write_text("orig = 1\n", encoding="utf-8")
+        (ws / "mod_then_del.py").write_text("keep = 1\n", encoding="utf-8")
+        (ws / "unrelated.py").write_text("u = 1\n", encoding="utf-8")
+        (ws / "other.py").write_text("o = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init 25b"], cwd=ws, check=True)
+
+        # Initial dirty state
+        (ws / "overlap.py").write_text("x = 2\n", encoding="utf-8")
+        (ws / "del_then_recreate.py").unlink()
+        (ws / "mod_then_del.py").write_text("keep = 2\n", encoding="utf-8")
+        (ws / "unrelated.py").write_text("u = 2\n", encoding="utf-8")
+        (ws / "draft.txt").write_text("d1\n", encoding="utf-8")
+        (ws / "unrelated_ut.txt").write_text("uu1\n", encoding="utf-8")
+
+        tid = "20261225-overlap-25b"
+        init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "task_id": tid, "requirement": "overlap test"})
+        state_path = Path(init_res["state_path"])
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        bl = st["git_baseline"]
+        assert "initial_dirty_hashes" in bl and bl["initial_dirty_hashes"]["del_then_recreate.py"] == "deleted"
+
+        # Before any task edit -> all dirty files excluded
+        d0 = wf_capture(ws, bl["initial_dirty_files"], git_baseline=bl)
+        m0 = mcp_mod.capture_git_summary(ws, bl["initial_dirty_files"], git_baseline=bl)
+        assert d0["changed_files"] == [] and d0["untracked_files"] == [] and d0["overlap_included_files"] == []
+        assert m0["changed_files"] == [] and m0["untracked_files"] == [] and m0["overlap_included_files"] == []
+
+        # Task edits: modify overlap.py, recreate del_then_recreate.py, delete mod_then_del.py, modify draft.txt
+        (ws / "overlap.py").write_text("x = 3\n", encoding="utf-8")
+        (ws / "del_then_recreate.py").write_text("recreated = True\n", encoding="utf-8")
+        (ws / "mod_then_del.py").unlink()
+        (ws / "draft.txt").write_text("d2\n", encoding="utf-8")
+
+        d1 = wf_capture(ws, bl["initial_dirty_files"], git_baseline=bl)
+        m1 = mcp_mod.capture_git_summary(ws, bl["initial_dirty_files"], git_baseline=bl)
+        expected_ov = ["del_then_recreate.py", "draft.txt", "mod_then_del.py", "overlap.py"]
+        assert d1["overlap_included_files"] == expected_ov, d1
+        assert m1["overlap_included_files"] == expected_ov, m1
+        assert d1["head_drifted"] is False and m1["head_drifted"] is False
+        for f in expected_ov:
+            assert d1["overlap_reasons"][f] == "hash_changed", d1
+            assert f in d1["changed_files"] and f in m1["changed_files"]
+        assert "draft.txt" in d1["untracked_files"] and "draft.txt" in m1["untracked_files"]
+        assert "unrelated.py" not in d1["changed_files"] and "unrelated_ut.txt" not in d1["untracked_files"]
+        assert "unrelated.py" not in m1["changed_files"] and "unrelated_ut.txt" not in m1["untracked_files"]
+        assert "overlap.py" in d1["full_patch"] and "unrelated.py" not in d1["full_patch"]
+
+        # Save impl handoff -> appendix lists overlap files
+        impl_res = mcp_mod.tool_save_impl_handoff({
+            "workspace_path": str(ws),
+            "task_id": tid,
+            "content": "implemented overlap fixes",
+            "tests_passed": True,
+        })
+        impl_txt = Path(impl_res["impl_handoff_path"]).read_text(encoding="utf-8")
+        assert "重叠脏文件已纳入本任务范围" in impl_txt, impl_txt
+        for f in expected_ov:
+            assert f"`{f}` (`hash_changed`)" in impl_txt, impl_txt
+
+        # Commit unrelated file other.py (HEAD drifts) -> unrelated dirty files MUST remain isolated
+        # even if listed in known_task_files (P2-1: base_hash present & diff_ok=True & hash unchanged)
+        (ws / "other.py").write_text("o = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "other.py"], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "concurrent other"], cwd=ws, check=True)
+        d2 = wf_capture(ws, bl["initial_dirty_files"], git_baseline=bl, known_task_files=["./unrelated.py"])
+        m2 = mcp_mod.capture_git_summary(ws, bl["initial_dirty_files"], git_baseline=bl, known_task_files=["./unrelated.py"])
+        assert d2["head_drifted"] is True and m2["head_drifted"] is True
+        assert "unrelated.py" not in d2["changed_files"] and "unrelated_ut.txt" not in d2["untracked_files"]
+        assert "unrelated.py" not in m2["changed_files"] and "unrelated_ut.txt" not in m2["untracked_files"]
+        assert d2["overlap_reasons"]["overlap.py"] == "head_drifted+hash_changed"
+
+        # P2-2: finalize_workflow COMMIT_FAILED branches preserve overlap_meta diagnostics
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st["status"] = "APPROVED"
+        state_path.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        orig_run_git_raw = mcp_mod._run_git_raw
+        for fail_cmd in ("add", "commit"):
+            def _fail_git_raw(ws_arg, args, timeout=60, _fc=fail_cmd):
+                if args and args[0] == _fc:
+                    return 1, "", f"simulated {_fc} failure"
+                return orig_run_git_raw(ws_arg, args, timeout=timeout)
+            mcp_mod._run_git_raw = _fail_git_raw
+            try:
+                fin_fail = mcp_mod.tool_finalize_workflow({
+                    "workspace_path": str(ws),
+                    "task_id": tid,
+                    "auto_commit": True,
+                    "auto_push": False,
+                    "auto_cleanup": True,
+                    "commit_message": "fix(测试): 验证 COMMIT_FAILED 保留 overlap_meta",
+                })
+            finally:
+                mcp_mod._run_git_raw = orig_run_git_raw
+            assert fin_fail["ok"] is False and fin_fail["status"] == "COMMIT_FAILED", fin_fail
+            assert fin_fail["overlap_included_files"] == expected_ov, fin_fail
+            assert fin_fail["head_drifted"] is True, fin_fail
+            assert fin_fail["overlap_reasons"]["overlap.py"] == "head_drifted+hash_changed", fin_fail
+
+        # Finalize commits overlap files and leaves unrelated.py / unrelated_ut.txt untouched
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        st["status"] = "APPROVED"
+        state_path.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        fin = mcp_mod.tool_finalize_workflow({
+            "workspace_path": str(ws),
+            "task_id": tid,
+            "auto_commit": True,
+            "auto_push": False,
+            "auto_cleanup": True,
+            "commit_message": "fix(测试): 验证重叠脏文件自动纳入提交",
+        })
+        assert fin["ok"] is True and fin["committed"] is True, fin
+        assert fin["overlap_included_files"] == expected_ov, fin
+        assert fin["head_drifted"] is True
+        show_files = subprocess.run(
+            ["git", "show", "--name-only", "--pretty=format:", "HEAD"],
+            cwd=ws, capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+        assert sorted(show_files) == expected_ov, show_files
+        rem_status = subprocess.run(
+            ["git", "status", "--porcelain", "-uall"],
+            cwd=ws, capture_output=True, text=True, check=True,
+        ).stdout
+        assert "unrelated.py" in rem_status and "unrelated_ut.txt" in rem_status, rem_status
+
+    # 25c (AC-4): Concurrent commit of overlap file -> HEAD drift -> re-edit (both changed bytes AND same bytes)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "overlap.py").write_text("val = 1\n", encoding="utf-8")
+        (ws / "unrelated.py").write_text("u = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init 25c"], cwd=ws, check=True)
+
+        # Initial dirty state: overlap v1, unrelated u1
+        (ws / "overlap.py").write_text("val = 'dirty_v1'\n", encoding="utf-8")
+        (ws / "unrelated.py").write_text("u = 'unrelated_dirty'\n", encoding="utf-8")
+        bl = wf_baseline(ws)
+
+        # Concurrent task commits overlap.py (v2) while unrelated.py stays dirty
+        (ws / "overlap.py").write_text("val = 'committed_v2'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "overlap.py"], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "concurrent overlap commit"], cwd=ws, check=True)
+
+        # Case 1: our task edits overlap.py back to exact bytes of dirty_v1
+        (ws / "overlap.py").write_text("val = 'dirty_v1'\n", encoding="utf-8")
+        d_same = wf_capture(ws, bl["initial_dirty_files"], git_baseline=bl)
+        assert d_same["head_drifted"] is True
+        assert d_same["overlap_included_files"] == ["overlap.py"], d_same
+        assert d_same["overlap_reasons"]["overlap.py"] == "head_drifted+committed_and_modified", d_same
+        assert "unrelated.py" not in d_same["changed_files"]
+
+        # Case 2: our task edits overlap.py to new bytes v3
+        (ws / "overlap.py").write_text("val = 'task_v3'\n", encoding="utf-8")
+        d_new = wf_capture(ws, bl["initial_dirty_files"], git_baseline=bl)
+        assert d_new["overlap_included_files"] == ["overlap.py"], d_new
+        assert d_new["overlap_reasons"]["overlap.py"] == "head_drifted+hash_changed", d_new
+        assert "unrelated.py" not in d_new["changed_files"]
+
+    # 25d (AC-5): Legacy state.json missing initial_dirty_hashes + unreachable base_head degradation
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "overlap.py").write_text("a = 1\n", encoding="utf-8")
+        (ws / "planned_dirty.py").write_text("p = 1\n", encoding="utf-8")
+        (ws / "unrelated.py").write_text("u = 1\n", encoding="utf-8")
+        (ws / "other.py").write_text("o = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init 25d"], cwd=ws, check=True)
+
+        (ws / "overlap.py").write_text("a = 2\n", encoding="utf-8")
+        (ws / "planned_dirty.py").write_text("p = 2\n", encoding="utf-8")
+        (ws / "unrelated.py").write_text("u = 2\n", encoding="utf-8")
+        bl_full = wf_baseline(ws)
+        bl_legacy = {k: v for k, v in bl_full.items() if k != "initial_dirty_hashes"}
+        assert "initial_dirty_hashes" not in bl_legacy
+
+        # No drift -> all initial dirty stay isolated
+        d_leg0 = wf_capture(ws, bl_legacy["initial_dirty_files"], git_baseline=bl_legacy, known_task_files=["new:planned_dirty.py"])
+        assert d_leg0["changed_files"] == [] and d_leg0["head_drifted"] is False
+
+        # HEAD drifts via committing other.py + overlap.py
+        (ws / "other.py").write_text("o = 2\n", encoding="utf-8")
+        (ws / "overlap.py").write_text("a = 3\n", encoding="utf-8")
+        subprocess.run(["git", "add", "other.py", "overlap.py"], cwd=ws, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "concurrent legacy drift"], cwd=ws, check=True)
+        (ws / "overlap.py").write_text("a = 4\n", encoding="utf-8")
+
+        fake_state = {"plan_contract": {"planned_files": ["new:planned_dirty.py"]}, "last_impl": {"changed_files": []}}
+        known = wf_known(fake_state)
+        assert known == ["planned_dirty.py"], known
+        d_leg1 = wf_capture(ws, bl_legacy["initial_dirty_files"], git_baseline=bl_legacy, known_task_files=known)
+        m_leg1 = mcp_mod.capture_git_summary(ws, bl_legacy["initial_dirty_files"], git_baseline=bl_legacy, known_task_files=known)
+        assert d_leg1["overlap_included_files"] == ["overlap.py", "planned_dirty.py"], d_leg1
+        assert m_leg1["overlap_included_files"] == ["overlap.py", "planned_dirty.py"], m_leg1
+        assert d_leg1["overlap_reasons"]["overlap.py"] == "head_drifted+committed_and_modified"
+        assert d_leg1["overlap_reasons"]["planned_dirty.py"] == "head_drifted+known_task_file"
+        assert "unrelated.py" not in d_leg1["changed_files"] and "unrelated.py" not in m_leg1["changed_files"]
+
+        # Unreachable base_head gracefully degrades (no crash, hash_changed still works,
+        # and diff_ok=False falls back to known_task_file inclusion with ./ normalization)
+        bl_bad = dict(bl_full)
+        bl_bad["base_head"] = "0" * 40
+        d_bad = wf_capture(ws, bl_bad["initial_dirty_files"], git_baseline=bl_bad)
+        assert d_bad["head_drifted"] is True
+        assert "overlap.py" in d_bad["overlap_included_files"]
+        assert d_bad["overlap_reasons"]["overlap.py"] == "head_drifted+hash_changed"
+        assert "unrelated.py" not in d_bad["changed_files"]
+
+        d_bad_known = wf_capture(ws, bl_bad["initial_dirty_files"], git_baseline=bl_bad, known_task_files=["./planned_dirty.py"])
+        m_bad_known = mcp_mod.capture_git_summary(ws, bl_bad["initial_dirty_files"], git_baseline=bl_bad, known_task_files=["./planned_dirty.py"])
+        assert d_bad_known["overlap_reasons"]["planned_dirty.py"] == "head_drifted+known_task_file", d_bad_known
+        assert m_bad_known["overlap_reasons"]["planned_dirty.py"] == "head_drifted+known_task_file", m_bad_known
+
+        # P2-3: _normalize_rel_path strips leading ./ and .\ consistently
+        for norm_fn in (ns["_normalize_rel_path"], mcp_mod._normalize_rel_path):
+            assert norm_fn("./scripts/foo.py") == "scripts/foo.py"
+            assert norm_fn("././scripts/foo.py") == "scripts/foo.py"
+            assert norm_fn(r".\scripts\foo.py") == "scripts/foo.py"
+            assert norm_fn("/./scripts/foo.py/") == "scripts/foo.py"
+            assert norm_fn("./") == ""
+            assert norm_fn(".gitignore") == ".gitignore"
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -7808,6 +8139,9 @@ def main() -> None:
 
     run_workflow_v222_cross_session_prefix_cache_tests()
     print("24. Workflow E2E (#5 cross-session system prefix cache: model_last_active_at, P2 work downgrade guard, warm same-family p2_reviewer/Plan Critic/Committer reuse & cold_start_cache telemetry): PASS")
+
+    run_workflow_git_baseline_overlap_tests()
+    print("25. Workflow E2E (git_baseline initial_dirty_hashes, HEAD-drift overlap inclusion, legacy fallback & MCP finalize): PASS")
 
 
 if __name__ == "__main__":

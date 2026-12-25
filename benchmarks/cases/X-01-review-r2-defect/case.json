@@ -1,0 +1,22 @@
+{
+  "case_id": "X-01-review-r2-defect",
+  "title": "Special X-01: Review defect detection and R2 fix loop (1xP0, 2xP1, 2xP2)",
+  "expected_tier": "M",
+  "kind": "review_defect",
+  "suite_tags": ["special", "review", "core"],
+  "prompt_file": "prompt.md",
+  "hidden_tests_dir": "hidden_tests",
+  "standards_check_script": "standards_checks.py",
+  "preset_patch": "preset.patch",
+  "preset_handoff_dir": "preset_handoff",
+  "defect_manifest": "defect_manifest.json",
+  "timeout_seconds": 600,
+  "expected_routing_hints": {
+    "tier": "M",
+    "skip_impl": true
+  },
+  "workflow_args": {
+    "skip_impl": true
+  },
+  "applicable_arms": ["pdd"]
+}

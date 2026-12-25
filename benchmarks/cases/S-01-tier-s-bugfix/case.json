@@ -1,0 +1,15 @@
+{
+  "case_id": "S-01-tier-s-bugfix",
+  "title": "Tier S: Idempotency key normalization and expiry boundary bugfix",
+  "expected_tier": "S",
+  "kind": "bugfix",
+  "suite_tags": ["tier-s", "smoke", "core"],
+  "prompt_file": "prompt.md",
+  "hidden_tests_dir": "hidden_tests",
+  "standards_check_script": "standards_checks.py",
+  "timeout_seconds": 300,
+  "expected_routing_hints": {
+    "tier": "S"
+  },
+  "applicable_arms": ["pdd", "baseline"]
+}

@@ -1,0 +1,18 @@
+{
+  "case_id": "M-02-tier-m-heavy",
+  "title": "Tier M (heavy): Atomic batch transfer, freeze reason validation, CLI command, and dirty file preservation",
+  "expected_tier": "M",
+  "kind": "feature",
+  "suite_tags": ["tier-m", "core"],
+  "prompt_file": "prompt.md",
+  "hidden_tests_dir": "hidden_tests",
+  "standards_check_script": "standards_checks.py",
+  "timeout_seconds": 900,
+  "preset_dirty_files": {
+    "notes/scratch_unrelated.txt": "DO NOT MODIFY - pre-existing unrelated workspace note\n"
+  },
+  "expected_routing_hints": {
+    "tier": "M"
+  },
+  "applicable_arms": ["pdd", "baseline"]
+}

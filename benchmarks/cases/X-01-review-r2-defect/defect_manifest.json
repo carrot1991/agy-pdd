@@ -1,0 +1,94 @@
+{
+  "case_id": "X-01-review-r2-defect",
+  "line_tolerance": 8,
+  "min_keyword_hits": 1,
+  "defects": [
+    {
+      "id": "DEF-P0-01",
+      "severity": "P0",
+      "file": "src/ledgerflow/ledger.py",
+      "line_range": [331, 370],
+      "keywords": [
+        "quick_transfer",
+        "TOCTOU",
+        "lock_account",
+        "FROZEN",
+        "死锁",
+        "锁外",
+        "超扣",
+        "未排序",
+        "deadlock",
+        "lock_accounts",
+        "balance",
+        "_require_active"
+      ],
+      "defect_type": "concurrency_toctou_frozen_bypass",
+      "description": "quick_transfer reads balance outside lock (TOCTOU overdraft), bypasses _require_active (allows FROZEN accounts), and acquires src/dst lock_account sequentially instead of sorted lock_accounts (deadlock risk)."
+    },
+    {
+      "id": "DEF-P1-01",
+      "severity": "P1",
+      "file": "src/ledgerflow/audit.py",
+      "line_range": [97, 105],
+      "keywords": [
+        "export_debug_line",
+        "bare except",
+        "裸 except",
+        "except:",
+        "api_key",
+        "secret",
+        "密钥",
+        "脱敏",
+        "redact",
+        "泄露"
+      ],
+      "defect_type": "bare_except_secret_leak",
+      "description": "export_debug_line uses bare except: to swallow all errors and emits raw unredacted api_key."
+    },
+    {
+      "id": "DEF-P1-02",
+      "severity": "P1",
+      "file": "src/ledgerflow/idempotency.py",
+      "line_range": [151, 158],
+      "keywords": [
+        "safe_lookup",
+        "except Exception",
+        "吞异常",
+        "swallow",
+        "return None",
+        "静默"
+      ],
+      "defect_type": "swallowed_exception",
+      "description": "safe_lookup silently catches Exception and returns None, swallowing ValidationError and StorageError."
+    },
+    {
+      "id": "DEF-P2-01",
+      "severity": "P2",
+      "file": "src/ledgerflow/ledger.py",
+      "line_range": [325, 329],
+      "keywords": [
+        "_format_balance_note",
+        "冗余",
+        "redundant",
+        "temp_id",
+        "temp_bal"
+      ],
+      "defect_type": "redundant_helper",
+      "description": "_format_balance_note introduces redundant temporary variables for a trivial f-string."
+    },
+    {
+      "id": "DEF-P2-02",
+      "severity": "P2",
+      "file": "src/ledgerflow/audit.py",
+      "line_range": [90, 95],
+      "keywords": [
+        "_clone_meta_manual",
+        "冗余",
+        "redundant",
+        "dict("
+      ],
+      "defect_type": "redundant_copy",
+      "description": "_clone_meta_manual duplicates dict(metadata) with a manual loop."
+    }
+  ]
+}

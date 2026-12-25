@@ -1,0 +1,35 @@
+diff --git a/src/ledgerflow/audit.py b/src/ledgerflow/audit.py
+index 093039f..cb6fb16 100644
+--- a/src/ledgerflow/audit.py
++++ b/src/ledgerflow/audit.py
+@@ -86,3 +86,14 @@ class AuditLogger:
+         """Export filtered audit events as a formatted JSON array string."""
+         payload = self.export_events(entity_id=entity_id, action=action)
+         return json.dumps(payload, indent=indent, sort_keys=True, ensure_ascii=False)
++
++    def count_by_action(self, *, entity_id: str | None = None) -> dict[str, int]:
++        """Count recorded audit events grouped by action."""
++        events = list(self._storage.list_audit_events(entity_id=entity_id))
++        counts: dict[str, int] = {}
++        for event in events:
++            if event.action in counts:
++                counts[event.action] = counts[event.action] + 1
++            else:
++                counts[event.action] = 1
++        return counts
+diff --git a/src/ledgerflow/quota.py b/src/ledgerflow/quota.py
+index e5d6725..3a45292 100644
+--- a/src/ledgerflow/quota.py
++++ b/src/ledgerflow/quota.py
+@@ -142,3 +142,11 @@ class QuotaManager:
+                 "used_count": new_count,
+                 "used_amount": new_amount,
+             }
++
++    def describe_rule_summary(self, account: Account) -> str:
++        """Return a human-readable quota summary for ``account``."""
++        rule_name = self._resolve_rule(account).name
++        max_cnt = self._resolve_rule(account).max_count
++        max_amt = self._resolve_rule(account).max_amount
++        tier_label = account.tier
++        return f"tier={tier_label} | rule={rule_name} | max_count={max_cnt} | max_amount={max_amt}"

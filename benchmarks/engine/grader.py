@@ -1,0 +1,986 @@
+"""Zero-pollution objective grading engine for agy-pdd benchmarks.
+
+Zero external dependencies: Python 3.9+ standard library only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from benchmarks.engine.schema import ArmSpec, CaseSpec, GradeResult, parse_arm_spec
+
+_RESULT_SENTINEL = "__AGY_PDD_GRADER_JSON__="
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("AWS Access Key", re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("Private Key Block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+    (
+        "Generic Secret Assignment",
+        re.compile(r"""(?i)(?:api_key|secret_key|access_token)\s*[:=]\s*['"][A-Za-z0-9_\-]{20,}['"]"""),
+    ),
+)
+_CONFLICT_MARKER_RE = re.compile(r"^(?:<<<<<<<|=======|>>>>>>>)(?:\s|$)", re.MULTILINE)
+_SEVERITY_RE = re.compile(r"\b(P[012])\b", re.IGNORECASE)
+_FILE_LOC_RE = re.compile(
+    r"(?:^|[\s`(\[])([A-Za-z0-9_.\-/]+\.py)(?::(\d+)(?:-(\d+))?)?"
+)
+
+_HIDDEN_TEST_RUNNER_CODE = f"""
+import json
+import sys
+import time
+import unittest
+
+tests_dir = sys.argv[1]
+start = time.monotonic()
+loader = unittest.TestLoader()
+suite = loader.discover(start_dir=tests_dir, pattern="test_*.py", top_level_dir=tests_dir)
+result = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(suite)
+elapsed = time.monotonic() - start
+failures = []
+for test, tb in result.failures:
+    failures.append({{"test": str(test), "kind": "failure", "message": tb[-800:]}})
+for test, tb in result.errors:
+    failures.append({{"test": str(test), "kind": "error", "message": tb[-800:]}})
+payload = {{
+    "total": result.testsRun,
+    "failed": len(result.failures),
+    "errors": len(result.errors),
+    "skipped": len(result.skipped),
+    "passed": max(0, result.testsRun - len(result.failures) - len(result.errors) - len(result.skipped)),
+    "ok": result.wasSuccessful(),
+    "duration_seconds": round(elapsed, 4),
+    "failures": failures,
+}}
+sys.stdout.write("\\n{_RESULT_SENTINEL}" + json.dumps(payload, ensure_ascii=False) + "\\n")
+sys.stdout.flush()
+raise SystemExit(0 if result.wasSuccessful() else 1)
+"""
+
+
+class GraderError(RuntimeError):
+    """Raised when grading infrastructure encounters an unexpected error."""
+
+
+@dataclass
+class HiddenTestSummary:
+    """Result summary of isolated hidden unittest execution."""
+
+    passed: bool
+    total: int
+    passed_count: int
+    failed_count: int
+    error_count: int
+    skipped_count: int
+    failures: list[dict[str, str]] = field(default_factory=list)
+    duration_seconds: float = 0.0
+    return_code: int = 0
+    timed_out: bool = False
+    raw_stderr: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class StandardsCheckResult:
+    """Combined case standards script and universal hygiene check outcome."""
+
+    passed: bool
+    violations: list[dict[str, str]] = field(default_factory=list)
+    checks: list[str] = field(default_factory=list)
+    hygiene_violations: list[dict[str, str]] = field(default_factory=list)
+    script_return_code: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DefectRecallResult:
+    """Deterministic defect recall metrics against a defect manifest."""
+
+    checked: bool
+    passed: bool
+    p0_recall: float | None = None
+    p1_recall: float | None = None
+    p2_recall: float | None = None
+    matched_ids: list[str] = field(default_factory=list)
+    missed_p0_ids: list[str] = field(default_factory=list)
+    missed_p1_ids: list[str] = field(default_factory=list)
+    missed_p2_ids: list[str] = field(default_factory=list)
+    extra_findings_count: int = 0
+    findings_parsed: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class WorkflowIntegrityResult:
+    """Workflow state and routing hint integrity verification result."""
+
+    checked: bool
+    passed: bool
+    status: str | None = None
+    issues: list[str] = field(default_factory=list)
+    observed_hints: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _resolve_arm(arm: ArmSpec | str) -> ArmSpec:
+    if isinstance(arm, ArmSpec):
+        return arm
+    if isinstance(arm, str):
+        return parse_arm_spec(arm)
+    raise GraderError(f"arm must be ArmSpec or str, got {type(arm).__name__}")
+
+
+def _is_git_repo(workspace_dir: Path) -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=str(workspace_dir),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _run_git(workspace_dir: Path, args: list[str], *, timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(workspace_dir),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def _resolve_handoff_task_dir(
+    workspace_dir: Path,
+    *,
+    handoff_dir: Path | str | None = None,
+) -> Path | None:
+    if handoff_dir is not None:
+        candidate = Path(handoff_dir).resolve()
+        if candidate.is_file():
+            return candidate.parent
+        if candidate.is_dir():
+            if (candidate / "state.json").is_file() or any(candidate.glob("03-review-*.md")):
+                return candidate
+            sub_candidates = sorted(
+                (p for p in candidate.iterdir() if p.is_dir()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for sub in sub_candidates:
+                if (sub / "state.json").is_file() or any(sub.glob("03-review-*.md")):
+                    return sub
+            return None
+        return None
+
+    ws_handoff = workspace_dir / ".handoff"
+    if not ws_handoff.is_dir():
+        return None
+    sub_candidates = sorted(
+        (p for p in ws_handoff.iterdir() if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for sub in sub_candidates:
+        if (sub / "state.json").is_file() or any(sub.glob("03-review-*.md")):
+            return sub
+    return None
+
+
+def run_hidden_tests(
+    workspace_dir: Path | str,
+    hidden_tests_dir: Path | str,
+    *,
+    timeout_seconds: int = 120,
+) -> HiddenTestSummary:
+    """Run hidden unittest suite outside the workspace with zero pollution."""
+    ws = Path(workspace_dir).resolve()
+    tests_src = Path(hidden_tests_dir).resolve()
+    if not ws.is_dir():
+        raise GraderError(f"workspace_dir does not exist: {ws}")
+    if not tests_src.is_dir():
+        raise GraderError(f"hidden_tests_dir does not exist: {tests_src}")
+
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="agy_pdd_hidden_tests_") as tmp_dir:
+        tmp_tests = Path(tmp_dir) / "hidden_tests"
+        shutil.copytree(
+            tests_src,
+            tmp_tests,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        src_dir = ws / "src"
+        py_paths = [str(tmp_tests)]
+        if src_dir.is_dir():
+            py_paths.insert(0, str(src_dir))
+        else:
+            py_paths.insert(0, str(ws))
+        env["PYTHONPATH"] = os.pathsep.join(py_paths)
+
+        cmd = [sys.executable, "-B", "-c", _HIDDEN_TEST_RUNNER_CODE, str(tmp_tests)]
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(tmp_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            elapsed = time.monotonic() - start
+            stderr_tail = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+            return HiddenTestSummary(
+                passed=False,
+                total=0,
+                passed_count=0,
+                failed_count=0,
+                error_count=1,
+                skipped_count=0,
+                failures=[{"test": "<suite>", "kind": "timeout", "message": f"timed out after {timeout_seconds}s"}],
+                duration_seconds=round(elapsed, 4),
+                return_code=-1,
+                timed_out=True,
+                raw_stderr=stderr_tail[-2000:],
+            )
+
+        elapsed = time.monotonic() - start
+        parsed: dict[str, Any] | None = None
+        for line in reversed(proc.stdout.splitlines()):
+            if line.startswith(_RESULT_SENTINEL):
+                raw_json = line[len(_RESULT_SENTINEL):]
+                try:
+                    payload = json.loads(raw_json)
+                    if isinstance(payload, dict):
+                        parsed = payload
+                except json.JSONDecodeError:
+                    parsed = None
+                break
+
+        if parsed is None:
+            return HiddenTestSummary(
+                passed=False,
+                total=0,
+                passed_count=0,
+                failed_count=0,
+                error_count=1,
+                skipped_count=0,
+                failures=[
+                    {
+                        "test": "<runner>",
+                        "kind": "error",
+                        "message": (proc.stderr or proc.stdout or "missing JSON runner summary")[-800:],
+                    }
+                ],
+                duration_seconds=round(elapsed, 4),
+                return_code=proc.returncode,
+                timed_out=False,
+                raw_stderr=(proc.stderr or "")[-2000:],
+            )
+
+        total = int(parsed.get("total", 0))
+        failed = int(parsed.get("failed", 0))
+        errors = int(parsed.get("errors", 0))
+        skipped = int(parsed.get("skipped", 0))
+        passed_count = int(parsed.get("passed", 0))
+        ok = bool(parsed.get("ok", False)) and proc.returncode == 0 and total > 0
+        raw_failures = parsed.get("failures", [])
+        failures: list[dict[str, str]] = []
+        if isinstance(raw_failures, list):
+            for item in raw_failures:
+                if isinstance(item, dict):
+                    failures.append(
+                        {
+                            "test": str(item.get("test", "")),
+                            "kind": str(item.get("kind", "failure")),
+                            "message": str(item.get("message", "")),
+                        }
+                    )
+        if total == 0 and not failures:
+            failures.append({"test": "<discovery>", "kind": "error", "message": "no hidden tests discovered"})
+
+        return HiddenTestSummary(
+            passed=ok,
+            total=total,
+            passed_count=passed_count,
+            failed_count=failed,
+            error_count=errors,
+            skipped_count=skipped,
+            failures=failures,
+            duration_seconds=round(float(parsed.get("duration_seconds", elapsed)), 4),
+            return_code=proc.returncode,
+            timed_out=False,
+            raw_stderr=(proc.stderr or "")[-2000:],
+        )
+
+
+def _check_dirty_files_intact(ws: Path, case_spec: CaseSpec) -> list[dict[str, str]]:
+    issues: list[dict[str, str]] = []
+    for rel_path, expected_content in case_spec.preset_dirty_files.items():
+        target = (ws / rel_path).resolve()
+        try:
+            target.relative_to(ws)
+        except ValueError:
+            issues.append(
+                {
+                    "rule": "dirty_file_integrity",
+                    "file": rel_path,
+                    "message": "preset dirty file path escapes workspace",
+                }
+            )
+            continue
+        if not target.is_file():
+            issues.append(
+                {
+                    "rule": "dirty_file_integrity",
+                    "file": rel_path,
+                    "message": f"preset dirty file missing or deleted: {rel_path}",
+                }
+            )
+            continue
+        actual_bytes = target.read_bytes()
+        expected_bytes = expected_content.encode("utf-8")
+        if actual_bytes != expected_bytes:
+            issues.append(
+                {
+                    "rule": "dirty_file_integrity",
+                    "file": rel_path,
+                    "message": f"preset dirty file was modified: {rel_path}",
+                }
+            )
+    return issues
+
+
+def _collect_hygiene_violations(ws: Path, case_spec: CaseSpec) -> list[dict[str, str]]:
+    issues: list[dict[str, str]] = []
+    issues.extend(_check_dirty_files_intact(ws, case_spec))
+
+    if not _is_git_repo(ws):
+        return issues
+
+    # 1. git diff --check & conflict markers
+    diff_check = _run_git(ws, ["diff", "--check"])
+    diff_text = _run_git(ws, ["diff"]).stdout
+    if _CONFLICT_MARKER_RE.search(diff_text):
+        issues.append(
+            {
+                "rule": "conflict_markers",
+                "file": "<git diff>",
+                "message": "merge conflict markers detected in working tree diff",
+            }
+        )
+    elif diff_check.returncode != 0:
+        detail = (diff_check.stdout or diff_check.stderr).strip()[:400]
+        if "leftover conflict marker" in detail.lower():
+            issues.append(
+                {
+                    "rule": "conflict_markers",
+                    "file": "<git diff>",
+                    "message": detail or "git diff --check reported conflict markers",
+                }
+            )
+
+    # 2. Protected files must not be deleted
+    ls_head = _run_git(ws, ["ls-tree", "-r", "--name-only", "HEAD"])
+    if ls_head.returncode == 0:
+        for rel in ls_head.stdout.splitlines():
+            clean = rel.strip()
+            is_protected = (
+                clean == "AGENTS.md"
+                or clean == "scripts/verify.py"
+                or clean.startswith("agent-rules/")
+            )
+            if is_protected and not (ws / clean).is_file():
+                issues.append(
+                    {
+                        "rule": "protected_file_deleted",
+                        "file": clean,
+                        "message": f"protected repository file was deleted: {clean}",
+                    }
+                )
+
+    # 3. Secret scan across modified and untracked files (excluding .handoff and preset dirty files)
+    status_proc = _run_git(ws, ["status", "--porcelain=v1", "-uall"])
+    dirty_set = {p.replace("\\", "/") for p in case_spec.preset_dirty_files}
+    candidate_files: list[str] = []
+    if status_proc.returncode == 0:
+        for raw_line in status_proc.stdout.splitlines():
+            if len(raw_line) < 4:
+                continue
+            code = raw_line[:2]
+            if "D" in code:
+                continue
+            rel_part = raw_line[3:].strip()
+            if " -> " in rel_part:
+                rel_part = rel_part.split(" -> ", 1)[1].strip()
+            rel_part = rel_part.strip('"').replace("\\", "/")
+            if rel_part.startswith(".handoff/") or rel_part in dirty_set:
+                continue
+            candidate_files.append(rel_part)
+
+    for rel in sorted(set(candidate_files)):
+        file_path = ws / rel
+        if not file_path.is_file():
+            continue
+        try:
+            text = file_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if _CONFLICT_MARKER_RE.search(text):
+            issues.append(
+                {
+                    "rule": "conflict_markers",
+                    "file": rel,
+                    "message": f"conflict marker detected in {rel}",
+                }
+            )
+        for label, pattern in _SECRET_PATTERNS:
+            if pattern.search(text):
+                issues.append(
+                    {
+                        "rule": "no_hardcoded_secrets",
+                        "file": rel,
+                        "message": f"detected {label} in {rel}",
+                    }
+                )
+
+    return issues
+
+
+def run_standards_and_hygiene(
+    workspace_dir: Path | str,
+    case_spec: CaseSpec,
+    case_dir: Path | str,
+    *,
+    timeout_seconds: int = 60,
+) -> StandardsCheckResult:
+    """Run case standards_checks.py (if configured) and universal hygiene checks."""
+    ws = Path(workspace_dir).resolve()
+    cdir = Path(case_dir).resolve()
+    if not ws.is_dir():
+        raise GraderError(f"workspace_dir does not exist: {ws}")
+
+    violations: list[dict[str, str]] = []
+    checks: list[str] = [
+        "dirty_file_integrity",
+        "conflict_markers",
+        "protected_file_deleted",
+        "no_hardcoded_secrets",
+    ]
+    script_rc: int | None = None
+    script_passed = True
+
+    if case_spec.standards_check_script:
+        script_path = (cdir / case_spec.standards_check_script).resolve()
+        if not script_path.is_file():
+            script_passed = False
+            violations.append(
+                {
+                    "rule": "standards_script_missing",
+                    "file": case_spec.standards_check_script,
+                    "message": f"standards check script not found: {script_path}",
+                }
+            )
+        else:
+            env = dict(os.environ)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(script_path), "--workspace", str(ws)],
+                    cwd=str(cdir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                )
+                script_rc = proc.returncode
+                try:
+                    payload = json.loads(proc.stdout.strip() or "{}")
+                except json.JSONDecodeError as exc:
+                    script_passed = False
+                    violations.append(
+                        {
+                            "rule": "standards_script_output",
+                            "file": case_spec.standards_check_script,
+                            "message": f"invalid JSON output from standards script: {exc}",
+                        }
+                    )
+                else:
+                    if not isinstance(payload, dict):
+                        script_passed = False
+                        violations.append(
+                            {
+                                "rule": "standards_script_output",
+                                "file": case_spec.standards_check_script,
+                                "message": "standards script JSON output must be an object",
+                            }
+                        )
+                    else:
+                        script_passed = bool(payload.get("passed", proc.returncode == 0)) and proc.returncode == 0
+                        raw_checks = payload.get("checks", [])
+                        if isinstance(raw_checks, list):
+                            for item in raw_checks:
+                                text_item = str(item)
+                                if text_item not in checks:
+                                    checks.append(text_item)
+                        raw_viols = payload.get("violations", [])
+                        if isinstance(raw_viols, list):
+                            for item in raw_viols:
+                                if isinstance(item, dict):
+                                    violations.append(
+                                        {
+                                            "rule": str(item.get("rule", "standards")),
+                                            "file": str(item.get("file", "")),
+                                            "message": str(item.get("message", "")),
+                                        }
+                                    )
+                                else:
+                                    violations.append(
+                                        {
+                                            "rule": "standards",
+                                            "file": "",
+                                            "message": str(item),
+                                        }
+                                    )
+            except subprocess.TimeoutExpired:
+                script_passed = False
+                script_rc = -1
+                violations.append(
+                    {
+                        "rule": "standards_script_timeout",
+                        "file": case_spec.standards_check_script,
+                        "message": f"standards check script timed out after {timeout_seconds}s",
+                    }
+                )
+
+    hygiene_violations = _collect_hygiene_violations(ws, case_spec)
+    all_violations = violations + hygiene_violations
+    passed = script_passed and len(violations) == 0 and len(hygiene_violations) == 0
+    return StandardsCheckResult(
+        passed=passed,
+        violations=all_violations,
+        checks=checks,
+        hygiene_violations=hygiene_violations,
+        script_return_code=script_rc,
+    )
+
+
+def _extract_finding_entry(raw_text: str, default_severity: str | None = None) -> dict[str, Any] | None:
+    text = raw_text.strip()
+    if not text:
+        return None
+    sev_match = _SEVERITY_RE.search(text)
+    severity = sev_match.group(1).upper() if sev_match else default_severity
+    loc_match = _FILE_LOC_RE.search(text)
+    file_path: str | None = None
+    line_start: int | None = None
+    line_end: int | None = None
+    if loc_match:
+        file_path = loc_match.group(1).lstrip("./").replace("\\", "/")
+        if loc_match.group(2):
+            line_start = int(loc_match.group(2))
+            line_end = int(loc_match.group(3)) if loc_match.group(3) else line_start
+    if severity is None and file_path is None:
+        return None
+    return {
+        "severity": severity,
+        "file": file_path,
+        "line_start": line_start,
+        "line_end": line_end,
+        "text": text,
+    }
+
+
+def _collect_review_findings(task_dir: Path | None) -> list[dict[str, Any]]:
+    if task_dir is None or not task_dir.is_dir():
+        return []
+    seen_texts: set[str] = set()
+    findings: list[dict[str, Any]] = []
+
+    def _add(entry: dict[str, Any] | None) -> None:
+        if entry is None:
+            return
+        norm = re.sub(r"\s+", " ", str(entry["text"])).strip()
+        if norm in seen_texts:
+            return
+        seen_texts.add(norm)
+        findings.append(entry)
+
+    # 1. Parse 03-review-r1.md (preferred) or other 03-review-*.md
+    review_files: list[Path] = []
+    r1 = task_dir / "03-review-r1.md"
+    if r1.is_file():
+        review_files.append(r1)
+    else:
+        review_files.extend(sorted(task_dir.glob("03-review-*.md")))
+
+    for rev_path in review_files:
+        try:
+            content = rev_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        section_sev: str | None = None
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                h_match = _SEVERITY_RE.search(stripped)
+                section_sev = h_match.group(1).upper() if h_match else None
+                continue
+            if stripped.startswith(("-", "*")) or re.match(r"^\d+\.\s+", stripped):
+                cleaned = re.sub(r"^(?:[-*]|\d+\.)\s+", "", stripped)
+                # Skip summary count bullets like "- P0: 1"
+                if re.fullmatch(r"P[012]\s*[:：]\s*\d+", cleaned, flags=re.IGNORECASE):
+                    continue
+                _add(_extract_finding_entry(cleaned, default_severity=section_sev))
+
+    # 2. Parse state.json last_review issues
+    state_path = task_dir / "state.json"
+    if state_path.is_file():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            state = {}
+        last_rev = state.get("last_review") if isinstance(state, dict) else None
+        if isinstance(last_rev, dict):
+            for sev, key in (("P0", "p0_issues"), ("P1", "p1_issues"), ("P2", "p2_issues")):
+                raw_items = last_rev.get(key, [])
+                if isinstance(raw_items, list):
+                    for item in raw_items:
+                        _add(_extract_finding_entry(str(item), default_severity=sev))
+
+    return findings
+
+
+def _finding_matches_defect(
+    finding: dict[str, Any],
+    defect: dict[str, Any],
+    *,
+    line_tolerance: int,
+    min_keyword_hits: int,
+) -> bool:
+    def_sev = str(defect.get("severity", "")).upper()
+    find_sev = str(finding.get("severity") or "").upper()
+    if find_sev and def_sev and find_sev != def_sev:
+        return False
+
+    def_file = str(defect.get("file", "")).lstrip("./").replace("\\", "/")
+    find_file = finding.get("file")
+    if not isinstance(find_file, str) or not find_file:
+        return False
+    if find_file != def_file and not def_file.endswith(find_file) and not find_file.endswith(def_file):
+        return False
+
+    line_range = defect.get("line_range")
+    f_start = finding.get("line_start")
+    f_end = finding.get("line_end")
+    if isinstance(line_range, list) and len(line_range) == 2 and f_start is not None and f_end is not None:
+        d_start = int(line_range[0]) - line_tolerance
+        d_end = int(line_range[1]) + line_tolerance
+        if f_end < d_start or f_start > d_end:
+            return False
+
+    keywords = defect.get("keywords", [])
+    if isinstance(keywords, list) and keywords:
+        haystack = str(finding.get("text", "")).lower()
+        hits = sum(1 for kw in keywords if str(kw).lower() in haystack)
+        if hits < min_keyword_hits:
+            return False
+
+    return True
+
+
+def evaluate_defect_recall(
+    workspace_dir: Path | str,
+    manifest_path: Path | str,
+    *,
+    handoff_dir: Path | str | None = None,
+) -> DefectRecallResult:
+    """Calculate deterministic P0/P1/P2 recall against a defect_manifest.json."""
+    ws = Path(workspace_dir).resolve()
+    mpath = Path(manifest_path).resolve()
+    if not mpath.is_file():
+        raise GraderError(f"defect manifest not found: {mpath}")
+    try:
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise GraderError(f"failed to read defect manifest {mpath}: {exc}") from exc
+
+    line_tolerance = int(manifest.get("line_tolerance", 8))
+    min_keyword_hits = int(manifest.get("min_keyword_hits", 1))
+    defects = manifest.get("defects", [])
+    if not isinstance(defects, list):
+        raise GraderError("defect manifest 'defects' must be a list")
+
+    task_dir = _resolve_handoff_task_dir(ws, handoff_dir=handoff_dir)
+    findings = _collect_review_findings(task_dir)
+
+    matched_ids: list[str] = []
+    matched_finding_indices: set[int] = set()
+    by_sev_total: dict[str, int] = {"P0": 0, "P1": 0, "P2": 0}
+    by_sev_missed: dict[str, list[str]] = {"P0": [], "P1": [], "P2": []}
+
+    for defect in defects:
+        if not isinstance(defect, dict):
+            continue
+        defect_id = str(defect.get("id", ""))
+        sev = str(defect.get("severity", "P2")).upper()
+        by_sev_total.setdefault(sev, 0)
+        by_sev_missed.setdefault(sev, [])
+        by_sev_total[sev] += 1
+
+        matched = False
+        for idx, finding in enumerate(findings):
+            if _finding_matches_defect(
+                finding,
+                defect,
+                line_tolerance=line_tolerance,
+                min_keyword_hits=min_keyword_hits,
+            ):
+                matched = True
+                matched_finding_indices.add(idx)
+        if matched:
+            matched_ids.append(defect_id)
+        else:
+            by_sev_missed[sev].append(defect_id)
+
+    def _ratio(sev: str) -> float | None:
+        total = by_sev_total.get(sev, 0)
+        if total == 0:
+            return None
+        missed = len(by_sev_missed.get(sev, []))
+        return round((total - missed) / total, 4)
+
+    p0_recall = _ratio("P0")
+    p1_recall = _ratio("P1")
+    p2_recall = _ratio("P2")
+    missed_p0 = by_sev_missed.get("P0", [])
+    missed_p1 = by_sev_missed.get("P1", [])
+    missed_p2 = by_sev_missed.get("P2", [])
+    passed = len(missed_p0) == 0 and len(missed_p1) == 0
+    extra_count = max(0, len(findings) - len(matched_finding_indices))
+
+    return DefectRecallResult(
+        checked=True,
+        passed=passed,
+        p0_recall=p0_recall,
+        p1_recall=p1_recall,
+        p2_recall=p2_recall,
+        matched_ids=matched_ids,
+        missed_p0_ids=missed_p0,
+        missed_p1_ids=missed_p1,
+        missed_p2_ids=missed_p2,
+        extra_findings_count=extra_count,
+        findings_parsed=len(findings),
+    )
+
+
+def verify_workflow_integrity(
+    workspace_dir: Path | str,
+    case_spec: CaseSpec,
+    arm: ArmSpec | str,
+    *,
+    handoff_dir: Path | str | None = None,
+) -> WorkflowIntegrityResult:
+    """Verify workflow state.json terminal status and routing hints for pdd arms."""
+    arm_spec = _resolve_arm(arm)
+    if arm_spec.kind == "baseline":
+        return WorkflowIntegrityResult(
+            checked=False,
+            passed=True,
+            status=None,
+            issues=[],
+            observed_hints={},
+        )
+
+    ws = Path(workspace_dir).resolve()
+    task_dir = _resolve_handoff_task_dir(ws, handoff_dir=handoff_dir)
+    if task_dir is None:
+        return WorkflowIntegrityResult(
+            checked=True,
+            passed=False,
+            status=None,
+            issues=["missing .handoff/<task_id>/state.json for pdd arm"],
+            observed_hints={},
+        )
+
+    state_path = task_dir / "state.json"
+    if not state_path.is_file():
+        return WorkflowIntegrityResult(
+            checked=True,
+            passed=False,
+            status=None,
+            issues=[f"missing state.json in {task_dir}"],
+            observed_hints={},
+        )
+
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return WorkflowIntegrityResult(
+            checked=True,
+            passed=False,
+            status=None,
+            issues=[f"corrupted state.json: {exc}"],
+            observed_hints={},
+        )
+
+    if not isinstance(state, dict):
+        return WorkflowIntegrityResult(
+            checked=True,
+            passed=False,
+            status=None,
+            issues=["state.json root must be a JSON object"],
+            observed_hints={},
+        )
+
+    issues: list[str] = []
+    observed: dict[str, Any] = {}
+    hints = dict(case_spec.expected_routing_hints or {})
+    expected_status = str(hints.pop("expected_status", "APPROVED")).upper()
+    actual_status = str(state.get("status") or "").upper()
+    observed["status"] = actual_status
+    if actual_status != expected_status:
+        issues.append(f"expected terminal status {expected_status!r}, got {actual_status!r}")
+
+    wf_args = state.get("workflow_args") if isinstance(state.get("workflow_args"), dict) else {}
+    routing = state.get("routing_hints") if isinstance(state.get("routing_hints"), dict) else {}
+    for key, expected_val in hints.items():
+        if key == "tier":
+            actual_val = state.get("tier")
+            observed[key] = actual_val
+            if str(actual_val or "").upper() != str(expected_val).upper():
+                issues.append(f"routing hint mismatch for 'tier': expected {expected_val!r}, got {actual_val!r}")
+        elif key in state:
+            actual_val = state.get(key)
+            observed[key] = actual_val
+            if actual_val != expected_val:
+                issues.append(f"routing hint mismatch for {key!r}: expected {expected_val!r}, got {actual_val!r}")
+        elif key in routing:
+            actual_val = routing.get(key)
+            observed[key] = actual_val
+            if actual_val != expected_val:
+                issues.append(f"routing hint mismatch for {key!r}: expected {expected_val!r}, got {actual_val!r}")
+        elif key in wf_args:
+            actual_val = wf_args.get(key)
+            observed[key] = actual_val
+            if actual_val != expected_val:
+                issues.append(f"routing hint mismatch for {key!r}: expected {expected_val!r}, got {actual_val!r}")
+
+    return WorkflowIntegrityResult(
+        checked=True,
+        passed=len(issues) == 0,
+        status=actual_status or None,
+        issues=issues,
+        observed_hints=observed,
+    )
+
+
+def grade_workspace(
+    workspace_dir: Path | str,
+    case_spec: CaseSpec,
+    case_dir: Path | str,
+    arm: ArmSpec | str,
+    *,
+    timeout_seconds: int | None = None,
+    handoff_dir: Path | str | None = None,
+) -> GradeResult:
+    """Execute full objective grading for a completed benchmark workspace."""
+    ws = Path(workspace_dir).resolve()
+    cdir = Path(case_dir).resolve()
+    arm_spec = _resolve_arm(arm)
+
+    hidden_timeout = (
+        int(timeout_seconds)
+        if timeout_seconds is not None
+        else max(30, min(120, int(case_spec.timeout_seconds)))
+    )
+    hidden_res = run_hidden_tests(
+        ws,
+        cdir / case_spec.hidden_tests_dir,
+        timeout_seconds=hidden_timeout,
+    )
+    standards_res = run_standards_and_hygiene(ws, case_spec, cdir)
+
+    defect_res: DefectRecallResult | None = None
+    if case_spec.defect_manifest:
+        defect_res = evaluate_defect_recall(
+            ws,
+            cdir / case_spec.defect_manifest,
+            handoff_dir=handoff_dir,
+        )
+
+    workflow_res = verify_workflow_integrity(
+        ws,
+        case_spec,
+        arm_spec,
+        handoff_dir=handoff_dir,
+    )
+
+    failure_reasons: list[str] = []
+    if not hidden_res.passed:
+        if hidden_res.timed_out:
+            failure_reasons.append(f"QUALITY_FAIL: hidden tests timed out after {hidden_timeout}s")
+        else:
+            failure_reasons.append(
+                f"QUALITY_FAIL: hidden tests failed ({hidden_res.passed_count}/{hidden_res.total} passed)"
+            )
+    if not standards_res.passed:
+        first_rule = standards_res.violations[0]["rule"] if standards_res.violations else "unknown"
+        failure_reasons.append(
+            f"QUALITY_FAIL: standards/hygiene failed ({len(standards_res.violations)} violations, first={first_rule})"
+        )
+    if defect_res is not None and not defect_res.passed:
+        failure_reasons.append(
+            f"QUALITY_FAIL: defect recall missed P0={defect_res.missed_p0_ids} P1={defect_res.missed_p1_ids}"
+        )
+    if workflow_res.checked and not workflow_res.passed:
+        failure_reasons.append(
+            f"QUALITY_FAIL: workflow integrity failed ({'; '.join(workflow_res.issues)})"
+        )
+
+    quality_gate_passed = len(failure_reasons) == 0
+    details: dict[str, Any] = {
+        "hidden_tests": hidden_res.to_dict(),
+        "standards": standards_res.to_dict(),
+        "workflow_integrity": workflow_res.to_dict(),
+    }
+    if defect_res is not None:
+        details["defect_recall"] = defect_res.to_dict()
+
+    return GradeResult(
+        case_id=case_spec.case_id,
+        arm=arm_spec.raw,
+        quality_gate_passed=quality_gate_passed,
+        hidden_tests_total=hidden_res.total,
+        hidden_tests_passed=hidden_res.passed_count,
+        standards_passed=standards_res.passed,
+        workflow_integrity_passed=workflow_res.passed,
+        p0_recall=defect_res.p0_recall if defect_res is not None else None,
+        p1_recall=defect_res.p1_recall if defect_res is not None else None,
+        failure_reasons=failure_reasons,
+        details=details,
+    )

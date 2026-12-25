@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import getpass
+import importlib.util
 import json
 import os
 import re
 import stat
 import sys
+import sysconfig
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -969,20 +971,45 @@ class TranscriptAnalyzerTests(unittest.TestCase):
             self.assertEqual(spy.call_count, 1)
 
     def test_ast_stdlib_only_imports(self) -> None:
+        def _is_stdlib_module(name: str) -> bool:
+            if name in sys.builtin_module_names:
+                return True
+            stdlib_names = getattr(sys, "stdlib_module_names", None)
+            if stdlib_names is not None:
+                return name in stdlib_names
+            spec = importlib.util.find_spec(name)
+            if spec is None:
+                return False
+            origin = spec.origin or ""
+            if origin in ("built-in", "frozen"):
+                return True
+            lowered = origin.lower()
+            if "site-packages" in lowered or "dist-packages" in lowered:
+                return False
+            stdlib_dir = Path(sysconfig.get_paths()["stdlib"]).resolve()
+            try:
+                Path(origin).resolve().relative_to(stdlib_dir)
+                return True
+            except ValueError:
+                return False
+
         module_path = Path(engine.__file__).resolve().parent / "transcript_analyzer.py"
         tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
-        stdlib = set(sys.stdlib_module_names)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = alias.name.split(".")[0]
-                    self.assertIn(top, stdlib, f"non-stdlib import: {alias.name}")
+                    self.assertTrue(
+                        _is_stdlib_module(top), f"non-stdlib import: {alias.name}"
+                    )
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 if mod.startswith("benchmarks.engine.schema"):
                     continue
                 top = mod.split(".")[0]
-                self.assertIn(top, stdlib, f"non-stdlib import-from: {mod}")
+                self.assertTrue(
+                    _is_stdlib_module(top), f"non-stdlib import-from: {mod}"
+                )
 
     def test_engine_reexports_preserved(self) -> None:
         for sym in (

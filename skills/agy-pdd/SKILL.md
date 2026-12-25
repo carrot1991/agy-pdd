@@ -49,7 +49,8 @@ description: >-
   - **>150k 高水位提醒与 B2 止损纪律**：若主会话上下文已 `> 150k`：
     - **命中 B2 复用时**：至多允许 **≤ 1 轮** 极简补读后立即落盘 `01-plan-handoff.md`（正文务必一次写齐 `AC-1, AC-2...` 编号验收标准，避免契约打回在高水位白烧整轮）；若仍需 `> 1 轮` 源码调研，禁止在高水位父会话继续空转，应提示先 `/compact` 或仅传紧凑事实摘要交给独立低水位 `Neon Medium` Planner。
     - **未命中 B2、需从头规划时**：请提示在合适时机执行 `/compact` 或仅向 `requirement` 传递紧凑事实摘要，避免高水位空转。
-  - **无需自读工作流脚本或大范围通读 `agent-rules/`**：Phase 0 会自动完成 `state.json` 初始化、`git_baseline` 采集（自动隔离工作区既有脏文件，不触碰无关改动）、仓库规范扫描（含安全展开 `AGENTS.md` / `CLAUDE.md` 引用的 `agent-rules/*.md` 相对规范）与构建环境探测（如 JDK/Maven/Node/Python 版本提示），主会话**勿提前大范围通读 `agent-rules/`**，直接传 `Args` 启动即可。
+  - **无需自读工作流脚本或大范围通读 `agent-rules/`**：Phase 0 会自动完成 `state.json` 初始化、`git_baseline` 采集（记录 `base_head`、`initial_dirty_files` 与内容哈希 `initial_dirty_hashes`，隔离未触碰的无关脏改动）、仓库规范扫描（含安全展开 `AGENTS.md` / `CLAUDE.md` 引用的 `agent-rules/*.md` 相对规范）与构建环境探测（如 JDK/Maven/Node/Python 版本提示），主会话**勿提前大范围通读 `agent-rules/`**，直接传 `Args` 启动即可。
+  - **并发脏工作区重叠守卫（防漏提交）**：当初始脏文件被本任务二次修改（内容 SHA-256 哈希变化，含修改/删除/重建/未跟踪更新），或并发提交导致 `HEAD` 相对 `base_head` 漂移后重叠文件被重新修改（含旧基线缺 `initial_dirty_hashes` 或改回同字节边界）时，引擎自动纳入评审、密钥守卫与暂存提交，并输出 `overlap_included_files` 诊断；未触碰的无关脏文件持续隔离。
   - 明确为标准改动时可直接指定 `tier="M"`；常用参数：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3}`。
 - **起点 B（已有执行计划，跳过规划直达实施 + 本地门禁 + 双轴评审闭环）**：
   - **情况 B1：已有 `.handoff/<task-id>/01-plan-handoff.md`**（例如已通过 `/plan-handoff` 生成）：
@@ -100,7 +101,7 @@ description: >-
   3. 跳过 P2 直接收尾：`Args = {"task_id": "<task-id>", "closeout_only": True}`
 - **通道 B/C 确定性收尾**：可调用 MCP 工具 `finalize_workflow`（安全暂存/敏感文件拦截/提交/推送/清理）与 `cleanup_workflow`（纯清理）。
 - **最终汇总汇报（严禁重复执行冗余 shell 校验）**：
-  - 当 `Local Gate PASS` 且 `closeout_status` 为 `AWAITING_P2_DECISION` 或 `COMPLETED` 时，主会话应直接基于 `FINAL_SUMMARY` / `CLOSEOUT_RESULT` / 评审报告汇总汇报，**禁止再重复执行 `git status` / `git diff` / `git log` 或重跑已通过测试命令**（仅在 `PUSH_FAILED` / `COMMIT_FAILED` / `BLOCKED_SECRET_FILE` 或用户明确要求演示时例外）。
+  - 当 `Local Gate PASS` 且 `closeout_status` 为 `AWAITING_P2_DECISION` 或 `COMPLETED` 时，主会话应直接基于 `FINAL_SUMMARY` / `CLOSEOUT_RESULT` / 评审报告汇总汇报，**禁止再重复执行 `git status` / `git diff` / `git log` 或重跑已通过测试命令**（仅在 `PUSH_FAILED` / `COMMIT_FAILED` / `BLOCKED_SECRET_FILE`、本次启动时工作区非干净 / 存在 `initial_dirty_files`（须先执行轻量 `git status --short` 核对重叠与遗留改动），或用户明确要求演示时例外）。
   - 任务 ID、Tier/Profile、分支与变更文件概览（`branch` / `changed_files`）、评审模式（单 Turn 合并 / 单会话两轮 / 双会话并行）、最终状态（`APPROVED` / `ESCALATED`）、总轮次与重启次数
   - 双轴最终结论（Standards 轴 / Spec 轴 P0 与 P1 数量）
   - Phase 6 收尾结果（`closeout_status`、`commit_sha`、`push_status`、`cleaned`；若 `PUSH_FAILED` 明确标注「已提交未推送」及错误详情；若 `COMMIT_FAILED`/`BLOCKED_SECRET_FILE` 提示现场已保留）

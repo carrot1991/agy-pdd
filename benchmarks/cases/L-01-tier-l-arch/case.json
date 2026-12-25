@@ -1,0 +1,15 @@
+{
+  "case_id": "L-01-tier-l-arch",
+  "title": "Tier L: Approval state machine architecture refactor and persistence concurrency safety",
+  "expected_tier": "L",
+  "kind": "refactor",
+  "suite_tags": ["tier-l", "core"],
+  "prompt_file": "prompt.md",
+  "hidden_tests_dir": "hidden_tests",
+  "standards_check_script": "standards_checks.py",
+  "timeout_seconds": 1200,
+  "expected_routing_hints": {
+    "tier": "L"
+  },
+  "applicable_arms": ["pdd", "baseline"]
+}

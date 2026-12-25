@@ -1,0 +1,15 @@
+{
+  "case_id": "M-01-tier-m-light",
+  "title": "Tier M (light): Tiered quota rules and recursive audit secret redaction",
+  "expected_tier": "M",
+  "kind": "feature",
+  "suite_tags": ["tier-m", "smoke", "core"],
+  "prompt_file": "prompt.md",
+  "hidden_tests_dir": "hidden_tests",
+  "standards_check_script": "standards_checks.py",
+  "timeout_seconds": 600,
+  "expected_routing_hints": {
+    "tier": "M"
+  },
+  "applicable_arms": ["pdd", "baseline"]
+}

@@ -16,3 +16,6 @@ venv/
 
 # Runtime handoff artifacts
 .handoff/
+
+# Benchmark raw runs and temporary fixtures
+benchmarks/runs/

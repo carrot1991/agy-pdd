@@ -1,0 +1,150 @@
+{
+  "schema_version": "1.0",
+  "default_profile": "standard",
+  "model_families": {
+    "helium": {
+      "display_names": [
+        "Gemini Helium (XHigh)",
+        "Gemini Helium (High)",
+        "Gemini Helium (Medium)",
+        "Gemini Helium (Low)"
+      ],
+      "cli_ids": [
+        "gemini-helium-xhigh",
+        "gemini-helium-high",
+        "gemini-helium-medium",
+        "gemini-helium-low"
+      ],
+      "patterns": [
+        "helium"
+      ]
+    },
+    "hydrogen": {
+      "display_names": [
+        "Gemini Hydrogen (High)",
+        "Gemini Hydrogen (Medium)",
+        "Gemini Hydrogen (Low)"
+      ],
+      "cli_ids": [
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low"
+      ],
+      "patterns": [
+        "hydrogen"
+      ]
+    },
+    "neon": {
+      "display_names": [
+        "Gemini Neon (XHigh)",
+        "Gemini Neon (High)",
+        "Gemini Neon (Medium)",
+        "Gemini Neon (Low)"
+      ],
+      "cli_ids": [
+        "gemini-4-neon-xhigh",
+        "gemini-4-neon-high",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-low"
+      ],
+      "patterns": [
+        "neon"
+      ]
+    },
+    "carbon": {
+      "display_names": [
+        "Gemini Carbon (High)",
+        "Gemini Carbon (Medium)",
+        "Gemini Carbon (Low)"
+      ],
+      "cli_ids": [
+        "gemini-4-carbon-high",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-low"
+      ],
+      "patterns": [
+        "carbon"
+      ]
+    },
+    "orchestrator": {
+      "display_names": [
+        "Orchestrator (Neon)",
+        "Orchestrator (Carbon)"
+      ],
+      "cli_ids": [
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator"
+      ],
+      "patterns": [
+        "orchestrator"
+      ]
+    },
+    "zero_token": {
+      "display_names": [],
+      "cli_ids": [],
+      "patterns": [
+        "0-token-"
+      ]
+    }
+  },
+  "fallback_tiers": {
+    "flash_lite": "helium",
+    "flash": "helium",
+    "pro": "neon",
+    "inherit": "unknown"
+  },
+  "unknown_family": "unknown",
+  "sensitivity_profiles": {
+    "standard": {
+      "description": "默认标准权重（1:0.1:5，Neon=3.0x）",
+      "token_weights": {
+        "uncached_input": 1.0,
+        "cache_read": 0.1,
+        "output": 5.0
+      },
+      "family_multipliers": {
+        "helium": 1.0,
+        "hydrogen": 1.0,
+        "neon": 3.0,
+        "carbon": 2.5,
+        "orchestrator": 3.0,
+        "zero_token": 0.0,
+        "unknown": 1.5
+      }
+    },
+    "conservative_cache": {
+      "description": "保守缓存权重（1:0.25:4，Neon=2.0x）",
+      "token_weights": {
+        "uncached_input": 1.0,
+        "cache_read": 0.25,
+        "output": 4.0
+      },
+      "family_multipliers": {
+        "helium": 1.0,
+        "hydrogen": 1.0,
+        "neon": 2.0,
+        "carbon": 1.8,
+        "orchestrator": 2.0,
+        "zero_token": 0.0,
+        "unknown": 1.5
+      }
+    },
+    "high_output_premium": {
+      "description": "高输出溢价权重（1:0.1:8，Neon=4.0x）",
+      "token_weights": {
+        "uncached_input": 1.0,
+        "cache_read": 0.1,
+        "output": 8.0
+      },
+      "family_multipliers": {
+        "helium": 1.0,
+        "hydrogen": 1.0,
+        "neon": 4.0,
+        "carbon": 3.0,
+        "orchestrator": 4.0,
+        "zero_token": 0.0,
+        "unknown": 1.5
+      }
+    }
+  }
+}

@@ -16,7 +16,6 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 from pathlib import Path
-from unittest import mock
 
 from benchmarks import engine
 from benchmarks.engine.schema import ModelUsage, load_pricing_config

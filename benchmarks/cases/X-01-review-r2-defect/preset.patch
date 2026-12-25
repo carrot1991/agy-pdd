@@ -15,7 +15,7 @@ index 093039f..f03c7e1 100644
 +        return copied
 +
 +    def export_debug_line(self, event: AuditEvent, *, api_key: str = "") -> str:
-+        """Format a debug audit line (intentionally flawed for review benchmark)."""
++        """Format a single-line diagnostic representation of an audit event."""
 +        try:
 +            payload = self._clone_meta_manual(event.metadata)
 +            if api_key:
@@ -33,7 +33,7 @@ index fd01e29..58269c4 100644
              return self._storage.get_idempotency(norm_key)
 +
 +    def safe_lookup(self, key: str) -> IdempotencyRecord | None:
-+        """Lookup an idempotency key (intentionally swallows exceptions for review benchmark)."""
++        """Look up an existing idempotency record by key, returning None when unavailable."""
 +        try:
 +            norm_key = self.normalize_key(key)
 +            with self._lock:
@@ -63,14 +63,14 @@ index f97916c..b3e075b 100644
 +        *,
 +        actor: str = "system",
 +    ) -> Transaction:
-+        """Fast transfer helper (intentionally flawed for review benchmark)."""
++        """Execute a streamlined account-to-account transfer with preflight validation."""
 +        src_id = require_non_empty_str(source_account_id, "source_account_id")
 +        dst_id = require_non_empty_str(target_account_id, "target_account_id")
 +        clean_amount = require_int_amount(amount, "amount")
-+        # DEF-P0-01: checks balance outside locks and skips _require_active (FROZEN bypass)
++        # Preflight balance validation before entering critical section
 +        pre_src = self._require_account(src_id)
 +        self._require_funds(pre_src, clean_amount)
-+        # DEF-P0-01: locks src then dst sequentially without deterministic ordering (deadlock risk)
++        # Acquire account locks for source and destination updates
 +        with self._storage.lock_account(src_id):
 +            with self._storage.lock_account(dst_id):
 +                src = self._require_account(src_id)

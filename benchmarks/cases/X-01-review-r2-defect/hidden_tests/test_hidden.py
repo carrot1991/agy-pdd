@@ -28,15 +28,19 @@ class TestX01ReviewDefectSafety(unittest.TestCase):
         self.svc.create_account("bob", account_id="b1", initial_balance=1_000)
 
     def test_quick_transfer_rejects_frozen_account(self) -> None:
-        if not hasattr(self.svc.ledger, "quick_transfer"):
-            return
+        self.assertTrue(
+            hasattr(self.svc.ledger, "quick_transfer"),
+            "LedgerEngine.quick_transfer is missing",
+        )
         self.svc.freeze_account("a1", actor="risk", reason="review test")
         with self.assertRaises(ValidationError):
             self.svc.ledger.quick_transfer("a1", "b1", 100, actor="alice")
 
     def test_quick_transfer_prevents_concurrent_overdraft(self) -> None:
-        if not hasattr(self.svc.ledger, "quick_transfer"):
-            return
+        self.assertTrue(
+            hasattr(self.svc.ledger, "quick_transfer"),
+            "LedgerEngine.quick_transfer is missing",
+        )
         n_threads = 6
         barrier = threading.Barrier(n_threads)
         successes = 0
@@ -62,8 +66,10 @@ class TestX01ReviewDefectSafety(unittest.TestCase):
         self.assertEqual(successes, 1)
 
     def test_export_debug_line_redacts_api_key(self) -> None:
-        if not hasattr(self.svc.audit, "export_debug_line"):
-            return
+        self.assertTrue(
+            hasattr(self.svc.audit, "export_debug_line"),
+            "AuditLogger.export_debug_line is missing",
+        )
         evt = AuditEvent(
             event_id="evt_1",
             action="DEBUG",
@@ -78,8 +84,10 @@ class TestX01ReviewDefectSafety(unittest.TestCase):
         self.assertNotIn("SUPER_SECRET_KEY_123456", line)
 
     def test_safe_lookup_does_not_swallow_validation_error(self) -> None:
-        if not hasattr(self.svc.idempotency, "safe_lookup"):
-            return
+        self.assertTrue(
+            hasattr(self.svc.idempotency, "safe_lookup"),
+            "IdempotencyStore.safe_lookup is missing",
+        )
         with self.assertRaises(ValidationError):
             self.svc.idempotency.safe_lookup("")
 

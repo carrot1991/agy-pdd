@@ -31,8 +31,14 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<<<<<<<|=======|>>>>>>>)(?:\s|$)", re.MULTILINE)
 _SEVERITY_RE = re.compile(r"\b(P[012])\b", re.IGNORECASE)
+_META_BULLET_RE = re.compile(
+    r"^\*\*(?:Task ID|Tier\s*/\s*Profile|Round|Reviewer Model|Review Mode|"
+    r"Blocking Policy|Verdict|Blocking Count|Optional P2 Count|Reviewed At|"
+    r"Standards 轴结论|Spec 轴结论|门禁决策)\*\*\s*[:：]",
+    re.IGNORECASE,
+)
 _FILE_LOC_RE = re.compile(
-    r"(?:^|[\s`(\[])([A-Za-z0-9_.\-/]+\.py)(?::(\d+)(?:-(\d+))?)?"
+    r"""(?:^|[\s`(\['"*:：])([A-Za-z0-9_.\-/]+\.py)(?::(\d+)(?:-(\d+))?)?"""
 )
 
 _HIDDEN_TEST_RUNNER_CODE = f"""
@@ -382,27 +388,31 @@ def _collect_hygiene_violations(ws: Path, case_spec: CaseSpec) -> list[dict[str,
     if not _is_git_repo(ws):
         return issues
 
-    # 1. git diff --check & conflict markers
-    diff_check = _run_git(ws, ["diff", "--check"])
-    diff_text = _run_git(ws, ["diff"]).stdout
-    if _CONFLICT_MARKER_RE.search(diff_text):
-        issues.append(
-            {
-                "rule": "conflict_markers",
-                "file": "<git diff>",
-                "message": "merge conflict markers detected in working tree diff",
-            }
-        )
-    elif diff_check.returncode != 0:
-        detail = (diff_check.stdout or diff_check.stderr).strip()[:400]
-        if "leftover conflict marker" in detail.lower():
+    # 1. git diff --check & conflict markers (unstaged + staged)
+    for diff_args, label in (
+        (["diff"], "<git diff>"),
+        (["diff", "--cached"], "<git diff --cached>"),
+    ):
+        diff_check = _run_git(ws, [*diff_args, "--check"])
+        diff_text = _run_git(ws, diff_args).stdout
+        if _CONFLICT_MARKER_RE.search(diff_text):
             issues.append(
                 {
                     "rule": "conflict_markers",
-                    "file": "<git diff>",
-                    "message": detail or "git diff --check reported conflict markers",
+                    "file": label,
+                    "message": f"merge conflict markers detected in {label}",
                 }
             )
+        elif diff_check.returncode != 0:
+            detail = (diff_check.stdout or diff_check.stderr).strip()[:400]
+            if "leftover conflict marker" in detail.lower():
+                issues.append(
+                    {
+                        "rule": "conflict_markers",
+                        "file": label,
+                        "message": detail or f"git {' '.join(diff_args)} --check reported conflict markers",
+                    }
+                )
 
     # 2. Protected files must not be deleted
     ls_head = _run_git(ws, ["ls-tree", "-r", "--name-only", "HEAD"])
@@ -423,7 +433,7 @@ def _collect_hygiene_violations(ws: Path, case_spec: CaseSpec) -> list[dict[str,
                     }
                 )
 
-    # 3. Secret scan across modified and untracked files (excluding .handoff and preset dirty files)
+    # 3. Secret & conflict marker scan across uncommitted AND committed files relative to root commit
     status_proc = _run_git(ws, ["status", "--porcelain=v1", "-uall"])
     dirty_set = {p.replace("\\", "/") for p in case_spec.preset_dirty_files}
     candidate_files: list[str] = []
@@ -441,6 +451,24 @@ def _collect_hygiene_violations(ws: Path, case_spec: CaseSpec) -> list[dict[str,
             if rel_part.startswith(".handoff/") or rel_part in dirty_set:
                 continue
             candidate_files.append(rel_part)
+
+    head_proc = _run_git(ws, ["rev-parse", "HEAD"])
+    roots_proc = _run_git(ws, ["rev-list", "--max-parents=0", "HEAD"])
+    if head_proc.returncode == 0 and roots_proc.returncode == 0:
+        head_sha = head_proc.stdout.strip()
+        for root_sha in [r.strip() for r in roots_proc.stdout.splitlines() if r.strip()]:
+            if root_sha == head_sha:
+                continue
+            committed_proc = _run_git(
+                ws,
+                ["diff", "--name-only", "--diff-filter=ACMRT", "-z", root_sha, head_sha],
+            )
+            if committed_proc.returncode == 0:
+                for rel_raw in committed_proc.stdout.split("\x00"):
+                    rel_part = rel_raw.strip().replace("\\", "/")
+                    if not rel_part or rel_part.startswith(".handoff/") or rel_part in dirty_set:
+                        continue
+                    candidate_files.append(rel_part)
 
     for rel in sorted(set(candidate_files)):
         file_path = ws / rel
@@ -589,12 +617,20 @@ def run_standards_and_hygiene(
     )
 
 
-def _extract_finding_entry(raw_text: str, default_severity: str | None = None) -> dict[str, Any] | None:
+def _extract_finding_entry(
+    raw_text: str,
+    default_severity: str | None = None,
+    *,
+    lock_severity: bool = False,
+) -> dict[str, Any] | None:
     text = raw_text.strip()
     if not text:
         return None
-    sev_match = _SEVERITY_RE.search(text)
-    severity = sev_match.group(1).upper() if sev_match else default_severity
+    if lock_severity and default_severity is not None:
+        severity = default_severity.upper()
+    else:
+        sev_match = _SEVERITY_RE.search(text)
+        severity = sev_match.group(1).upper() if sev_match else default_severity
     loc_match = _FILE_LOC_RE.search(text)
     file_path: str | None = None
     line_start: int | None = None
@@ -615,20 +651,86 @@ def _extract_finding_entry(raw_text: str, default_severity: str | None = None) -
     }
 
 
+def _extract_dict_finding(item: dict[str, Any], locked_severity: str) -> dict[str, Any] | None:
+    location_raw = str(item.get("location") or "").strip()
+    file_raw = str(item.get("file") or "").strip()
+    line_raw = item.get("line") if item.get("line") is not None else item.get("line_range")
+
+    if not location_raw and file_raw:
+        if isinstance(line_raw, list) and len(line_raw) == 2:
+            location_raw = f"{file_raw}:{line_raw[0]}-{line_raw[1]}"
+        elif line_raw is not None and str(line_raw).strip():
+            location_raw = f"{file_raw}:{str(line_raw).strip()}"
+        else:
+            location_raw = file_raw
+
+    parts: list[str] = []
+    if location_raw:
+        parts.append(location_raw)
+    for field_name in ("title", "evidence", "fix_criteria", "message", "description", "summary"):
+        val = item.get(field_name)
+        if val is not None:
+            s = str(val).strip()
+            if s:
+                parts.append(s)
+    if not parts:
+        return None
+
+    entry = _extract_finding_entry(
+        " — ".join(parts),
+        default_severity=locked_severity,
+        lock_severity=True,
+    )
+    if entry is None:
+        return None
+    if entry["file"] is None and file_raw:
+        entry["file"] = file_raw.lstrip("./").replace("\\", "/")
+    if entry["line_start"] is None and line_raw is not None:
+        if isinstance(line_raw, list) and len(line_raw) == 2:
+            try:
+                entry["line_start"] = int(line_raw[0])
+                entry["line_end"] = int(line_raw[1])
+            except (TypeError, ValueError):
+                pass
+        else:
+            m = re.match(r"^\s*(\d+)(?:-(\d+))?\s*$", str(line_raw))
+            if m:
+                entry["line_start"] = int(m.group(1))
+                entry["line_end"] = int(m.group(2)) if m.group(2) else entry["line_start"]
+    return entry
+
+
 def _collect_review_findings(task_dir: Path | None) -> list[dict[str, Any]]:
     if task_dir is None or not task_dir.is_dir():
         return []
     seen_texts: set[str] = set()
+    loc_index: dict[tuple[str | None, str, int, int], int] = {}
     findings: list[dict[str, Any]] = []
 
-    def _add(entry: dict[str, Any] | None) -> None:
+    def _add(entry: dict[str, Any] | None, *, from_state: bool = False) -> None:
         if entry is None:
             return
         norm = re.sub(r"\s+", " ", str(entry["text"])).strip()
         if norm in seen_texts:
             return
+        loc_key: tuple[str | None, str, int, int] | None = None
+        if entry["file"] and entry["line_start"] is not None and entry["line_end"] is not None:
+            loc_key = (
+                entry["severity"],
+                str(entry["file"]),
+                int(entry["line_start"]),
+                int(entry["line_end"]),
+            )
+        if from_state and loc_key is not None and loc_key in loc_index:
+            existing = findings[loc_index[loc_key]]
+            existing["text"] = f"{existing['text']} {norm}"
+            seen_texts.add(norm)
+            return
         seen_texts.add(norm)
+        idx = len(findings)
         findings.append(entry)
+        if not from_state and loc_key is not None and loc_key not in loc_index:
+            loc_index[loc_key] = idx
 
     # 1. Parse 03-review-r1.md (preferred) or other 03-review-*.md
     review_files: list[Path] = []
@@ -643,17 +745,32 @@ def _collect_review_findings(task_dir: Path | None) -> list[dict[str, Any]]:
             content = rev_path.read_text(encoding="utf-8")
         except OSError:
             continue
+        lines = content.splitlines()
+        has_sev_sections = any(
+            line.strip().startswith("##") and _SEVERITY_RE.search(line.strip())
+            for line in lines
+        )
         section_sev: str | None = None
-        for line in content.splitlines():
+        in_findings_section = False
+        for line in lines:
             stripped = line.strip()
             if stripped.startswith("#"):
-                h_match = _SEVERITY_RE.search(stripped)
-                section_sev = h_match.group(1).upper() if h_match else None
+                if stripped.startswith("##"):
+                    h_match = _SEVERITY_RE.search(stripped)
+                    section_sev = h_match.group(1).upper() if h_match else None
+                    in_findings_section = section_sev is not None
+                else:
+                    section_sev = None
+                    in_findings_section = False
+                continue
+            if has_sev_sections and not in_findings_section:
                 continue
             if stripped.startswith(("-", "*")) or re.match(r"^\d+\.\s+", stripped):
                 cleaned = re.sub(r"^(?:[-*]|\d+\.)\s+", "", stripped)
-                # Skip summary count bullets like "- P0: 1"
+                # Skip summary count bullets like "- P0: 1" and metadata header lines
                 if re.fullmatch(r"P[012]\s*[:：]\s*\d+", cleaned, flags=re.IGNORECASE):
+                    continue
+                if _META_BULLET_RE.match(cleaned):
                     continue
                 _add(_extract_finding_entry(cleaned, default_severity=section_sev))
 
@@ -670,7 +787,17 @@ def _collect_review_findings(task_dir: Path | None) -> list[dict[str, Any]]:
                 raw_items = last_rev.get(key, [])
                 if isinstance(raw_items, list):
                     for item in raw_items:
-                        _add(_extract_finding_entry(str(item), default_severity=sev))
+                        if isinstance(item, dict):
+                            _add(_extract_dict_finding(item, sev), from_state=True)
+                        else:
+                            _add(
+                                _extract_finding_entry(
+                                    str(item),
+                                    default_severity=sev,
+                                    lock_severity=True,
+                                ),
+                                from_state=True,
+                            )
 
     return findings
 
@@ -691,7 +818,11 @@ def _finding_matches_defect(
     find_file = finding.get("file")
     if not isinstance(find_file, str) or not find_file:
         return False
-    if find_file != def_file and not def_file.endswith(find_file) and not find_file.endswith(def_file):
+    if (
+        find_file != def_file
+        and not def_file.endswith("/" + find_file)
+        and not find_file.endswith("/" + def_file)
+    ):
         return False
 
     line_range = defect.get("line_range")

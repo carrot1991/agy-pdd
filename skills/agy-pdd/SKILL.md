@@ -8,7 +8,7 @@ description: >-
   planning, implementation, independent dual-axis review, and P0/P1-gated fix loops.
 ---
 
-# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.2.0）
+# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.2.1）
 
 当用户触发 `/agy-pdd <需求描述>` 时，按「**省（分级模型路由 + 前缀缓存最大化 + 实测水位熔断）> 好（规范前置 + 0-Token 本地门禁 + 证据驱动双轴评审）> 快（0-Token Gatekeeper + 生产优先分层 Diff + 动态单/双会话 + 增量复审）**」架构执行全自动闭环。
 
@@ -18,10 +18,10 @@ description: >-
 
 | 阶段 / 策略 | **Tier S（轻量改动）** | **Tier M（标准功能，默认）** | **Tier L（复杂/高危）** |
 |---|---|---|---|
-| **Phase 1: 规划** | `Gemini Helium (High)`（禁跑全量基线、禁 skeleton 后通读 >400 行、硬目标 `<=6k` 超 `7.5k` 告警、可选 `target_ranges`） | `Gemini Neon (Medium)`（同左） | 并行 `Helium (Low)` Scout → `Neon (High)` 规划 + `Neon (Medium)` 挑刺 |
+| **Phase 1: 规划** | `Gemini Helium (High)`（禁跑全量基线、禁读大单测正文、硬目标 `<=3.5k`、可选 `target_ranges`） | `Gemini Helium (High)`（高危需求自动升 `Neon Medium`；同左） | `Neon (High)` 规划（硬目标 `<=4.5k` + 内置 3 条架构自检；`<=60` 文件命中预检用 0-Token 骨架替代 Scout；`quality` 开并行 Scout + `Neon Medium` 挑刺） |
 | **Phase 2-3: Work Agent** | `Gemini Helium (Medium)` **锁模**（规范 `work_standards_max_chars=8000` + R1 `target_ranges` 预注入 `±15L`/14k/32k/未注入清单 + 冷重启/P2 长规划压缩 AC 摘要） | `Gemini Helium (High)` **锁模**（同左；轻量 P2 `<=2` 或 `<=4` 单点微调自动降档 `Helium Medium`） | `Gemini Helium (High)` **锁模**（可选 `parallel_groups` 并行；其余同左） |
 | **Phase 3.5: 本地门禁** | **0-Token 分层/并行门禁**（`local_gate_mode="auto"`：快门禁同步 + 额外全量超 `10s` 与 Review 并行保 TTL、`APPROVED` 前汇合可 VETO、`CHANGES_REQUESTED` 取消在途；含 `unittest -k`/密钥/`failed_verify_cmd_sigs` 黑名单） | 同左 | 同左 |
-| **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k 且 `0 < patch_bytes <= 15KB && prod_files <= 3`：`single-session-single-turn-combined`（`Neon Medium`，R2+ 回退双 Turn）；其余 ≤35k：单会话两轮（`<200s` 保 `270s` TTL） | 非 `quality` 且载荷 ≤25k、`prod_files <= 3`、`prod_patch_bytes <= 20KB`：单 Turn 合并；其余 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存）；载荷 >35k、`prod_patch_bytes > 45KB`（或 `patch_bytes > 120KB && prod_patch_bytes >= 15KB`）或首轮 `prod_files >= 6 && prod_patch_bytes >= 20KB` 拆双并行 | 双会话并行（`Neon High` ×2，静态前缀字节对齐） |
+| **Phase 4 R1: 独立双轴评审** | 载荷 ≤35k 且 `0 < patch_bytes <= 15KB && prod_files <= 3`：`single-session-single-turn-combined`（`Neon Medium`，R2+ 回退双 Turn）；其余 ≤35k：单会话两轮（`<200s` 保 `270s` TTL） | 非 `quality` 且载荷 ≤25k、`prod_files <= 3`、`prod_patch_bytes <= 20KB`：单 Turn 合并；其余 ≤35k：单会话两轮（`Neon High`，Turn 2 ~90% 缓存）；载荷 >35k、`prod_patch_bytes > 45KB`（或 `patch_bytes > 120KB && prod_patch_bytes >= 15KB`）或首轮 `prod_files >= 10 && prod_patch_bytes >= 35KB` 拆双并行 | `balanced` 同左按补丁规模动态路由（中小补丁 `Neon High` 单会话两轮，大补丁拆双并行）；`quality` 固定 `Neon High` ×2 双并行 |
 | **Phase 4: Gatekeeper 汇总** | **0-Token Python 确定性合并与落盘**（跨轴 `<=5` 行 `[Standards+Spec]` 去重合并） | 同左 | 同左 |
 | **Phase 4 R2+: 增量复审** | 复用 R1 评审会话（TTL<270s 且 水位<140k）+ 已 PASS 单轴跳过 + Scope Lock | 同左（超限 Checkpoint 重启并预注入 ±40 行源码） | 同左；持续 P0 触发短上下文 `Neon` Surgeon |
 | **Phase 4 P2 复审 (`p2_reviewer`)** | `Helium (High)`（`economy`: `Helium Medium`；`quality`: `Neon Medium`） | `Neon (Medium)`（`economy`: `Helium High`；`quality`: `Neon High`） | `Neon (Medium)`（`quality`: `Neon High`） |
@@ -73,19 +73,19 @@ description: >-
 - **跳过 P2 一键极省收尾**（跳过 Phase 1–5，要求状态已 `APPROVED`，仅 1 次 `Helium Low` 提交/推送/清理）：`Args = {"task_id": "<task-id>", "closeout_only": True}`
 - 常用可调参数（完整语义见 `rules/handoff-protocol.md`）：
   - `tier`: `"auto"` / `"S"` / `"M"` / `"L"`；`profile`: `"balanced"` / `"economy"` / `"lean"` / `"quality"`；`blocking_policy`: `"P0+P1"`（默认）/ `"P0"`
-  - **`use_slim_agents` 主 Agent 零调研判定清单（最高优先级，启动 `run_workflow` 时显式传入 `Args["use_slim_agents"]`）**：
-    - **传 `True`（纯本地代码闭环）**：需求只在当前仓库读/写代码与跑命令测试；若涉及外部文档（Confluence/Figma/日志等），已由主会话先提取完摘要写入 `requirement` 或 `01-plan-handoff.md`。
+  - **`use_slim_agents` 主 Agent 零调研判定清单（最高优先级；`balanced` 等新任务启动 `run_workflow` 时必须显式传入 `True`/`False`，勿省略或依赖 `"auto"`）**：
+    - **传 `True`（纯本地代码闭环，含 `balanced` 下大多数纯代码任务）**：需求只在当前仓库读/写代码与跑命令测试；若涉及外部文档（Confluence/Figma/日志等），已由主会话先提取完摘要写入 `requirement` 或 `01-plan-handoff.md`。
     - **传 `False`（需完整工具/规则生态）**：子 Agent 执行途中仍需主动调用 MCP（如 Doris/Apollo/GitLab/知识图谱）、联网检索（`search_web`）、浏览器或特定外部 Skill，或任务强依赖未写入仓库 `AGENTS.md` 的个人全局规则。
     - **全局规则补齐（`extra_constraints`）**：判定走 `use_slim_agents=True` 但当前任务命中某条个人全局规则（如「本次改了对外 API 模块，最后需执行 Maven deploy」）时，将该 1–2 句规则摘要传入 `Args["extra_constraints"]`（或并入 `requirement`），不足 100 tokens 即可透传给规划/实施/评审全部极简子 Agent（并自动持久化供续跑继承）。
-    - **兜底、继承与外壳边界**：未传或传 `"auto"` 时，续跑任务优先继承 `state["context_policy"]["use_slim_agents"]`（防 `skip_impl`/`p2_fix_all` 模式漂移），新任务按 `profile` 默认（`lean`/`economy` → `True`，`balanced`/`quality` → `False`）；运行期若环境未注册极简 Agent，自动 0-Token 静默回退 `type_name="self"`（`slim_agents_source="fallback_self"`）。Desktop App / IDE / 默认 CLI 主会话可自由传 `True`/`False`；仅 CLI 自动化/评测挂载 `--agent pdd-lean-launcher` 极简外壳时内部无法回退 `self`，故该外壳仅在 `use_slim_agents=True` 场景挂载。
-  - **`lean` 极省主力档（目标降耗 ~75%）**：单桶锁模（S 全员 `Helium Medium`、M 全员 `Helium High`、L `Helium High` 轻规划/实施 + `Neon Medium` 单 Turn 审），默认 `enable_scouts=False`、`enable_plan_critique=False`、`plan_max_chars=2500`、`inline_plan_mode="auto"`（S 级与明确需求 M 级 0-Token 预注测试命令与目标文件骨架直通单会话 `Plan-Then-Act`）、`lean_review_policy="auto"`（S/M轻/局部 P2 满足全量测试 + 0-Token AST 静态门禁全绿且无高危并发/安全信号时走 `gate-only-skip-review`，其余走单 Turn `LEAN_DEFECT_REVIEW_SCHEMA`）、`collect_p2=False`、`max_rounds=2`、Phase 6 兜底 `0-token-template`；全档位默认开启 `enable_static_ast_gate=True`（Phase 3.5 0-Token AST 静态检查新增生产代码裸 `except:`、静默吞异常、未脱敏密钥输出，`skip_impl=True` 自动进入 `audit_collect` 合并入 `03-review-r1.md`）。
+    - **兜底、继承与外壳边界**：脚本内的 `"auto"` 仅为静态兜底（**不会**反向触发主 Agent 决策）——未传或传 `"auto"` 时，续跑任务优先继承 `state["context_policy"]["use_slim_agents"]`（防 `skip_impl`/`p2_fix_all` 模式漂移），新任务按 `profile` 默认（`lean`/`economy` → `True`，`balanced`/`quality` → `False`）；运行期若环境未注册极简 Agent，自动 0-Token 静默回退 `type_name="self"`（`slim_agents_source="fallback_self"`）。Desktop App / IDE / 默认 CLI 主会话可自由传 `True`/`False`；仅 CLI 自动化/评测挂载 `--agent pdd-lean-launcher` 极简外壳时内部无法回退 `self`，故该外壳仅在 `use_slim_agents=True` 场景挂载。
+  - **`lean` 极省主力档（目标降耗 ~75%）**：单桶锁模（S 全员 `Helium Medium`、M 全员 `Helium High`、L `Helium High` 轻规划/实施 + `Neon High` 单 Turn 审与 Surgeon），默认 `enable_scouts=False`、`enable_plan_critique=False`、`plan_max_chars=2500`、`inline_plan_mode="auto"`（S 级与明确需求 M 级 0-Token 预注测试命令与目标文件骨架直通单会话 `Plan-Then-Act`；命中高危并发/安全需求词自动回退 Phase 1 轻规划）、`lean_review_policy="auto"`（S/M轻/局部 P2 满足全量测试 + 0-Token AST 静态门禁全绿且无高危并发/安全信号时走 `gate-only-skip-review`，命中高危信号时 S/M 熔断升级 `Neon Medium`、L 级升级 `Neon High` 单 Turn `LEAN_DEFECT_REVIEW_SCHEMA`）、`collect_p2=False`、`max_rounds=2`、Phase 6 兜底 `0-token-template`；全档位默认开启 `enable_static_ast_gate=True`（Phase 3.5 0-Token AST 静态检查新增生产代码裸 `except:`、静默吞异常、未脱敏密钥输出，`skip_impl=True` 自动进入 `audit_collect` 合并入 `03-review-r1.md`）。
   - `run_local_gate`: `True`；`local_gate_mode`: `"auto"`（快门禁同步 + 额外全量超宽限与 Review 并行保 TTL，APPROVED 前汇合/VETO，CHANGES_REQUESTED 取消在途）/ `"serial"`；`local_gate_parallel_grace_seconds`: `10.0`；`local_gate_timeout_seconds`: `90`
   - `inline_diff_max_bytes`: `45000`（超限生产优先内联）；`new_file_inline_max_chars`: `24000`（`<=24k` `COMPLETE` 完整内联禁重读，`>24k` 仅符号索引）；`prod_func_context_max_chars`: `16000`（生产变更函数完整体预注入，`<=0` 关闭）
-  - `force_dual_session_review`: `False`（默认按载荷 >35k、`prod_patch_bytes > 45KB`、`patch_bytes > 120KB && prod_patch_bytes >= 15KB` 或首轮 `prod_files >= 6 && prod_patch_bytes >= 20KB` 拆双并行）
+  - `force_dual_session_review`: `False`（默认按载荷 >35k、`prod_patch_bytes > 45KB`、`patch_bytes > 120KB && prod_patch_bytes >= 15KB` 或首轮 `prod_files >= 10 && prod_patch_bytes >= 35KB` 拆双并行；评审 `markdown_report` 由 0-Token Gatekeeper 自动渲染，跨轮记忆已审批 `oop_files`，纯测试 R2+ 增量复审自动降档）
   - `auto_commit`: `True`；`auto_push`: `True`；`auto_cleanup`: `True`；`commit_mode`: `"auto"`（优先 `0-token-work-agent`，回退 `0-token-template` 或 `Helium Low`）/ `"llm"` / `"template"`；`commit_model`: `""`；`p2_reviewer_model`: `""`
   - `p2_single_turn_max_bytes`: `30000`、`p2_single_turn_prod_max_bytes`: `18000`（P2 首轮单 Turn 双轴合并阈值）；`p2_light_work_max_items`: `2`、`p2_light_work_localized_max_items`: `4`（轻量 P2 Work 自动降档阈值）
   - `cache_ttl_seconds`: `270`、`cache_ttl_tiered`: `True`（`240s`/`210s`/`150s`，日志附 `turn_t0` `prefix_age`）；`cross_session_prefix_cache_ttl_seconds`: `180`（跨会话同族系统前缀缓存保活/复用窗口，`<=0` 关闭）；`context_watermark_tokens`: `140000`、`local_gate_fix_watermark_tokens`: `135000`、`same_round_turn2_watermark_tokens`: `180000`
-  - `dual_session_patch_bytes`: `45000`、`dual_session_raw_patch_bytes`: `120000`、`dual_session_raw_min_prod_patch_bytes`: `15000`、`dual_session_min_files`: `6`、`dual_session_min_files_prod_patch_bytes`: `20000`
+  - `dual_session_patch_bytes`: `45000`、`dual_session_raw_patch_bytes`: `120000`、`dual_session_raw_min_prod_patch_bytes`: `15000`、`dual_session_min_files`: `10`、`dual_session_min_files_prod_patch_bytes`: `35000`
   - `r1_single_turn_max_bytes`: `15000`、`r1_single_turn_max_prod_files`: `3`、`r1_tier_m_single_turn_max_prod_bytes`: `20000`、`r1_tier_m_single_turn_max_payload_tokens`: `25000`、`r2_reboot_single_turn_max_prod_bytes`: `15000`
   - `standards_max_chars`: `18000`、`work_standards_max_chars`: `8000`、`recheck_standards_max_chars`: `4000`
   - `target_range_context_lines`: `15`、`target_range_max_file_chars`: `14000`、`target_range_max_total_chars`: `32000`（Work R1 `target_ranges` 生产优先预注入与未注入清单预算）

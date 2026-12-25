@@ -9,6 +9,25 @@
 
 ## [Unreleased]
 
+## [v2.2.1] - 2026-12-26
+
+### 优化
+- **`balanced` 档位高杠杆降本与质量加固（P0-1 ~ P1-4）**：
+  - **0-Token 评审报告渲染与内联覆盖清单**：`AXIS_REVIEW_SCHEMA` 将 `markdown_report` 调整为可选并引导留空，由 `_deterministic_gatekeeper_merge` 按 `summary` 与结构化 `p0/p1/p2` 确定性渲染；Phase 4 前置 0-Token「已内联文件与函数覆盖清单」防重读；`balanced` 首轮同步注入 Phase 3.5 `static_audit_collect` 发现（`X-01` 隐藏测试 `4/4 PASS` 且 P0/P1/P2 缺陷召回率跃升至 `100%`）。
+  - **跨轮 `oop_files` 已审批记忆与双会话门槛调优**：新增 `approved_oop_files` 跨轮记忆，Spec 轴 PASS 后不再因已审批越界文件重复拉起复审；`dual_session_min_files` 默认由 `6` 提升至 `10`、`dual_session_min_files_prod_patch_bytes` 由 `20KB` 提升至 `35KB`，让中等重改动优先走 `single-session-two-turn` 复用前缀缓存。
+  - **Tier M 规划轻量化与禁读大单测正文**：`balanced` Tier M 非高危规划默认采用 `Gemini Helium (High)`，命中高危关键词自动升级 `Gemini Neon (Medium)`；Tier S/M 默认 `plan_max_chars` 收紧至 `3500`，并禁止规划阶段通读完整测试文件正文。
+  - **AST 门禁补齐 `fast_unit` 禁 `time.sleep` 与纯测试 R2+ 增量复审降档**：Phase 3.5 0-Token AST 门禁新增拦截 `test_fast*` / `*fast_unit*` 新增行中的 `time.sleep`（`fast_unit_wall_clock_sleep`）；R2+ 增量改动与未清零阻断项全部位于测试文件且门禁通过时，自动降档 `recheck-light` 单 Turn 复审（Tier S/M `Helium High`，Tier L/`quality` `Neon Medium`）。
+- **Tier L `balanced` 四项架构级降耗（L-1 ~ L-4）**：
+  - `balanced` Tier L 默认关闭独立 `Plan Critic`（改为在 `Neon High` Planner 内置 3 条架构自检红线；`quality` 档保留并约束 `<= 2` 轮有界读与 `addendum_markdown <= 1500` 字符）；
+  - 取消 `balanced` Tier L 无条件拆双会话，按载荷与补丁规模动态走 `single-session-two-turn`（`Neon High` Turn 2 热复用缓存，`quality` 保持双并行）；
+  - 中小仓库（`<= 60` 文件，`scout_auto_max_files=60`）命中 0-Token 预检时用静态骨架替代 Tier L 双并行 `Scout`，`balanced` Tier L `plan_max_chars` 收紧至 `4500`；
+  - `use_slim_agents=True` 下 `_select_warm_same_family_model` 禁止跨会话前缀缓存反向升档 effort（`allow_upgrade=False`），杜绝 15× 输出膨胀。
+- **`lean` 极省档高危熔断与 Tier L 质量加固**：`lean` Tier L Reviewer/Surgeon 升至 `Gemini Neon (High)`（Tier L 局部 P2 无直接高危信号保留 `Neon Medium`），扩展高危正则覆盖分布式锁/越权/注入/XSS/CSRF/SSRF/`SELECT ... FOR UPDATE`/`ALTER TABLE`/`DROP TABLE`/`pickle.loads`/`yaml.unsafe_load` 等信号；Tier S/M 命中高危信号时自动禁止跳过规划并熔断升级 Reviewer 至 `Gemini Neon (Medium)`。
+
+### 基准与工程化
+- **固化 `v2.2.0-balanced-slim` 脱敏基线快照并刷新 README 对比表**：新增 [benchmarks/baselines/v2.2.0-balanced-slim.md](benchmarks/baselines/v2.2.0-balanced-slim.md)（[JSON](benchmarks/baselines/v2.2.0-balanced-slim.json)）并移除 README 基准图表中旧版 `v2.1.6` 数据；`balanced+slim` 在完整保留 `Neon High` 规划/双轴评审 + P2 下实现 `0 reboots`，正向 4 题（`2,854.1k`）反超无评审裸奔 `baseline:neon-high`（`3,242.6k`）**`-12.0%`**（`L-01` `1,057.8k` 反超 `-15.4%`，`M-02` 降至 `1,066.9k`）。
+- **回归测试扩展至 30 组 E2E + 79 项基准单测**：`scripts/validate_plugin.py` 新增 Scenarios 29–30，完整覆盖 P0-1~P1-4 与 Tier L L-1~L-4 全路径回归。
+
 ## [v2.2.0] - 2026-12-25
 
 ### 新增
@@ -151,7 +170,8 @@
 ### 新增
 - 重构为 Cache-First、Tier-Routed（S/M/L）、0-Token 本地门禁与 0-Token Python Gatekeeper 双轴评审闭环架构。
 
-[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.2.0...main
+[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.2.1...main
+[v2.2.1]: https://github.com/carrot1991/agy-pdd/compare/v2.2.0...v2.2.1
 [v2.2.0]: https://github.com/carrot1991/agy-pdd/compare/v2.1.6...v2.2.0
 [v2.1.6]: https://github.com/carrot1991/agy-pdd/compare/v2.1.5...v2.1.6
 [v2.1.5]: https://github.com/carrot1991/agy-pdd/compare/v2.1.4...v2.1.5

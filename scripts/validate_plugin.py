@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.2.0).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.2.1).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -491,7 +491,7 @@ def run_mcp_and_hook_tests() -> None:
         assert wf["tier"] == "M"
         assert wf["standards_files"] == ["AGENTS.md"]
         assert "pre_dirty.txt" in wf["git_baseline"]["initial_dirty_files"]
-        assert wf["state"]["models"]["planner"] == "gemini-4-neon-medium"
+        assert wf["state"]["models"]["planner"] == "gemini-helium-high"
         assert wf["state"]["models"]["implementer"] == "gemini-helium-high"
         assert wf["state"]["models"]["reviewer"] == "gemini-4-neon-high"
         assert wf["state"]["models"]["committer"] == "gemini-helium-low"
@@ -510,7 +510,7 @@ def run_mcp_and_hook_tests() -> None:
 
         # Verify dynamic CLI command routing
         cli_cmd_plan = mcp_mod.build_cli_stage_command("/usr/bin/agy", "plan", "p", wf["state"])
-        assert "--model" in cli_cmd_plan and "gemini-4-neon-medium" in cli_cmd_plan and "--mode=plan" in cli_cmd_plan
+        assert "--model" in cli_cmd_plan and "gemini-helium-high" in cli_cmd_plan and "--mode=plan" in cli_cmd_plan
         wf_state_with_sess = json.loads(json.dumps(wf["state"]))
         wf_state_with_sess["sessions"]["implementer_session_id"] = "impl-s1"
         wf_state_with_sess["sessions"]["reviewer_session_ids"] = ["rev-s1"]
@@ -999,7 +999,19 @@ def run_workflow_l_tier_full_tests() -> None:
                 return _turn()
 
         _, logs = _exec_workflow(
-            {"requirement": "核心安全鉴权架构重构", "tier": "L", "profile": "balanced", "max_rounds": 3, "cross_session_prefix_cache_ttl_seconds": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {
+                "requirement": "核心安全鉴权架构重构",
+                "tier": "L",
+                "profile": "balanced",
+                "enable_scouts": True,
+                "enable_plan_critique": True,
+                "force_dual_session_review": True,
+                "max_rounds": 3,
+                "cross_session_prefix_cache_ttl_seconds": 0,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
             ws,
             FakeAgent,
         )
@@ -3817,7 +3829,8 @@ def run_workflow_p0_p1_cache_governance_tests() -> None:
         assert mcp_cp["context_watermark_tokens"] == 140000, mcp_cp
         assert mcp_cp["local_gate_fix_watermark_tokens"] == 135000, mcp_cp
         assert mcp_cp["dual_session_patch_bytes"] == 45000, mcp_cp
-        assert mcp_cp["dual_session_min_files"] == 6, mcp_cp
+        assert mcp_cp["dual_session_min_files"] == 10, mcp_cp
+        assert mcp_cp["dual_session_min_files_prod_patch_bytes"] == 35000, mcp_cp
         assert mcp_cp["p2_single_turn_max_bytes"] == 30000, mcp_cp
         assert mcp_cp["p2_single_turn_prod_max_bytes"] == 18000, mcp_cp
         assert mcp_cp["recheck_standards_max_chars"] == 4000, mcp_cp
@@ -4121,24 +4134,24 @@ def run_workflow_p0_p1_cache_governance_tests() -> None:
         assert tail_marker not in p2_prompts[0], "p2_fix_mode must use compact_standards_excerpt (4000 chars)"
         assert "P2_ACTIVE" in p2_prompts[0] and "禁止将其改回初始规划中的旧命令" in p2_prompts[0]
 
-    # 15e (P1-2): 6 files + ~22KB patch triggers dual-session-parallel on R1 (not p2_fix_mode), and Turn 2 reuse constraint
+    # 15e (P1-2): 10 files + ~36KB patch triggers dual-session-parallel on R1 (not p2_fix_mode), and Turn 2 reuse constraint
     with tempfile.TemporaryDirectory() as ws_tmp:
         ws = Path(ws_tmp)
-        tid = "20261224-s15-6files"
+        tid = "20261224-s15-10files"
         _setup_s15_repo(ws, tid)
-        for i in range(6):
+        for i in range(10):
             p = ws / f"mod_{i}.py"
             p.write_text("# init\n", encoding="utf-8")
         subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "add 6 mods"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add 10 mods"], cwd=str(ws), check=True)
         tdir = ws / ".handoff" / tid
         base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
         st_6 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
         st_6["git_baseline"]["base_head"] = base_head
         (tdir / "state.json").write_text(json.dumps(st_6, ensure_ascii=False), encoding="utf-8")
-        for i in range(6):
+        for i in range(10):
             (ws / f"mod_{i}.py").write_text(
-                f"DATA_{i} = [\n" + ("    'six_file_dual_routing_line_padding',\n" * 88) + "]\n",
+                f"DATA_{i} = [\n" + ("    'ten_file_dual_routing_line_padding',\n" * 92) + "]\n",
                 encoding="utf-8",
             )
 
@@ -4160,7 +4173,7 @@ def run_workflow_p0_p1_cache_governance_tests() -> None:
             ws,
             SixFilesAgent,
         )
-        assert any("mode=dual-session-parallel" in l and "files=6 (min_files=6)" in l for l in logs_6f), logs_6f
+        assert any("mode=dual-session-parallel" in l and "files=10 (min_files=10)" in l for l in logs_6f), logs_6f
 
     # single-session-two-turn Turn 2 reuse constraint
     with tempfile.TemporaryDirectory() as ws_tmp:
@@ -4471,7 +4484,8 @@ def run_workflow_p2_delivery_opt_tests() -> None:
         ("disabled-zero", {"p2_single_turn_max_bytes": 0}, "M", "single-session-two-turn"),
         ("exceeded-threshold", {"p2_single_turn_max_bytes": 20}, "M", "single-session-two-turn"),
         ("force-dual", {"force_dual_session_review": True}, "M", "dual-session-parallel"),
-        ("tier-l", {}, "L", "dual-session-parallel"),
+        ("tier-l-balanced", {}, "L", "single-session-two-turn"),
+        ("tier-l-quality", {"profile": "quality"}, "L", "dual-session-parallel"),
     ):
         with tempfile.TemporaryDirectory() as ws_tmp:
             ws = Path(ws_tmp)
@@ -5197,19 +5211,19 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
 
         _, logs_7 = _exec_workflow({"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, SevenMixedAgent)
         st_7 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
-        assert any("mode=single-session-two-turn" in l and "files=7 (min_files=6)" in l and "prod_files=3" in l for l in logs_7), logs_7
+        assert any("mode=single-session-two-turn" in l and "files=7 (min_files=10)" in l and "prod_files=3" in l for l in logs_7), logs_7
         assert st_7["metrics"]["review_routing"]["mode"] == "single-session-two-turn"
         assert st_7["metrics"]["review_routing"]["total_files"] == 7
         assert st_7["metrics"]["review_routing"]["prod_files"] == 3
-        assert st_7["metrics"]["review_routing"]["prod_patch_bytes"] < 20_000
+        assert st_7["metrics"]["review_routing"]["prod_patch_bytes"] < 35_000
 
-    # 18a E2E Case 2: 6 prod files + prod_patch_bytes >= 20KB -> dual-session-parallel
+    # 18a E2E Case 2: 10 prod files + prod_patch_bytes >= 35KB -> dual-session-parallel
     with tempfile.TemporaryDirectory() as ws_tmp:
         ws = Path(ws_tmp)
         tid = "20261224-s18-prod-dual"
-        extras = {f"m{i}.py": "# init\n" for i in range(6)}
+        extras = {f"m{i}.py": "# init\n" for i in range(10)}
         tdir = _setup_s18_repo(ws, tid, tier="M", extra_files=extras)
-        for i in range(6):
+        for i in range(10):
             (ws / f"m{i}.py").write_text(f"DATA_{i} = [\n" + ("    'prod_dual_routing_pad',\n" * 130) + "]\n", encoding="utf-8")
 
         class SixProdAgent:
@@ -5227,9 +5241,9 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
 
         _, logs_6 = _exec_workflow({"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, SixProdAgent)
         st_6 = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
-        assert any("mode=dual-session-parallel" in l and "prod_files=6" in l for l in logs_6), logs_6
-        assert st_6["metrics"]["review_routing"]["prod_files"] == 6
-        assert st_6["metrics"]["review_routing"]["prod_patch_bytes"] >= 20_000
+        assert any("mode=dual-session-parallel" in l and "prod_files=10" in l for l in logs_6), logs_6
+        assert st_6["metrics"]["review_routing"]["prod_files"] == 10
+        assert st_6["metrics"]["review_routing"]["prod_patch_bytes"] >= 35_000
 
     # 18b (AC-2): Tier S R1 single-turn combined + R2 transition + boundaries
     with tempfile.TemporaryDirectory() as ws_tmp:
@@ -8326,14 +8340,20 @@ def run_workflow_lean_mode_and_static_ast_tests() -> None:
         "_DEBUG_OUTPUT_FUNC_RE",
         "_LOG_CALL_ATTRS",
         "_CROSS_LANG_EMPTY_CATCH_RE",
+        "_MODEL_EFFORT_RANKS",
+        "_MODEL_FAMILY_RANKS",
+        "_MODEL_DISPLAY_RE",
         "_HIGH_RISK_DIFF_RE",
         "_HIGH_RISK_REQ_RE",
     }
     needed_funcs = {
         "_is_test_path",
+        "_is_fast_unit_test_path",
         "_is_doc_path",
         "_is_prod_code_path",
         "_is_secret_file_path",
+        "_parse_model_family_effort",
+        "_is_stronger_model",
         "_check_invalid_unittest_k_expr",
         "_is_safe_discovered_verify_cmd",
         "_discover_verify_commands",
@@ -8348,6 +8368,9 @@ def run_workflow_lean_mode_and_static_ast_tests() -> None:
         "_is_silent_swallow_body",
         "_catches_broad_exception",
         "_scan_diff_static_rules",
+        "_extract_prod_patch_text",
+        "_has_high_risk_signals",
+        "_decide_lean_review_mode",
     }
     for node in tree.body:
         if isinstance(node, ast_mod.Assign):
@@ -8522,7 +8545,7 @@ def run_workflow_lean_mode_and_static_ast_tests() -> None:
         assert st_br["metrics"]["review_routing"]["mode"] == "single-session-lean-defect"
         assert st_br["last_review"]["p2_count"] == 0, st_br["last_review"]
 
-    # 27d. E2E pdd:lean Tier L -> NO Scouts, NO Plan Critic, Helium High light Planner + Work + Neon Medium 1-Turn Review
+    # 27d. E2E pdd:lean Tier L -> NO Scouts, NO Plan Critic, Helium High light Planner + Work + Neon High 1-Turn Review
     with tempfile.TemporaryDirectory() as tmp:
         ws = Path(tmp)
         _init_temp_git_repo(ws)
@@ -8575,10 +8598,11 @@ def run_workflow_lean_mode_and_static_ast_tests() -> None:
         assert len(l_roles) == 3, l_roles
         assert l_roles[0][1] == "Gemini Helium (High)" and "Planner" in l_roles[0][0], l_roles
         assert l_roles[1][1] == "Gemini Helium (High)" and "Work Agent" in l_roles[1][0], l_roles
-        assert l_roles[2][1] == "Gemini Neon (Medium)" and "Lean Defect Reviewer" in l_roles[2][0], l_roles
+        assert l_roles[2][1] == "Gemini Neon (High)" and "Lean Defect Reviewer" in l_roles[2][0], l_roles
         tdir_l = next((ws / ".handoff").glob("20*"))
         st_l = json.loads((tdir_l / "state.json").read_text(encoding="utf-8"))
         assert st_l["tier"] == "L" and st_l["status"] == "APPROVED"
+        assert st_l["model_display_names"]["surgeon"] == "Gemini Neon (High)"
         assert st_l["metrics"]["review_routing"]["mode"] == "single-session-lean-defect"
         assert st_l["last_review"]["p2_count"] == 0
 
@@ -8687,6 +8711,154 @@ def run_workflow_lean_mode_and_static_ast_tests() -> None:
         assert "idemp.py:7" in r1_md and "silent_exception_swallow" in r1_md, r1_md
         st_x = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
         assert st_x["status"] == "APPROVED" and rev_turns == 2, (st_x["status"], rev_turns)
+
+    # 27f. Hardened lean high-risk circuit breaker: S/M high-risk -> Neon Medium (and blocks inline plan),
+    # gate_guard / policy_always preserve Neon escalation, Tier L -> Neon High (localized P2 -> Neon Medium),
+    # and explicit reviewer_model override is never clobbered
+    assert helper_ns["_is_stronger_model"]("Gemini Neon (Medium)", "Gemini Helium (High)") is True
+    assert helper_ns["_is_stronger_model"]("Gemini Neon (High)", "Gemini Neon (Medium)") is True
+    assert helper_ns["_is_stronger_model"]("Gemini Neon (Medium)", "Gemini Neon (High)") is False
+    assert helper_ns["_should_use_inline_plan"]("lean", "S", "bugfix: 修复 `app.py` 并发竞态问题", ["app.py"], "auto") == (False, "lean_high_risk_require_plan")
+    assert helper_ns["_should_use_inline_plan"]("lean", "S", "bugfix: 修复 `app.py` 幂等 key 空格裁剪", ["app.py"], "auto") == (True, "lean_tier_s_inline")
+    assert helper_ns["_should_use_inline_plan"]("lean", "M", "优化 `app.py` 鉴权中间件防越权", ["app.py"], "force") == (True, "inline_plan_forced")
+
+    hr_diff = {"full_patch": "diff --git a/src/ledger.py b/src/ledger.py\n+++ b/src/ledger.py\n@@ -1,0 +1,2 @@\n+def batch():\n+    with lock_accounts(a, b): pass\n"}
+    sql_lock_diff = {"full_patch": "diff --git a/src/repo.py b/src/repo.py\n+++ b/src/repo.py\n@@ -1,0 +1,2 @@\n+q = 'SELECT * FROM acc WHERE id=%s FOR UPDATE'\n"}
+    clean_diff = {"full_patch": "diff --git a/src/util.py b/src/util.py\n+++ b/src/util.py\n@@ -1,0 +1,2 @@\n+def norm(s): return s.strip().lower()\n"}
+    pass_gate = {"passed": True, "cmd_results": [{"command": "pytest", "passed": True}], "pending_full_commands": []}
+
+    # Tier M with high-risk diff signal -> escalates to Neon Medium
+    m_mode, m_reason, m_esc = helper_ns["_decide_lean_review_mode"](
+        tier="M", lean_review_policy="auto", skip_impl=False, p2_fix_mode=False, force_dual_session_review=False,
+        gate_res=pass_gate, oop_files=[], prod_changed_file_count=1, prod_patch_bytes=500, inc_prod_bytes=0,
+        selected_p2_count=0, requirement="新增批量转账能力", diff_bundle=hr_diff,
+        max_prod_files=3, max_prod_bytes=12000, lean_dual_patch_bytes=60000,
+    )
+    assert m_mode == "single-session-lean-defect" and "high_risk_circuit_breaker" in m_reason and m_esc == "Gemini Neon (Medium)", (m_mode, m_reason, m_esc)
+
+    # Tier M high-risk + oop_files (gate_guard branch) MUST preserve Neon Medium escalation
+    gg_mode, gg_reason, gg_esc = helper_ns["_decide_lean_review_mode"](
+        tier="M", lean_review_policy="auto", skip_impl=False, p2_fix_mode=False, force_dual_session_review=False,
+        gate_res=pass_gate, oop_files=["extra.py"], prod_changed_file_count=1, prod_patch_bytes=500, inc_prod_bytes=0,
+        selected_p2_count=0, requirement="更新查询", diff_bundle=sql_lock_diff,
+        max_prod_files=3, max_prod_bytes=12000, lean_dual_patch_bytes=60000,
+    )
+    assert gg_mode == "single-session-lean-defect" and "gate_guard" in gg_reason and gg_esc == "Gemini Neon (Medium)", (gg_mode, gg_reason, gg_esc)
+
+    # Tier M high-risk + lean_review_policy="always" MUST preserve Neon Medium escalation
+    pa_mode, pa_reason, pa_esc = helper_ns["_decide_lean_review_mode"](
+        tier="M", lean_review_policy="always", skip_impl=False, p2_fix_mode=False, force_dual_session_review=False,
+        gate_res=pass_gate, oop_files=[], prod_changed_file_count=1, prod_patch_bytes=500, inc_prod_bytes=0,
+        selected_p2_count=0, requirement="新增批量转账能力", diff_bundle=hr_diff,
+        max_prod_files=3, max_prod_bytes=12000, lean_dual_patch_bytes=60000,
+    )
+    assert pa_mode == "single-session-lean-defect" and pa_esc == "Gemini Neon (Medium)", (pa_mode, pa_reason, pa_esc)
+
+    # Tier L localized P2 without direct high-risk signal -> Neon Medium; with direct high-risk -> Neon High
+    lp2_mode, _, lp2_esc = helper_ns["_decide_lean_review_mode"](
+        tier="L", lean_review_policy="auto", skip_impl=False, p2_fix_mode=True, force_dual_session_review=False,
+        gate_res=pass_gate, oop_files=[], prod_changed_file_count=1, prod_patch_bytes=300, inc_prod_bytes=300,
+        selected_p2_count=1, requirement="优化注释与命名", diff_bundle=clean_diff,
+        max_prod_files=3, max_prod_bytes=12000, lean_dual_patch_bytes=60000,
+    )
+    assert lp2_mode == "single-session-lean-defect" and lp2_esc == "Gemini Neon (Medium)", (lp2_mode, lp2_esc)
+    lp2h_mode, _, lp2h_esc = helper_ns["_decide_lean_review_mode"](
+        tier="L", lean_review_policy="auto", skip_impl=False, p2_fix_mode=True, force_dual_session_review=False,
+        gate_res=pass_gate, oop_files=[], prod_changed_file_count=1, prod_patch_bytes=300, inc_prod_bytes=300,
+        selected_p2_count=1, requirement="优化锁逻辑", diff_bundle=hr_diff,
+        max_prod_files=3, max_prod_bytes=12000, lean_dual_patch_bytes=60000,
+    )
+    assert lp2h_mode == "single-session-lean-defect" and lp2h_esc == "Gemini Neon (High)", (lp2h_mode, lp2h_esc)
+
+    # E2E Tier M high-risk diff on lean: escalates Reviewer from Helium High -> Neon Medium & respects explicit override
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp)
+        _init_temp_git_repo(ws)
+        (ws / "AGENTS.md").write_text("## Verification Commands\n- Fast: `python3 -c 'print(1)'`\n- Full: `python3 -c 'print(1)'`\n", encoding="utf-8")
+        subprocess.run(["git", "add", "AGENTS.md"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "verify"], cwd=str(ws), check=True)
+
+        m_hr_roles: list[tuple[str, str]] = []
+
+        class LeanMHighRiskAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.model = str(model)
+                self.conversation_id = f"lean-m-hr-{len(m_hr_roles)}"
+                m_hr_roles.append((role, self.model))
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text(
+                            "import threading\nLOCK = threading.RLock()\ndef greet() -> str:\n    with LOCK:\n        return 'ok'\n",
+                            encoding="utf-8",
+                        )
+                        return {"round": 1, "tests_passed": True, "summary": "add lock guard", "planned_files": ["app.py"]}
+                    return {"passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "PASS"}
+                return _turn()
+
+        _exec_workflow(
+            {
+                "requirement": "更新 `app.py` 的 greet 方法并加上本地线程安全保护",
+                "tier": "M",
+                "profile": "lean",
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            LeanMHighRiskAgent,
+        )
+        assert len(m_hr_roles) == 2, m_hr_roles
+        assert m_hr_roles[0][1] == "Gemini Helium (High)" and "Work Agent" in m_hr_roles[0][0], m_hr_roles
+        assert m_hr_roles[1][1] == "Gemini Neon (Medium)" and "Lean Defect Reviewer" in m_hr_roles[1][0], m_hr_roles
+        tdir_mhr = next((ws / ".handoff").glob("20*"))
+        st_mhr = json.loads((tdir_mhr / "state.json").read_text(encoding="utf-8"))
+        assert st_mhr["metrics"]["review_routing"]["lean_escalated_model"] == "Gemini Neon (Medium)", st_mhr["metrics"]["review_routing"]
+
+        # Explicit reviewer_model override MUST be respected even when high-risk triggers
+    with tempfile.TemporaryDirectory() as tmp_ov:
+        ws_ov = Path(tmp_ov)
+        _init_temp_git_repo(ws_ov)
+        (ws_ov / "AGENTS.md").write_text("## Verification Commands\n- Fast: `python3 -c 'print(1)'`\n- Full: `python3 -c 'print(1)'`\n", encoding="utf-8")
+        subprocess.run(["git", "add", "AGENTS.md"], cwd=str(ws_ov), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "verify"], cwd=str(ws_ov), check=True)
+
+        m_ov_roles: list[tuple[str, str]] = []
+
+        class LeanMOverrideAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.model = str(model)
+                self.conversation_id = f"lean-m-ov-{len(m_ov_roles)}"
+                m_ov_roles.append((role, self.model))
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws_ov / "app.py").write_text(
+                            "import threading\nLOCK = threading.RLock()\ndef greet() -> str:\n    with LOCK:\n        return 'ok'\n",
+                            encoding="utf-8",
+                        )
+                        return {"round": 1, "tests_passed": True, "summary": "add lock guard", "planned_files": ["app.py"]}
+                    return {"passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "PASS"}
+                return _turn()
+
+        _exec_workflow(
+            {
+                "requirement": "更新 `app.py` 的 greet 方法并加上本地线程安全保护",
+                "tier": "M",
+                "profile": "lean",
+                "reviewer_model": "Gemini Helium (High)",
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws_ov,
+            LeanMOverrideAgent,
+        )
+        assert len(m_ov_roles) == 2 and m_ov_roles[1][1] == "Gemini Helium (High)", m_ov_roles
 
 
 def run_workflow_stage3_slim_agents_tests() -> None:
@@ -8917,6 +9089,434 @@ def run_workflow_stage3_slim_agents_tests() -> None:
             assert st_fb["workflow_agent_type"] == "self"
 
 
+def run_workflow_balanced_high_leverage_opts_tests() -> None:
+    """Scenario 29: P0-1 (0-Token markdown_report + inlined manifest + balanced static_audit_collect),
+    P0-2 (approved_oop_files skip + 10-file/35KB dual threshold),
+    P0-3 (balanced Tier M Helium High planner + high-risk Neon Medium escalation + compact plan prompt),
+    P1-4 (fast_unit time.sleep AST gate + test-only R2+ re-review downgrade with prod-fix guard).
+    """
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    tree = ast.parse(wf_src, filename="agy_pdd_workflow.py")
+    ns: dict = {
+        "__builtins__": __builtins__,
+        "re": re,
+        "ast": ast,
+        "json": json,
+        "Path": Path,
+        "dt": __import__("datetime"),
+        "datetime": __import__("datetime").datetime,
+        "timezone": __import__("datetime").timezone,
+    }
+    needed_assigns = {
+        "TEST_PATH_RE",
+        "DOC_PATH_EXTENSIONS",
+        "_DIFF_GIT_HEADER_RE",
+        "_HUNK_NEW_START_RE",
+        "_SENSITIVE_IDENT_RE",
+        "_SAFE_SECRET_SUFFIX_RE",
+        "_REDACT_CALL_RE",
+        "_DEBUG_OUTPUT_FUNC_RE",
+        "_LOG_CALL_ATTRS",
+        "_CROSS_LANG_EMPTY_CATCH_RE",
+        "_ISSUE_AXIS_PREFIX_RE",
+    }
+    needed_funcs = {
+        "_utc_now",
+        "_is_test_path",
+        "_is_fast_unit_test_path",
+        "_is_doc_path",
+        "_is_prod_code_path",
+        "_extract_added_lines_by_file",
+        "_is_sensitive_ident",
+        "_expr_unredacted_secret_hits",
+        "_is_silent_swallow_body",
+        "_catches_broad_exception",
+        "_scan_diff_static_rules",
+        "_format_structured_issues",
+        "_strip_issue_axis_prefix",
+        "_extract_issue_axes",
+        "_normalize_issue_path",
+        "_parse_issue_location",
+        "_extract_issue_tokens",
+        "_can_cross_axis_merge",
+        "_merge_cross_axis_items",
+        "_normalize_issue_desc_no_loc",
+        "_can_same_axis_or_shifted_p2_merge",
+        "_dedup_p2_line_shifted",
+        "_persist_state",
+        "_deterministic_gatekeeper_merge",
+    }
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+            if names & needed_assigns:
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "agy_pdd_workflow.py", "exec"), ns)
+        elif isinstance(node, ast.FunctionDef) and node.name in needed_funcs:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "agy_pdd_workflow.py", "exec"), ns)
+
+    # 29a: P0-1 0-Token Gatekeeper renders axis markdown when markdown_report is omitted/empty
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        _init_temp_git_repo(ws)
+        tid = "20261225-s29-zero-md"
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        st = {"title": "s29", "tier": "M", "profile": "balanced", "blocking_policy": "P0+P1", "artifacts": {}}
+        res = ns["_deterministic_gatekeeper_merge"](
+            ws=ws,
+            tid=tid,
+            round_num=1,
+            max_rounds_val=3,
+            state=st,
+            standards_res={"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "无规范缺陷"},
+            spec_res={"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "全部 AC 达成"},
+            reviewer_label="Gemini Neon (High)",
+            review_mode="single-session-two-turn",
+        )
+        assert res["verdict"] == "APPROVED"
+        rev_md = (tdir / "03-review-r1.md").read_text(encoding="utf-8")
+        assert "无规范缺陷" in rev_md and "全部 AC 达成" in rev_md and "- **结论**: `PASS`" in rev_md, rev_md
+
+    # 29b: P1-4 AST static gate flags time.sleep in fast unit tests but ignores integration tests
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        _init_temp_git_repo(ws)
+        (ws / "tests").mkdir(exist_ok=True)
+        (ws / "tests" / "test_fast_unit.py").write_text("import time\ndef test_ok():\n    time.sleep(0.01)\n", encoding="utf-8")
+        (ws / "tests" / "test_full_integration.py").write_text("import time\ndef test_ok():\n    time.sleep(0.01)\n", encoding="utf-8")
+        fake_bundle = {
+            "full_patch": (
+                "diff --git a/tests/test_fast_unit.py b/tests/test_fast_unit.py\n"
+                "--- /dev/null\n+++ b/tests/test_fast_unit.py\n@@ -0,0 +1,3 @@\n"
+                "+import time\n+def test_ok():\n+    time.sleep(0.01)\n"
+                "diff --git a/tests/test_full_integration.py b/tests/test_full_integration.py\n"
+                "--- /dev/null\n+++ b/tests/test_full_integration.py\n@@ -0,0 +1,3 @@\n"
+                "+import time\n+def test_ok():\n+    time.sleep(0.01)\n"
+            )
+        }
+        static_hits = ns["_scan_diff_static_rules"](ws, fake_bundle)
+        rules = [(it["rule"], it["location"]) for it in static_hits]
+        assert rules == [("fast_unit_wall_clock_sleep", "tests/test_fast_unit.py:3")], rules
+
+    # 29c: P0-3 balanced Tier M planner uses Helium High on normal req, escalates to Neon Medium on high-risk req
+    for req_txt, expected_planner in [
+        ("新增批量转账与 CLI 导出子命令", "Gemini Helium (High)"),
+        ("重构分布式锁与并发状态机校验逻辑", "Gemini Neon (Medium)"),
+    ]:
+        with tempfile.TemporaryDirectory() as ws_tmp:
+            ws = Path(ws_tmp)
+            _init_temp_git_repo(ws)
+            seen_planner: list[tuple[str, str, str]] = []
+
+            class PlannerModelAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = model
+                    self._init_prompt = prompt
+
+                def _exec(self, prompt):
+                    if "Planner" in self.role:
+                        seen_planner.append((self.role, self.model, prompt))
+                        return {
+                            "plan_markdown": "# Plan\n- AC-1: ok",
+                            "planned_files": ["app.py"],
+                            "fast_verify_commands": ["python3 -c 'print(1)'"],
+                            "full_verify_commands": ["python3 -c 'print(1)'"],
+                            "summary": "ok",
+                        }
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                    }
+
+                def __await__(self):
+                    async def _r():
+                        return self._exec(self._init_prompt)
+                    return _r().__await__()
+
+                def __call__(self, prompt, schema=None):
+                    async def _t():
+                        return self._exec(prompt)
+                    return _t()
+
+            _exec_workflow(
+                {"requirement": req_txt, "tier": "M", "profile": "balanced", "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                ws,
+                PlannerModelAgent,
+            )
+            assert len(seen_planner) == 1 and seen_planner[0][1] == expected_planner, (req_txt, seen_planner)
+            assert "规划阶段严禁通读完整测试文件正文" in seen_planner[0][2]
+
+    # 29d: P0-2 (7 prod files ~23KB stays single-session-two-turn; approved_oop_files skips Spec on R3)
+    #      + P1-4 (R3 test-only fix of test-only P1 downgrades to Gemini Helium (High))
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        _init_temp_git_repo(ws)
+        for i in range(7):
+            (ws / f"mod_{i}.py").write_text(f"def f_{i}():\n    return {i}\n", encoding="utf-8")
+        (ws / "extra_oop.py").write_text("EXTRA = 0\n", encoding="utf-8")
+        (ws / "tests").mkdir(exist_ok=True)
+        (ws / "tests" / "test_unit.py").write_text("def test_base():\n    assert True\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "seed 7 mods"], cwd=str(ws), check=True)
+        tid = "20261225-s29-oop-and-testonly"
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: update 7 mods\n", encoding="utf-8")
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ws), capture_output=True, text=True, check=True).stdout.strip()
+        (tdir / "state.json").write_text(json.dumps({
+            "task_id": tid,
+            "title": "s29",
+            "requirement": "update 7 mods",
+            "status": "READY_FOR_IMPL",
+            "round": 1,
+            "max_rounds": 3,
+            "tier": "M",
+            "profile": "balanced",
+            "blocking_policy": "P0+P1",
+            "git_baseline": {"base_head": base_head, "initial_dirty_files": [], "initial_dirty_hashes": {}},
+            "plan_contract": {
+                "planned_files": [f"mod_{i}.py" for i in range(7)] + ["tests/test_unit.py"],
+                "fast_verify_commands": ["python3 -c 'print(1)'"],
+                "full_verify_commands": ["python3 -c 'print(1)'"],
+                "ac_ids": ["AC-1"],
+            },
+            "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            "sessions": {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []},
+            "last_review": None,
+        }), encoding="utf-8")
+
+        work_round = [0]
+        rev_events: list[tuple[str, str]] = []
+        r1_std_prompts: list[str] = []
+
+        class S29LoopAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.model = model
+                self._init_prompt = prompt
+
+            def _exec(self, prompt):
+                if "Work Agent" in self.role:
+                    work_round[0] += 1
+                    r = work_round[0]
+                    if r == 1:
+                        for i in range(7):
+                            (ws / f"mod_{i}.py").write_text(
+                                f"def f_{i}():\n    return {i + 1}\n" + (f"# pad_{i}_{'x'*30}\n" * 80),
+                                encoding="utf-8",
+                            )
+                    elif r == 2:
+                        # Introduce an out-of-plan file + test change
+                        (ws / "extra_oop.py").write_text("EXTRA = 1\n", encoding="utf-8")
+                        (ws / "tests" / "test_unit.py").write_text("def test_base():\n    assert 1 == 1\n", encoding="utf-8")
+                    elif r == 3:
+                        # Pure test-only fix (extra_oop.py untouched!)
+                        (ws / "tests" / "test_unit.py").write_text("def test_base():\n    assert 2 == 2\n", encoding="utf-8")
+                    return {"round": r, "tests_passed": True, "impl_markdown": f"r{r}", "summary": f"r{r}"}
+
+                rev_events.append((self.role, self.model))
+                if "Test-Only" in self.role:
+                    return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "test fix ok"}
+                if "Spec 轴" in prompt:
+                    return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "spec ok"}
+                if "Standards 轴" in prompt and "Scope Lock" not in prompt:
+                    r1_std_prompts.append(prompt)
+                    return {
+                        "axis": "standards",
+                        "passed": False,
+                        "p0_issues": [],
+                        "p1_issues": [{"location": "mod_0.py:1", "title": "fix mod_0", "evidence": "ev", "fix_criteria": "fc"}],
+                        "p2_issues": [],
+                        "summary": "r1 std p1",
+                    }
+                if "Standards 轴" in prompt and "Round 2" in prompt:
+                    # Report a test-only P1 in R2
+                    return {
+                        "axis": "standards",
+                        "passed": False,
+                        "p0_issues": [],
+                        "p1_issues": [{"location": "tests/test_unit.py:2", "title": "improve test assert", "evidence": "ev", "fix_criteria": "fc"}],
+                        "p2_issues": [],
+                        "summary": "r2 test-only p1",
+                    }
+                return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"}
+
+            def __await__(self):
+                async def _r():
+                    return self._exec(self._init_prompt)
+                return _r().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _t():
+                    return self._exec(prompt)
+                return _t()
+
+        _, logs_29 = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            S29LoopAgent,
+        )
+        assert any("mode=single-session-two-turn" in l and "prod_files=7" in l for l in logs_29), logs_29
+        assert any("已内联文件与函数覆盖清单" in p for p in r1_std_prompts), r1_std_prompts
+        assert any("R3 test-only incremental re-review -> Gemini Helium (High)" in l for l in logs_29), logs_29
+        assert any("[Axis Skip R3] Spec axis inherited PASS" in l for l in logs_29), logs_29
+        assert any("Test-Only Standards Recheck" in r and m == "Gemini Helium (High)" for r, m in rev_events), rev_events
+
+
+def run_workflow_tier_l_balanced_opts_tests() -> None:
+    """Scenario 30: Tier L balanced high-leverage optimizations:
+    L-1: balanced Tier L defaults enable_plan_critique=False + embeds 3-point self-check in Planner prompt.
+    L-2: balanced Tier L moderate patch routes to single-session-two-turn (Neon High) instead of unconditional dual-session-parallel.
+    L-3: balanced Tier L <=60-file repo with 0-Token target/cmd hits skips LLM Scouts and injects 0-Token skeleton + plan_max_chars=4500.
+    L-4: use_slim_agents=True disables cross-session upward effort escalation (Plan Critic stays Neon Medium instead of upgrading to Neon High).
+    """
+    # 30a: L-1 + L-2 + L-3 E2E on balanced Tier L small repo with verify command
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        _init_temp_git_repo(ws)
+        (ws / "AGENTS.md").write_text(
+            "# Guide\n- Fast verify: `python3 -c 'print(\"fast\")'`\n- Full verify: `python3 -c 'print(\"full\")'`\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add verify cmds"], cwd=str(ws), check=True)
+
+        seen_roles: list[tuple[str, str]] = []
+        planner_prompts: list[str] = []
+
+        class TierLBalancedOptAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.model = str(model)
+                self._init_prompt = prompt or ""
+
+            def _exec(self, prompt_text: str) -> dict:
+                seen_roles.append((self.role, self.model))
+                if "Planner" in self.role:
+                    planner_prompts.append(prompt_text)
+                    return {
+                        "plan_markdown": "# Plan\n- AC-1: atomic state machine\n",
+                        "recommended_tier": "L",
+                        "planned_files": ["app.py"],
+                        "fast_verify_commands": ["python3 -c 'print(\"fast\")'"],
+                        "full_verify_commands": ["python3 -c 'print(\"full\")'"],
+                        "parallel_groups": [],
+                        "summary": "L plan",
+                    }
+                if "Work Agent" in self.role:
+                    (ws / "app.py").write_text("def greet() -> str:\n    return 'tier-l-ok'\n", encoding="utf-8")
+                    return {"round": 1, "tests_passed": True, "impl_markdown": "done", "summary": "done"}
+                if "Spec 轴" in prompt_text:
+                    return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "spec ok"}
+                return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "std ok"}
+
+            def __await__(self):
+                async def _r():
+                    return self._exec(self._init_prompt)
+                return _r().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _t():
+                    return self._exec(prompt)
+                return _t()
+
+        _, logs_l = _exec_workflow(
+            {
+                "requirement": "重构 app.py 核心状态机并发安全",
+                "tier": "L",
+                "profile": "balanced",
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            TierLBalancedOptAgent,
+        )
+        role_names = [r for r, _ in seen_roles]
+        assert not any("Scout" in r for r in role_names), f"Expected 0-Token preflight to skip Scouts: {seen_roles}"
+        assert not any("Plan Critic" in r for r in role_names), f"Expected balanced Tier L to skip Plan Critic: {seen_roles}"
+        assert any("Planner" in r and m == "Gemini Neon (High)" for r, m in seen_roles), seen_roles
+        assert any("Dual-Axis Reviewer" in r and m == "Gemini Neon (High)" for r, m in seen_roles), seen_roles
+        assert any("[Preflight 0-Token] Tier L skipped LLM Scouts" in l for l in logs_l), logs_l
+        assert any("mode=single-session-two-turn" in l for l in logs_l), logs_l
+        assert len(planner_prompts) == 1
+        assert "Tier L 架构自检红线" in planner_prompts[0]
+        assert "0-Token 静态预检" in planner_prompts[0]
+        tdir_l = next((ws / ".handoff").glob("20*"))
+        st_l = json.loads((tdir_l / "state.json").read_text(encoding="utf-8"))
+        assert st_l["context_policy"]["plan_max_chars"] == 4500, st_l["context_policy"]
+        assert st_l["context_policy"]["enable_plan_critique"] is False
+        assert st_l["context_policy"]["enable_scouts"] is False
+
+    # 30b: L-4 slim agents MUST NOT upgrade Plan Critic (Neon Medium -> Neon High) on warm prefix cache
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        _init_temp_git_repo(ws)
+        critic_seen: list[tuple[str, str, str]] = []
+
+        class SlimCriticNoUpgradeAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.model = str(model)
+                self._init_prompt = prompt or ""
+
+            def _exec(self, prompt_text: str) -> dict:
+                if "Scout" in self.role:
+                    return {"focus": self.role, "relevant_files": ["app.py"], "key_symbols": ["greet"], "test_commands": ["python3 -c 'print(1)'"], "brief_markdown": "ok"}
+                if "Planner" in self.role:
+                    return {
+                        "plan_markdown": "# Plan\n- AC-1: ok\n",
+                        "recommended_tier": "L",
+                        "planned_files": ["app.py"],
+                        "fast_verify_commands": ["python3 -c 'print(1)'"],
+                        "full_verify_commands": ["python3 -c 'print(1)'"],
+                        "parallel_groups": [],
+                        "summary": "plan",
+                    }
+                if "Plan Critic" in self.role:
+                    critic_seen.append((self.role, self.model, prompt_text))
+                    return {"approved": True, "critical_gaps": [], "addendum_markdown": ""}
+                if "Work Agent" in self.role:
+                    (ws / "app.py").write_text("def greet() -> str:\n    return 'slim-l'\n", encoding="utf-8")
+                    return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                if "Spec 轴" in prompt_text:
+                    return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"}
+                return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"}
+
+            def __await__(self):
+                async def _r():
+                    return self._exec(self._init_prompt)
+                return _r().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _t():
+                    return self._exec(prompt)
+                return _t()
+
+        _, logs_sc = _exec_workflow(
+            {
+                "requirement": "核心安全鉴权架构重构",
+                "tier": "L",
+                "profile": "balanced",
+                "use_slim_agents": True,
+                "enable_plan_critique": True,
+                "run_local_gate": False,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            SlimCriticNoUpgradeAgent,
+        )
+        assert len(critic_seen) == 1 and critic_seen[0][1] == "Gemini Neon (Medium)", critic_seen
+        assert "<= 1,500" in critic_seen[0][2], critic_seen[0][2]
+        assert not any("[Prefix Cache Reuse] Phase 1b Plan Critic" in l for l in logs_sc), logs_sc
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -9006,6 +9606,12 @@ def main() -> None:
 
     run_workflow_stage3_slim_agents_tests()
     print("28. Workflow E2E (Stage 3 slim agents: explicit/profile_default/state_inherited routing, Workspace root + extra_constraints injection & 0-Token fallback_self): PASS")
+
+    run_workflow_balanced_high_leverage_opts_tests()
+    print("29. Workflow E2E (P0-1 0-Token review report & manifest, P0-2 approved_oop_files & 10-file/35KB dual threshold, P0-3 Tier M Helium planner + high-risk Neon escalation, P1-4 fast_unit time.sleep AST gate & test-only R2+ re-review): PASS")
+
+    run_workflow_tier_l_balanced_opts_tests()
+    print("30. Workflow E2E (Tier L balanced opts: 0-Token preflight skip Scouts, Plan Critic off+self-check, single-session-two-turn moderate review & slim no-upgrade prefix guard): PASS")
 
 
 if __name__ == "__main__":

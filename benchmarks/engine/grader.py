@@ -180,6 +180,7 @@ class DefectRecallResult:
     llm_matched_ids: list[str] = field(default_factory=list)
     llm_p0_recall: float | None = None
     llm_p1_recall: float | None = None
+    severity_escalated_ids: list[str] = field(default_factory=list)
     gate_issues: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1398,6 +1399,23 @@ def _collect_review_findings(task_dir: Path | None) -> list[dict[str, Any]]:
     return findings
 
 
+def _severity_matches_defect(find_sev: str, def_sev: str) -> bool:
+    """Return True if a finding severity satisfies a manifest defect severity.
+
+    - P0 defect: requires P0 (downgrading P0 to P1/P2 is a miss).
+    - P1 defect: accepts P1 or stricter P0 (escalating a blocking P1 to blocking P0
+      must count as a valid blocking recall hit rather than a miss + false positive;
+      downgrading to non-blocking P2 remains a miss).
+    - P2 defect: requires P2 (over-flagging a non-blocking style nit as blocking P0/P1
+      remains a blocking false positive).
+    """
+    if not find_sev or not def_sev:
+        return True
+    if find_sev == def_sev:
+        return True
+    return def_sev == "P1" and find_sev == "P0"
+
+
 def _finding_matches_defect(
     finding: dict[str, Any],
     defect: dict[str, Any],
@@ -1407,7 +1425,7 @@ def _finding_matches_defect(
 ) -> bool:
     def_sev = str(defect.get("severity", "")).upper()
     find_sev = str(finding.get("severity") or "").upper()
-    if find_sev and def_sev and find_sev != def_sev:
+    if not _severity_matches_defect(find_sev, def_sev):
         return False
 
     def_file = str(defect.get("file", "")).lstrip("./").replace("\\", "/")
@@ -1471,6 +1489,7 @@ def evaluate_defect_recall(
     matched_ids: list[str] = []
     static_ast_matched_ids: list[str] = []
     llm_matched_ids: list[str] = []
+    severity_escalated_ids: list[str] = []
     matched_finding_indices: set[int] = set()
     matched_blocking_finding_indices: set[int] = set()
     by_sev_total: dict[str, int] = {"P0": 0, "P1": 0, "P2": 0}
@@ -1488,6 +1507,8 @@ def evaluate_defect_recall(
         by_sev_total[sev] += 1
 
         matched = False
+        matched_exact_sev = False
+        matched_escalated_sev = False
         matched_by_static = False
         matched_by_llm = False
         for idx, finding in enumerate(findings):
@@ -1499,8 +1520,13 @@ def evaluate_defect_recall(
             ):
                 matched = True
                 matched_finding_indices.add(idx)
+                find_sev = str(finding.get("severity") or "").upper()
                 if sev in ("P0", "P1"):
                     matched_blocking_finding_indices.add(idx)
+                if find_sev == sev:
+                    matched_exact_sev = True
+                elif sev == "P1" and find_sev == "P0":
+                    matched_escalated_sev = True
                 sources = finding.get("sources") or ["llm"]
                 if "static_ast" in sources:
                     matched_by_static = True
@@ -1508,6 +1534,8 @@ def evaluate_defect_recall(
                     matched_by_llm = True
         if matched:
             matched_ids.append(defect_id)
+            if matched_escalated_sev and not matched_exact_sev:
+                severity_escalated_ids.append(defect_id)
         else:
             by_sev_missed[sev].append(defect_id)
         if matched_by_static:
@@ -1593,6 +1621,7 @@ def evaluate_defect_recall(
         llm_matched_ids=llm_matched_ids,
         llm_p0_recall=llm_p0_recall,
         llm_p1_recall=llm_p1_recall,
+        severity_escalated_ids=severity_escalated_ids,
         gate_issues=gate_issues,
     )
 

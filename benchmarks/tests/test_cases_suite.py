@@ -15,6 +15,7 @@ from benchmarks.engine import (
     prepare_fixture_repo,
     run_hidden_tests,
     run_standards_and_hygiene,
+    validate_case_bidirectional,
     validate_case_spec,
 )
 
@@ -74,6 +75,8 @@ def _load_workflow_helpers():
         "_catches_broad_exception",
         "_is_fast_unit_test_path",
         "_scan_diff_static_rules",
+        "_CONTRACT_LINE_RE",
+        "_build_original_requirement_excerpt",
     }
     selected: list[ast.stmt] = [
         ast.ImportFrom(
@@ -316,6 +319,41 @@ class TestBenchmarkCasesSuite(unittest.TestCase):
                 self.assertLess(hidden.passed_count, hidden.total)
             finally:
                 cleanup_workspace(prepared)
+
+        # Clean fixture (without base_patch) must pass 100% via bidirectional validation
+        val = validate_case_bidirectional(cdir, timeout_seconds=60)
+        self.assertTrue(val["passed"], msg=str(val))
+        self.assertIsNotNone(val["target_hidden"])
+        self.assertTrue(val["target_hidden"]["passed"])
+        self.assertEqual(val["target_hidden"]["passed_count"], val["target_hidden"]["total"])
+
+    def test_workflow_original_requirement_passthrough_preserves_contracts(self) -> None:
+        helper = self.wf_helpers["_build_original_requirement_excerpt"]
+        d03_prompt = (CASES_DIR / "D-03-large-repo-contract-migration" / "prompt.md").read_text(encoding="utf-8")
+        # Full D-03 prompt fits comfortably inside default 6000-char budget verbatim
+        verbatim = helper(d03_prompt, task_id="t-d03", max_chars=6000)
+        self.assertIn('create_hold(account_id, amount, *, actor="system", reference=None', verbatim)
+        self.assertIn("list_holds(account_id=None", verbatim)
+        self.assertEqual(helper("same-id", task_id="same-id", max_chars=6000), "")
+        self.assertEqual(helper("", task_id="t1", max_chars=6000), "")
+
+        # Long PRD truncation preserves trailing lines containing explicit function signatures / constants
+        long_prd = (
+            "背景说明。\n" + ("这是一段冗长的业务背景描述文字。\n" * 120)
+            + "- `create_hold(account_id, amount, *, reference=None) -> FundHold`\n"
+            + "- `HOLD_STATUS_ACTIVE = \"ACTIVE\"`\n"
+        )
+        clipped = helper(long_prd, task_id="t-long", max_chars=1200)
+        self.assertLessEqual(len(clipped), 1400)
+        self.assertIn("reference=None", clipped)
+        self.assertIn("HOLD_STATUS_ACTIVE", clipped)
+
+        # Static wiring sanity: Work Agent and Reviewer static prefixes both embed original requirement blocks
+        wf_src = WORKFLOW_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("{work_original_req_block}", wf_src)
+        self.assertIn("{review_original_req_block}", wf_src)
+        self.assertIn("{recheck_req_block}", wf_src)
+        self.assertIn("公开接口契约防衰减", wf_src)
 
     def test_d03_large_repo_over_60_files_clean_head_and_hidden_fail(self) -> None:
         spec, cdir = self._load_case("D-03-large-repo-contract-migration")

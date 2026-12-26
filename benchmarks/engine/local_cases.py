@@ -241,7 +241,10 @@ def validate_case_bidirectional(
         finally:
             cleanup_workspace(prepared_base)
 
-        # 2. Target commit (when external + target_commit + verify_target) MUST PASS
+        # 2. Target / clean reference state MUST PASS:
+        #    - External repo cases: when verify_target=True and target_commit is configured.
+        #    - Fixture repo cases with base_patch (bug-injection cases like D-02): unmodified fixture
+        #      (with preset_overlay_dir if any, without base_patch) is the canonical reference state.
         if verify_target and is_external and repo_src.get("target_commit"):
             prepared_target = prepare_external_repo(
                 repo_src["repo_path"],
@@ -283,6 +286,48 @@ def validate_case_bidirectional(
                     )
             finally:
                 cleanup_workspace(prepared_target)
+        elif (not is_external) and spec.base_patch:
+            clean_spec_data = spec.to_dict()
+            clean_spec_data["base_patch"] = None
+            clean_spec = validate_case_spec(clean_spec_data)
+            prepared_clean = prepare_fixture_repo(
+                case_spec=clean_spec,
+                case_dir=cdir,
+                temp_parent=Path(tmp),
+            )
+            try:
+                clean_res = _run_case_hidden(
+                    prepared_clean.workspace_dir, clean_spec, cdir, timeout_seconds
+                )
+                target_summary = {
+                    "passed": clean_res.passed,
+                    "total": clean_res.total,
+                    "passed_count": clean_res.passed_count,
+                    "failed_count": clean_res.failed_count,
+                    "error_count": clean_res.error_count,
+                    "return_code": clean_res.return_code,
+                    "duration_seconds": clean_res.duration_seconds,
+                }
+                if not clean_res.passed:
+                    first_fail = (
+                        clean_res.failures[0]["message"][:240]
+                        if clean_res.failures
+                        else clean_res.raw_stderr[-240:]
+                    )
+                    issues.append(
+                        f"clean fixture (without base_patch) FAILED hidden verification "
+                        f"({clean_res.passed_count}/{clean_res.total}, rc={clean_res.return_code}): {first_fail}"
+                    )
+                std_res = run_standards_and_hygiene(
+                    prepared_clean.workspace_dir, clean_spec, cdir, timeout_seconds=timeout_seconds
+                )
+                target_standards_passed = std_res.passed
+                if not std_res.passed:
+                    issues.append(
+                        f"clean fixture (without base_patch) FAILED standards/hygiene: {std_res.violations[:2]}"
+                    )
+            finally:
+                cleanup_workspace(prepared_clean)
 
     return {
         "case_id": spec.case_id,

@@ -4659,6 +4659,59 @@ def _format_local_gate_summary(gate_res: dict) -> str:
     return "\n".join(lines)
 
 
+_CONTRACT_LINE_RE = re.compile(
+    r"`[^`]+`|\b(?:def|class|interface|type|func)\s+\w+|->|\w+\s*\([^)]*=|\bAC-\d+\b|\b[A-Z]{2,}_[A-Z0-9_]+\b|Error\b|Exception\b"
+)
+
+
+def _build_original_requirement_excerpt(
+    requirement: str,
+    *,
+    task_id: str = "",
+    max_chars: int = 6000,
+) -> str:
+    """Build a bounded excerpt of the original user requirement for downstream Work/Spec agents.
+
+    Prevents Planner compression ('telephone game') from silently dropping explicit API signatures,
+    parameter names (positional vs keyword), return types, constants, or domain invariants.
+    """
+    raw = str(requirement or "").strip()
+    if not raw or max_chars <= 0:
+        return ""
+    if task_id and raw == str(task_id).strip():
+        return ""
+    if len(raw) <= max_chars:
+        return raw
+
+    head_budget = max(400, int(max_chars * 0.65))
+    head = raw[:head_budget]
+    last_nl = head.rfind("\n")
+    if last_nl > head_budget // 2:
+        head = head[:last_nl]
+    tail = raw[len(head):]
+    contract_lines: list[str] = []
+    seen_lines: set[str] = set()
+    used_tail = 0
+    tail_budget = max(200, max_chars - len(head) - 180)
+    for ln in tail.splitlines():
+        s = ln.strip()
+        if not s or not _CONTRACT_LINE_RE.search(s):
+            continue
+        if s in seen_lines:
+            continue
+        if used_tail + len(s) + 1 > tail_budget:
+            break
+        seen_lines.add(s)
+        contract_lines.append(s)
+        used_tail += len(s) + 1
+    if contract_lines:
+        return (
+            f"{head}\n\n... [原始需求较长，后文已折叠并保留关键接口/签名/契约行] ...\n"
+            + "\n".join(contract_lines)
+        )
+    return head + "\n... [原始需求较长已截断，请结合上方规划文档核验]"
+
+
 def _build_compact_plan_summary(plan_text: str, plan_path_str: str, max_chars: int = 3500) -> str:
     """Compact long plan markdown to numbered AC lines + file path to avoid downstream token amplification."""
     if len(plan_text) <= max_chars:
@@ -6428,6 +6481,17 @@ plan_max_chars = int(
 )
 collect_p2 = bool(args.get("collect_p2", not is_lean_profile))
 inline_plan_mode = str(args.get("inline_plan_mode") or ("auto" if is_lean_profile else "off")).strip().lower()
+requirement_passthrough_max_chars = int(args.get("requirement_passthrough_max_chars", 6000))
+original_req_excerpt = _build_original_requirement_excerpt(
+    requirement,
+    task_id=task_id,
+    max_chars=requirement_passthrough_max_chars,
+)
+compact_req_excerpt = _build_original_requirement_excerpt(
+    requirement,
+    task_id=task_id,
+    max_chars=min(2500, requirement_passthrough_max_chars),
+)
 if inline_plan_mode not in ("auto", "force", "off"):
     raise ValueError(f"Invalid inline_plan_mode={inline_plan_mode!r}; expected 'auto', 'force', or 'off'.")
 lean_review_policy = str(args.get("lean_review_policy") or ("auto" if is_lean_profile else "full")).strip().lower()
@@ -7580,6 +7644,7 @@ try:
    - 只读命令探查（`rg` / `find` / `pytest --collect-only` 等）**必须加路径过滤或输出截断（如 `| head -n 40`）**，严禁把万字节列表灌入上下文；
    - 目标在 **`<= 3–4` 轮只读探查内**完成规划；若需求已附带明确目标模块/文件/行号的审计或交接文档，仅聚焦目标文件与直接调用方，**严禁漫游无关部署脚本或外围模块**。
 2. `plan_markdown` 必须保持紧凑精炼（**{plan_budget_note}**；聚焦契约、文件清单、关键符号/行号锚点与编号 `AC-*`，**禁止预写大段完整实现代码或大段复抄输入交接文档原文**），内容包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`；对每个既有目标文件与待改测试文件须提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
+   - **公开接口契约防衰减（硬约束）**：若用户需求中显式给出了公开函数/方法签名、参数名（含关键字参数如 `reference=None`、位置参数顺序）、返回值类型、常量名或错误码，必须在 `plan_markdown` 中逐字完整保留，**严禁用 `(...)` 缩写省略或擅自改名**。
    - **迁移/重命名/替换类防漏**：若需求涉及路径、环境变量、常量或配置迁移/重命名/替换，**必须全仓检索所有调用方、测试与白名单配置并纳入文件清单与 `target_ranges`**。
 3. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）；同步填写可选字段 `target_ranges`（形如 `["path/to/file.py:100-180", ...]`），尽量覆盖全部待改核心函数/配置区间，供引擎在 Work R1 0-Token 预注入目标锚点源码摘录；若改动需调用未修改模块的关键原语（如审计记录、幂等、配额、存储锁/原子提交），可将其只读契约区间填入可选字段 `callee_ranges`（上限 6 条）供只读预注入。
 4. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证及 Phase 3.5 快速前置门禁）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令；**严禁在 Python `unittest -k` 中混用 pytest 布尔表达式如 `not`/`and`/`or`**（应显式指定模块/文件路径或改用 `pytest`）；**禁止在规划阶段执行耗时全量基线测试套件**，仅允许带输出上限的 `--collect-only`、单用例或语法检查（如 `py_compile`）做一次快速可执行性核验；若发现开发机环境依赖导致的既有失败用例或已知破损基线目录，**禁止将其保留在 `full_verify_commands` 中**，应输出当前环境可稳定通过的确定性测试命令或明确区分环境依赖项）。
@@ -7629,17 +7694,23 @@ try:
                     critic_exec_model = critic_chosen
                     _record_warm_prefix_reuse("plan_critic", "Phase 1b Plan Critic", critic_info)
             phase(f"1b. Pre-Impl Plan Critique ({critic_exec_model})")
+            critic_req_block = (
+                f"\n\n## 原始用户需求（核对规划是否遗漏显式签名、参数名、返回类型或硬性约束）\n{original_req_excerpt}"
+                if original_req_excerpt
+                else ""
+            )
             critique_prompt = f"""{_cold_context_header()}## 仓库规范基线（已内联核心规范摘要，禁止重复通读已内联文件）
-{standards_excerpt}
+{standards_excerpt}{critic_req_block}
 
 ## 待审技术规划（Plan Handoff）
 {plan_markdown}
 
 ---
 你是独立视角的轻量架构挑刺审查员（严禁改代码，单轮快速审查）。请重点检查该方案是否存在：
-1. 遗漏的调用方、破坏性兼容变更或边界条件漏洞；
-2. 并发竞态、数据一致性或安全隐患；
-3. 不可执行的验收标准或遗漏的关键测试覆盖。
+1. 规划遗漏或缩写省略了原始用户需求中显式指定的公开方法签名、参数名、返回类型、常量名或硬性不变量；
+2. 遗漏的调用方、破坏性兼容变更或边界条件漏洞；
+3. 并发竞态、数据一致性或安全隐患；
+4. 不可执行的验收标准或遗漏的关键测试覆盖。
 约束：仅在确有关键疑点时执行 `<= 2` 轮有界并行 `read_file`（**严禁通读全仓或大单测正文**）；仅报告真正会引发返工的 `critical_gaps`（无关键漏洞则 `approved=true`），`addendum_markdown` 严格控制在 `<= 1,500` 字符内。"""
             t_crit = time.monotonic()
             one_shot_counters["calls"] += 1
@@ -7747,13 +7818,23 @@ try:
 
     if not closeout_only:
         parallel_notes = ""
+        work_original_req_block = (
+            f"\n\n## 原始用户需求（接口签名、参数名、返回类型与硬性约束权威真相源；如与下方规划摘要存在缩写或遗漏，必须严格以原始需求为准）\n{original_req_excerpt}"
+            if (original_req_excerpt and not inline_plan_used)
+            else ""
+        )
+        work_cold_req_block = (
+            f"\n\n## 原始用户需求摘要（接口签名与硬性约束权威真相源）\n{compact_req_excerpt}"
+            if (compact_req_excerpt and (not inline_plan_used or len(static_plan_text) > 4000))
+            else ""
+        )
         if not skip_impl and not p2_fix_mode and tier == "L" and len(parallel_groups) >= 2:
             par_exec_model = models["implementer"]
             phase(f"2a. Disjoint Sub-Module Parallel Implementation ({par_exec_model} x{len(parallel_groups)})")
 
             def _build_group_prompt(grp: dict) -> str:
                 return f"""{_cold_context_header()}## 仓库既有规范基线（静态前缀；已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
-{work_standards_excerpt}
+{work_standards_excerpt}{work_original_req_block}
 
 ## 完整技术规划（Plan Handoff）
 {static_plan_text}
@@ -7802,7 +7883,7 @@ try:
         work_build_env_block = f"\n\n## 构建与测试环境基线（Phase 0 自动探测）\n{build_env_hint}" if build_env_hint else ""
         work_hdr = _cold_context_header()
         work_static_prefix = f"""{work_hdr}## 仓库既有编码与工程规范（静态基线，编码必须严格遵循；已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
-{work_standards_excerpt}{work_build_env_block}
+{work_standards_excerpt}{work_build_env_block}{work_original_req_block}
 
 ## 技术规划文档（`{plan_path}`）
 {static_plan_text}"""
@@ -7812,7 +7893,7 @@ try:
             else static_plan_text
         )
         work_cold_fix_static_prefix = f"""{work_hdr}## 仓库既有编码与工程规范（静态基线，编码必须严格遵循；已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
-{work_standards_excerpt}{work_build_env_block}
+{work_standards_excerpt}{work_build_env_block}{work_cold_req_block}
 
 ## 技术规划摘要（`{plan_path}`）
 {compact_work_plan_text}"""
@@ -7989,7 +8070,7 @@ try:
 
 ---
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：{inline_plan_guidance}
-1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读）{r1_preinject_guard}，**调用 `edit_file` 时 `Target` 必须包含足够唯一的周边上下文（如所属类/函数签名）确保仅命中 1 处，禁止用高频短行做 `Target`**，**禁止随意扩大改动范围**。
+1. 严格按上述规划、原始用户需求与仓库规范实施代码改动并补充/更新必要测试（若「原始用户需求」中显式给出了公开函数签名、参数名含关键字/位置参数形式、返回类型或常量名，必须逐字严格对齐，严禁以规划摘要中的缩写替代），探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读）{r1_preinject_guard}，**调用 `edit_file` 时 `Target` 必须包含足够唯一的周边上下文（如所属类/函数签名）确保仅命中 1 处，禁止用高频短行做 `Target`**，**禁止随意扩大改动范围**。
 2. {verify_instruction_r1}（若实测发现规划的 `full_verify_commands` 自身存在语法或环境缺陷，可在返回 JSON 的可选字段 `updated_full_verify_commands` 中回传已实测通过的替代命令列表，引擎将在 Phase 3.5 前核验黑名单与语法后采纳；**严禁回传已知失败命令**。）
 3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（{'`round=1`、`tests_passed`、`summary` ≤120 字，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else '`round=1`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。{work_contract_self_check}"""
@@ -8610,8 +8691,13 @@ try:
         ]
         stat_block = "\n".join(stat_parts) if stat_parts else (bundle.get("status") or "(clean)")
 
+        recheck_req_block = (
+            f"\n\n## [Layer 1 · Static] 原始用户需求摘要（Spec 权威真相源）\n{compact_req_excerpt}"
+            if (compact_req_excerpt and not p2_fix_mode)
+            else ""
+        )
         return f"""{_cold_context_header()}## [Layer 1 · Static] 仓库编码规范与工程基线（紧凑摘要；完整文件按需有界 `read_file`）
-{compact_standards_excerpt}
+{compact_standards_excerpt}{recheck_req_block}
 
 ## [Layer 1 · Static] 精简规划 / AC 摘要（`{plan_path}`）
 {plan_summary}
@@ -8675,10 +8761,11 @@ try:
 ### 评审任务指令（Spec 轴 · 需求与规划规格对齐）
 你是独立视角的 **Spec 轴代码审查员**（严禁修改业务代码，**绝不被 Standards 轴结论掩盖或干扰**），负责第 {round_num} 轮评审：
 {oop_line}{turn2_reuse_note}
-1. 逐条对照上方 `01-plan-handoff.md` 与全部 `AC-*` 验收标准及实际代码改动（必要时有界读取核验关键函数行为），核查：
-   (a) 缺失或仅部分实现的规划需求 / AC；
-   (b) 未经规划要求的范围蔓延（scope creep）；
-   (c) 表面实现但行为逻辑、边界条件或接口契约与规划不符的缺陷。
+1. 逐条对照上方「原始用户需求」（如已提供）、`01-plan-handoff.md` 与全部 `AC-*` 验收标准及实际代码改动（必要时有界读取核验关键函数行为），核查：
+   (a) 缺失或仅部分实现的原始需求 / 规划 / AC；
+   (b) 公开方法签名、参数名（含位置/关键字参数）、返回类型、常量名或错误码与原始用户需求不符（严禁因规划摘要缩写而放行签名偏差）；
+   (c) 未经规划要求的范围蔓延（scope creep）；
+   (d) 表面实现但行为逻辑、边界条件或接口契约与需求/规划不符的缺陷。
 {_reviewer_noise_guard}
 2. **证据门槛与返回格式（强制）**：每条 `p0_issues` / `p1_issues` 必须引用对应 `AC-*`/规划条目并提供 `location`、`title`、`evidence`、`fix_criteria` 4 字段对象（或完整含证据字符串）；{_p2_string_format_note} 说明微调类归入 `p2_issues`。
 3. 返回 JSON（`axis="spec"`）；`markdown_report` 留空 `""`（由 0-Token Gatekeeper 渲染），全部 AC 达成时 `summary` 1 句话收口，缺失或偏离项直接写入 `p0_issues`/`p1_issues`。"""
@@ -8747,7 +8834,7 @@ try:
 要求：
 1. **Standards 轴（写入 `standards`，`axis="standards"`）**：重点排查违反仓库文档规范、逻辑 Bug、安全漏洞、数据损坏、并发竞态、破坏性接口变更及下述启发式基线（跳过已由 linter/formatter 强制检查的纯格式项）：
 {STANDARDS_SMELL_BASELINE}
-2. **Spec 轴（写入 `spec`，`axis="spec"`）**：对照上方 `Plan Handoff` 中的 `AC-*` 与需求范围，逐项核验完成度、越界改动与遗漏测试。
+2. **Spec 轴（写入 `spec`，`axis="spec"`）**：同时对照上方「原始用户需求」（如已提供）与 `Plan Handoff` 中的 `AC-*`，逐项核验完成度、公开方法签名/参数名/返回类型对齐（严禁因规划缩写漏审签名偏差）、越界改动与遗漏测试。
 3. **证据门槛与返回格式约束**：两轴各自的 {_p01_object_format_note}
 {_reviewer_noise_guard}
 4. 返回 JSON（顶层必填 `standards` 与 `spec` 两个独立对象，分别设 `axis="standards"` 与 `axis="spec"`）。"""
@@ -8854,7 +8941,7 @@ try:
 你是独立上下文的高信噪比代码评审员（严禁改代码）。请单回合内合并核验 **工程规范/正确性（Standards）** 与 **需求/AC 对齐（Spec）**，仅拦截真正会导致故障、安全/并发竞态、严重违反仓库硬规范或 AC 缺失/越界的 **P0/P1 阻断项**：
 {oop_line}{static_block}
 要求：
-1. **重点猎杀**：逻辑 Bug、并发竞态/锁序死锁/TOCTOU、安全漏洞/密钥泄露、错误处理静默吞异常、破坏性兼容变更、核心 AC 缺失或偏离、越界污染无关文件。
+1. **重点猎杀**：逻辑 Bug、并发竞态/锁序死锁/TOCTOU、安全漏洞/密钥泄露、错误处理静默吞异常、破坏性兼容变更、公开方法签名/参数名/返回类型与原始用户需求偏差、核心 AC 缺失或偏离、越界污染无关文件。
 2. **证据门槛**：每条 `p0_issues` / `p1_issues` 必须提供精确 `location`（`file:line`）、`title`、`evidence` 与 `fix_criteria`。
 3. {_reviewer_noise_guard}
 {p2_rule}
@@ -8906,8 +8993,13 @@ try:
 
         # Frozen Static Shared Prefix (Layer 1 + Layer 2)
         rev_hdr = _cold_context_header()
+        review_original_req_block = (
+            f"\n\n## [Layer 1 · Static] 原始用户需求（Spec 权威真相源；严禁因规划摘要缩写而漏审用户显式指定的公开签名、参数名、返回类型或硬性约束）\n{original_req_excerpt}"
+            if (original_req_excerpt and not inline_plan_used and not p2_fix_mode)
+            else ""
+        )
         shared_static_prefix = f"""{rev_hdr}## [Layer 1 · Static] 仓库编码规范与工程基线（已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
-{standards_excerpt}
+{standards_excerpt}{review_original_req_block}
 
 ## [Layer 1 · Static] 技术规划文档（`{plan_path}`）
 {static_plan_text}
@@ -8920,7 +9012,7 @@ try:
 {diff_block}"""
         # Spec axis prefix keeps the exact Layer 1 heading structure for byte parity when standards fit compact budget.
         spec_static_prefix = f"""{rev_hdr}## [Layer 1 · Static] 仓库编码规范与工程基线（已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
-{compact_standards_excerpt}
+{compact_standards_excerpt}{review_original_req_block}
 
 ## [Layer 1 · Static] 技术规划文档（`{plan_path}`）
 {static_plan_text}

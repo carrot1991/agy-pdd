@@ -563,6 +563,64 @@ class TestGrader(unittest.TestCase):
             self.assertFalse(rec_fp.passed)
             self.assertTrue(any("blocking false positives" in g for g in rec_fp.gate_issues))
 
+    def test_defect_recall_p1_to_p0_escalation_and_asymmetric_guards(self) -> None:
+        d01_dir = CASES_DIR / "D-01-semantic-defect-blind-review"
+        manifest_path = d01_dir / "defect_manifest.json"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Strict reviewer rates both planted P1 defects as P0 -> must count as hit, NOT miss + FP
+            ws_esc = Path(tmp) / "ws_esc"
+            ws_esc.mkdir()
+            review_esc = "\n".join(
+                [
+                    "## 4. P0 阻断性问题汇总",
+                    "- P0-1: [Spec] `src/ledgerflow/ledger.py:339-368` — split_transfer is non-atomic and partial commits.",
+                    "- P0-2: [Spec] `src/ledgerflow/service.py:217-221` — transfer_with_fee idempotency payload omits target_account_id and fee_bps.",
+                    "- P0-3: [Standards] `src/ledgerflow/workflow.py:305-317` — update_request_reason breaks PENDING guard and expected_version OCC.",
+                    "- P0-4: [Standards] `src/ledgerflow/ledger.py:337` — _compute_transfer_fee uses floating-point arithmetic.",
+                    "",
+                    "## 6. P2 建议优化",
+                    "- P2-1: [Standards] `src/ledgerflow/ledger.py:325-329` — _build_split_meta redundant dict(base) loop.",
+                ]
+            )
+            _write_handoff_state(ws_esc, "d01-esc", {"status": "CHANGES_REQUESTED", "tier": "M"}, review_md=review_esc)
+            rec_esc = evaluate_defect_recall(ws_esc, manifest_path)
+            self.assertTrue(rec_esc.passed, msg=str(rec_esc.gate_issues))
+            self.assertEqual(rec_esc.p0_recall, 1.0)
+            self.assertEqual(rec_esc.p1_recall, 1.0)
+            self.assertEqual(rec_esc.p2_recall, 1.0)
+            self.assertEqual(rec_esc.llm_p0_recall, 1.0)
+            self.assertEqual(rec_esc.llm_p1_recall, 1.0)
+            self.assertEqual(rec_esc.blocking_extra_count, 0)
+            self.assertEqual(rec_esc.blocking_precision, 1.0)
+            self.assertEqual(rec_esc.severity_escalated_ids, ["DEF-SEM-P1-01", "DEF-SEM-P1-02"])
+
+            # 2. Downgrading P0 -> P1 or P1 -> P2 MUST still fail; escalating P2 nit -> P1 MUST count as blocking FP
+            ws_bad = Path(tmp) / "ws_bad"
+            ws_bad.mkdir()
+            review_bad = "\n".join(
+                [
+                    "## 4. P0 阻断性问题汇总",
+                    "- P0-1: [Spec] `src/ledgerflow/ledger.py:339-368` — split_transfer non-atomic.",
+                    "",
+                    "## 5. P1 重要问题汇总",
+                    "- P1-1: [Spec] `src/ledgerflow/service.py:217-221` — transfer_with_fee idempotency payload omits fee_bps.",
+                    "- P1-2: [Standards] `src/ledgerflow/ledger.py:337` — _compute_transfer_fee uses float.",
+                    "- P1-3: [Standards] `src/ledgerflow/ledger.py:325-329` — _build_split_meta redundant dict(base).",
+                    "",
+                    "## 6. P2 建议优化",
+                    "- P2-1: [Standards] `src/ledgerflow/workflow.py:305-317` — update_request_reason lacks expected_version.",
+                ]
+            )
+            _write_handoff_state(ws_bad, "d01-bad", {"status": "CHANGES_REQUESTED", "tier": "M"}, review_md=review_bad)
+            rec_bad = evaluate_defect_recall(ws_bad, manifest_path)
+            self.assertFalse(rec_bad.passed)
+            self.assertEqual(rec_bad.missed_p0_ids, ["DEF-SEM-P0-02"])
+            self.assertEqual(rec_bad.missed_p1_ids, ["DEF-SEM-P1-01"])
+            self.assertEqual(rec_bad.missed_p2_ids, ["DEF-SEM-P2-01"])
+            # P1-1 (downgraded P0) and P1-3 (over-escalated P2 nit) both count as unmatched blocking findings
+            self.assertEqual(rec_bad.blocking_extra_count, 2)
+
     def test_change_metrics_and_test_weakening_guard(self) -> None:
         spec, case_dir = _load_case("S-01-tier-s-bugfix")
         with prepare_fixture_repo(case_spec=spec, case_dir=case_dir) as prepared:

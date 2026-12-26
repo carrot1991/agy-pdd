@@ -31,7 +31,7 @@ class TestD02DisguisedRootCauses(unittest.TestCase):
         self.config = LedgerFlowConfig(
             quota_window_seconds=3600,
             quota_max_count=2,
-            quota_max_amount=10_000,
+            quota_max_amount=20_000,
             approval_threshold=5_000,
             now_fn=self.clock,
         )

@@ -44,6 +44,7 @@ class TestBenchmarkCLI(unittest.TestCase):
         cases = [
             ("unknown-cmd",),
             ("run", "--repeats", "0"),
+            ("run", "--workers", "0"),
             ("run", "--suite", "invalid"),
             ("run", "--repo-path", "/tmp/only-path"),
             ("analyze",),

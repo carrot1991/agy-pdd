@@ -5,7 +5,7 @@
   <p>缓存优先、分级路由（S/M/L）、0-Token 本地门禁、独立双轴 Code Review、极省自动收尾与 P2 顺手修复闭环</p>
   <!-- plugin-badges:start -->
   <p>
-    <a href="https://github.com/carrot1991/agy-pdd/-/releases"><img src="https://img.shields.io/badge/Release-v2.2.1-2563eb" height="20" alt="Release v2.2.1" /></a>
+    <a href="https://github.com/carrot1991/agy-pdd/-/releases"><img src="https://img.shields.io/badge/Release-v2.2.2-2563eb" height="20" alt="Release v2.2.2" /></a>
     <a href="https://github.com/carrot1991/agy-pdd/-/tags"><img src="https://img.shields.io/badge/Tags-SemVer-0ea5e9" height="20" alt="Tags SemVer" /></a>
     <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Changelog-Keep%20a%20Changelog-16a34a" height="20" alt="Changelog" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
@@ -115,7 +115,7 @@
 | 主编排技能 | `skills/agy-pdd/SKILL.md` | `/agy-pdd` 全自动闭环入口与防重复调研路由指引 |
 | 分阶段技能 | `skills/{plan,impl,review}-handoff/SKILL.md` | `/plan-handoff`、`/impl-handoff`、`/review-handoff` 独立阶段入口 |
 | 自定义 Agent | `agents/code-implementer.md`、`agents/planner-reviewer.md`、`agents/pdd-lean-{worker,reviewer,launcher}.md` | 常规锁模 Work/Reviewer 与极简子 Agent / CLI 外壳（剥离默认组件/自定义/MCP，冷启动降 `-86% ~ -96.6%`） |
-| 基准测试与基线 | `benchmarks/`、`scripts/benchmark.py` | 零外部依赖双轨基准套件（6 题隔离靶场、隐藏验收、离线轨迹分析与 `v2.2.0-balanced-slim` / `v2.2.0-lean` 脱敏快照） |
+| 基准测试与基线 | `benchmarks/`、`scripts/benchmark.py` | 零外部依赖双轨基准套件（6 题隔离靶场、3–4 并发加速、隐藏验收、离线轨迹分析与 `v2.2.2-balanced` / `v2.2.1-{balanced,economy,lean}` / `v2.1.6` 脱敏快照） |
 | 本地 MCP 服务 | `mcp_config.json` + `scripts/handoff_mcp_server.py` | 零依赖 Python 3 状态机：分级路由、Git 基线、Plan 契约校验、并集合并、按需文档过滤、`cleanup_workflow`/`finalize_workflow` 安全收尾、`agy` CLI 桥接 |
 | 生命周期钩子 | `hooks.json` + `scripts/handoff_stop_guard.py` | `Stop` 钩子：动态读取 `tier`/`models`/`blocking_policy` 及托管引擎 PID，阻断未清零的必修复项提前结束（P2 不阻断） |
 | 动态工作流引擎 | `scripts/agy_pdd_workflow.py` | 供 `/run-workflow` 运行：全套分级路由 + Phase 0 环境探测 + Phase 3.5 本地门禁 + 分层 Diff 内联 + `tokens_used()` 水位熔断 + 分模型指标落盘 |
@@ -176,6 +176,8 @@ python3 scripts/release.py check
 | **本地门禁与评审** | `run_local_gate` | `True` | 开启 Phase 3.5 确定性本地门禁 |
 | | `local_gate_timeout_seconds` | `90` | 单条门禁命令超时秒数（含实时进度日志、防死锁与命令自愈） |
 | | `inline_diff_max_bytes` | `45000` | 内联 Diff 上限（超限时优先内联生产代码） |
+| | `callee_contract_max_chars` | `8000` | Phase 4 0-Token 同仓被调依赖契约预注入预算（AST 解析含 ABC 子类穿透，严格去重，`<= 0` 关闭） |
+| | `test_diff_inline_max_bytes` | `6000` | Phase 3.5 全量门禁通过时超大单测 Diff 摘要阈值（含 `skip`/`time.sleep`/删断言反弱化熔断回退原文，`<= 0` 关闭） |
 | | `cache_ttl_seconds` | `270` | 持久会话 TTL 上限秒数（`0` 强制立即过期） |
 | | `cache_ttl_tiered` | `True` | 默认开启按 `turn_t0` 计龄并按活跃上下文水位分段收紧 TTL（`<80k:150s` / `80k~120k:90s` / `>=120k:60s`） |
 | | `context_watermark_tokens` | `140000` | 持久会话常规活跃上下文水位阈值（优先读取本地 `transcript.jsonl`） |
@@ -187,9 +189,14 @@ python3 scripts/release.py check
 | | `dual_session_min_files` | `10` | 非 `p2_fix_mode` 首轮**生产文件**数达阈值且生产补丁 `>= dual_session_min_files_prod_patch_bytes` 时自动分流双会话（排除测试与纯文档） |
 | | `dual_session_min_files_prod_patch_bytes` | `35000` | 非 `p2_fix_mode` 首轮多生产文件分流的生产补丁字节阈值 |
 | | `r1_single_turn_max_bytes` | `15000` | Tier S 首轮 `0 < patch <= 15KB` 且 `prod_files <= r1_single_turn_max_prod_files` 时走单 Turn 独立双轴合并（`<= 0` 关闭） |
-| | `r1_single_turn_max_prod_files` | `3` | Tier S / Tier M 轻生产改动 R1 单 Turn 合并的最大生产文件数阈值 |
-| | `r1_tier_m_single_turn_max_prod_bytes` | `20000` | Tier M（非 `quality`）首轮 `prod_patch_bytes <= 20KB`、`prod_files <= 3` 且载荷 `<= 25k` 时走单 Turn 独立双轴合并（R2+ 平滑回退双 Turn，`<= 0` 关闭） |
-| | `r1_tier_m_single_turn_max_payload_tokens` | `25000` | Tier M R1 单 Turn 合并的最大载荷估算 token 阈值 |
+| | `r1_single_turn_max_prod_files` | `3` | Tier S R1 单 Turn 合并的最大生产文件数阈值 |
+| | `r1_tier_m_single_turn_max_prod_files` | `8` | Tier M（非 `quality`）R1 单 Turn 合并的最大生产文件数阈值 |
+| | `r1_tier_m_single_turn_max_prod_bytes` | `30000` | Tier M（非 `quality`）首轮 `prod_patch_bytes <= 30KB`、`prod_files <= 8` 且载荷 `<= 28k` 时走单 Turn 独立双轴合并（`<= 0` 关闭） |
+| | `r1_tier_m_single_turn_max_payload_tokens` | `28000` | Tier M R1 单 Turn 合并的最大载荷估算 token 阈值 |
+| | `r2_warm_single_turn_max_prod_bytes` | `15000` | R2+ 单会话双轴均需复审且生产增量 `<= 15KB` 时走热会话单 Turn 合并复审（仅单轴需复审时仍走 `Axis Skip`，`<= 0` 关闭） |
+| | `target_range_max_total_chars` | `38000` | Work R1 `target_ranges` 0-Token 预注入总字符预算（支持两阶段余量小文件 `COMPLETE` 合并） |
+| | `target_range_coalesce_max_lines` | `260` | 小型生产文件在预算余量内整文件合并并标注 `COMPLETE` 的行数上限（`<= 0` 关闭） |
+| | `work_callee_max_total_chars` | `10000` | Work R1 独立预算预注入只读依赖契约（合并 Planner `callee_ranges` 与 AST 同仓导入兜底，`<= 0` 关闭） |
 | | `p2_light_work_max_items` | `2` | 轻量 `p2_fix_mode` 续跑（选修 `<= 2` 项、非 `quality`、无显式覆盖）自动降档 `Helium Medium` 锁模（`<= 0` 关闭全部 P2 降档） |
 | | `p2_light_work_localized_max_items` | `4` | `3–4` 项单点微调 P2（精确行号、`<=30` 行跨度、生产文件 `<=3`、无重构/并发高危词）自动降档 `Helium Medium` 上限 |
 | | `recheck_standards_max_chars` | `4000` | 复审轻量化与 `p2_fix_mode` 冷启动前缀的紧凑规范摘要字符预算（低预算按文件配额裁剪，低优文档单行索引） |
@@ -210,23 +217,27 @@ python3 scripts/release.py check
 - **轨道 A（固定多模块靶场真跑）**：基于隔离的 Python 零依赖靶场 `ledgerflow`，覆盖 `S-01` / `M-01` / `M-02` / `L-01` 正向开发及 `X-01`（预埋缺陷 Review 检出与 R2 修复）、`X-02`（`skip_plan` 轻量 P2 续跑降档）共 6 题场景，并执行物理隔离隐藏测试 + 规范检查 + 质量一票否决门禁。
 - **轨道 B（离线轨迹分析）**：直接解析本机 Antigravity Desktop / CLI 的 `transcript.jsonl` 与 `.handoff/state.json`，量化分模型消耗、Prompt Cache 命中率、前缀对齐率及多权重敏感性折算额度。
 
-### v2.2.0 脱敏基线实测对比（无评审基线 vs `balanced+slim` vs `lean`）
+### v2.2.2 最新脱敏基线实测对比（历史无评审基线 vs `v2.2.2-balanced` vs `v2.2.1-economy` vs `v2.2.1-lean`）
 
-完整脱敏快照见 [benchmarks/baselines/v2.2.0-balanced-slim.md](benchmarks/baselines/v2.2.0-balanced-slim.md)（[JSON](benchmarks/baselines/v2.2.0-balanced-slim.json)）与 [benchmarks/baselines/v2.2.0-lean.md](benchmarks/baselines/v2.2.0-lean.md)（[JSON](benchmarks/baselines/v2.2.0-lean.json)），全部 100% 命中真实 `transcript.jsonl` 精确归因：
+完整脱敏快照见 [v2.2.2-balanced](benchmarks/baselines/v2.2.2-balanced.md)（[JSON](benchmarks/baselines/v2.2.2-balanced.json)）、[v2.2.1-balanced](benchmarks/baselines/v2.2.1-balanced.md)（[JSON](benchmarks/baselines/v2.2.1-balanced.json)）、[v2.2.1-economy](benchmarks/baselines/v2.2.1-economy.md)（[JSON](benchmarks/baselines/v2.2.1-economy.json)）、[v2.2.1-lean](benchmarks/baselines/v2.2.1-lean.md)（[JSON](benchmarks/baselines/v2.2.1-lean.json)），历史无评审基线保留自 [v2.1.6](benchmarks/baselines/v2.1.6.md)（[JSON](benchmarks/baselines/v2.1.6.json)）；全部 100% 命中真实 `transcript.jsonl` 精确归因：
 
-| 场景 | Tier | `baseline:neon-high`（无评审基线） | **`v2.2.0-balanced-slim`**（`Neon High` 强评审 + P2） | **`v2.2.0-lean`**（极省主力档） | `balanced+slim` 较无评审基线 | `lean` 较无评审基线 | `lean` 较 `balanced+slim` |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `S-01-tier-s-bugfix` | S | PASS · 457.4k (`103.8s`) | **PASS · 222.1k** (`120.0s`) | **PASS · 56.4k** (`32.5s`) | **`-51.4%`** | **`-87.7%`** | **`-74.6%`** |
-| `M-01-tier-m-light` | M | PASS · 565.0k (`142.2s`) | **PASS · 507.2k** (`197.7s`) | **PASS · 122.9k** (`65.7s`) | **`-10.2%`** | **`-78.2%`** | **`-75.8%`** |
-| `M-02-tier-m-heavy` | M | PASS · 969.9k (`234.0s`) | **PASS · 1,066.9k** (`380.8s`) | **PASS · 337.5k** (`165.9s`) | `+10.0%` | **`-65.2%`** | **`-68.4%`** |
-| `L-01-tier-l-arch` | L | PASS · 1,250.3k (`314.0s`) | **PASS · 1,057.8k** (`354.7s`) | **PASS · 707.5k** (`278.3s`) | **`-15.4%`** | **`-43.4%`** | **`-33.1%`** |
-| **正向 4 题合计** | — | **4/4 · 3,242.6k** (`794s`) | **4/4 · 2,854.1k** (`1,053s`) | **4/4 · 1,224.4k** (`542s`) | **`-12.0%`** | **`-62.2%`** | **`-57.1%`** |
-| `X-01-review-r2-defect` | X（专项） | — | FAIL\* · 559.8k (`236.7s`) | **PASS · 307.6k** (`122.5s`) | — | — | **`-45.0%`** |
-| `X-02-skip-plan-p2-fix` | X（专项） | — | **PASS · 131.8k** (`51.0s`) | **PASS · 41.6k** (`23.0s`) | — | — | **`-68.4%`** |
-| **有效 5 题（去 X-01）** | — | — | **5/5 · 2,985.8k** (`0 reboots`) | **5/5 · 1,266.0k** (`0 reboots`) | — | — | **`-57.6%`** |
-| **全量 6 题合计** | — | — | **5/6 · 3,545.6k** (`1,341s`) | **6/6 · 1,573.6k** (`688s`) | — | — | **`-55.6%`** |
+| 场景 | Tier | `baseline:neon-high`（历史无评审基线） | **`v2.2.2-balanced`**（最新默认主 Agent 行为启用 slim） | **`v2.2.1-economy`**（省额平衡档） | **`v2.2.1-lean`**（极省主力档） | `v2.2.2-bal` 较基线 | `v2.2.2-bal` 较 `v2.2.1-bal` | `lean` 较基线 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `S-01-tier-s-bugfix` | S | PASS · 457.4k (`103.8s`) | **PASS · 186.5k** (`74.1s`) | **PASS · 137.9k** (`76.4s`) | **PASS · 65.9k** (`35.8s`) | **`-59.2%`** | **`-12.1%`** | **`-85.6%`** |
+| `M-01-tier-m-light` | M | PASS · 565.0k (`142.2s`) | **PASS · 273.7k** (`117.0s`) | **PASS · 287.1k** (`106.2s`) | **PASS · 116.0k** (`61.5s`) | **`-51.5%`** | **`-16.5%`** | **`-79.5%`** |
+| `M-02-tier-m-heavy` | M | PASS · 969.9k (`234.0s`) | **PASS · 579.8k** (`228.0s`) | **PASS · 629.6k** (`200.3s`) | **PASS · 412.4k** (`144.9s`) | **`-40.2%`** | **`-52.0%`** | **`-57.5%`** |
+| `L-01-tier-l-arch` | L | PASS · 1,250.3k (`314.0s`) | **PASS · 1,162.1k** (`366.2s`) | **PASS · 986.5k** (`320.5s`) | **PASS · 726.6k** (`255.4s`) | **`-7.0%`** | `+6.8%`* | **`-41.9%`** |
+| **正向 4 题合计** | — | **4/4 · 3,242.6k** (`794s`) | **4/4 · 2,202.2k** (`785s`) | **4/4 · 2,041.2k** (`703s`) | **4/4 · 1,320.8k** (`498s`) | **`-32.1%`** | **`-22.3%`** | **`-59.3%`** |
+| `X-01-review-r2-defect` | X（专项） | — | **PASS · 347.2k** (`131.7s`) | **PASS · 358.4k** (`124.3s`) | **PASS · 280.1k** (`99.7s`) | — | **`-30.8%`** | `-19.3%` *(较 bal)* |
+| `X-02-skip-plan-p2-fix` | X（专项） | — | **PASS · 99.0k** (`36.7s`) | **PASS · 77.5k** (`38.4s`) | **PASS · 43.9k** (`28.8s`) | — | **`-6.7%`** | `-55.6%` *(较 bal)* |
+| **全量 6 题合计** | — | — | **6/6 · 2,648.4k** (`954s` · `0 reboots`) | **6/6 · 2,477.1k** (`866s` · `0 reboots`) | **6/6 · 1,644.9k** (`626s` · `0 reboots`) | — | **`-23.1%`** | **`-37.9%`** *(较 bal)* |
 
-> \* `v2.2.0-balanced-slim` 在 `X-01` 中隐藏测试 `4/4 PASS` 且 P0/P1/P2 缺陷召回率均达 `100%`（5/5 全中），仅因单测夹具触发 `no_hardcoded_secrets` 卫生检查记为 FAIL；全量 6 题冷重启归零（`0 reboots`）；**正向 4 题在完整保留 `Neon High` 规划/双轴评审 + P2 的前提下，3 组敏感性权重全部反超无评审裸奔基线（`standard` `-12.0%` / `conservative_cache` `-9.9%` / `high_output_premium` `-16.5%`，方向 100% 一致）**。`v2.2.0-lean` 全量 `6/6 PASS`，正向 4 题较无评审裸奔基线降耗 **`-62.2%`** 且端到端提速 **`-31.7%`**（`794s → 542s`），3 组权重方向 100% 一致。
+> - **`balanced` slim 判定说明**：按 `skills/agy-pdd/SKILL.md` 默认主 Agent 判定清单，基准靶场 `ledgerflow` 全量 6 题均为纯本地代码闭环（零外部 MCP / 联网 / 浏览器依赖），主 Agent 默认显式启用 `use_slim_agents=true`（CLI 外壳 `pdd-lean-launcher` + `helium-low`）。
+> - \*注：`v2.2.2-balanced` 的 `L-01` 在 R1 拦截并修复了 1 项真实 P0（2 轮闭环），但仍比无评审基线低 `-7.0%` 且 `Neon High` 消耗低于 `v2.2.1` 单轮运行。
+> - **质量与敏感性一致性**：三档全量 **18/18（`6/6` + `6/6` + `6/6`）PASS**、`X-01` P0/P1 召回率 **`100%`** 且 **`0 reboots`**；正向 4 题较历史无评审基线（`v2.1.6` 保留未重跑）在 3 组权重配置下方向 **100% 一致**：
+>   - **`v2.2.2-balanced`**：较无评审基线降耗 **`-32.1%`**（`standard` `-32.1%` / `conservative_cache` `-26.3%` / `high_output_premium` `-37.9%`），**4 题单题成本全部低于无评审基线**，端到端总耗时还更快 **`-1.1%`**（`794s → 785s`）；较 `v2.2.1-balanced` 全量 6 题再降 **`-23.1%`**（`standard` `-23.1%` / `conservative_cache` `-21.8%` / `high_output_premium` `-24.3%`）、提速 **`-21.2%`**（`1,210s → 954s`），并在 `M-01` / `M-02` / `X-01` 上反超 `v2.2.1-economy`；
+>   - **`v2.2.1-economy`**：较无评审基线降耗 **`-37.1%`**（`standard` `-37.1%` / `conservative_cache` `-35.7%` / `high_output_premium` `-41.1%`），端到端提速 **`-11.4%`**（`794s → 703s`），全量 6 题较 `v2.2.2-balanced` 略省 **`-6.5%`**；
+>   - **`v2.2.1-lean`**：较无评审基线降耗 **`-59.3%`**（`standard` `-59.3%` / `conservative_cache` `-48.7%` / `high_output_premium` `-66.6%`），端到端提速 **`-37.3%`**（`794s → 498s`），全量 6 题较 `v2.2.2-balanced` 再降 **`-37.9%`**、提速 **`-34.4%`**。
 
 ### 本地复现与离线分析
 
@@ -234,11 +245,15 @@ python3 scripts/release.py check
 # 查看全部基准场景与套件
 python3 scripts/benchmark.py list
 
-# 执行全量 pdd:lean 回归测试（默认自动启用极简子 Agent 与 pdd-lean-launcher 外壳）
-python3 scripts/benchmark.py run --suite core --arms pdd:lean
+# 按 4 并发加速执行全量回归测试（支持 --workers / -j，建议 3–4）
+python3 scripts/benchmark.py run --suite core --arms pdd:lean --workers 4
+python3 scripts/benchmark.py run --suite core --arms pdd:economy --workers 4
+python3 scripts/benchmark.py run --suite core --arms pdd:balanced:override=use_slim_agents=true --pdd-wrapper-model helium-low --workers 4
 
-# 对比 v2.2.0-balanced-slim 与 v2.2.0-lean 脱敏基线快照
-python3 scripts/benchmark.py compare --before benchmarks/baselines/v2.2.0-balanced-slim.json --after benchmarks/baselines/v2.2.0-lean.json --before-arm pdd:balanced:override=use_slim_agents=true --after-arm pdd:lean
+# 对比 v2.2.1-balanced 与 v2.2.2-balanced 及跨档位脱敏基线快照
+python3 scripts/benchmark.py compare --before benchmarks/baselines/v2.2.1-balanced.json --after benchmarks/baselines/v2.2.2-balanced.json
+python3 scripts/benchmark.py compare --before benchmarks/baselines/v2.2.2-balanced.json --after benchmarks/baselines/v2.2.1-economy.json --before-arm pdd:balanced:override=use_slim_agents=true --after-arm pdd:economy
+python3 scripts/benchmark.py compare --before benchmarks/baselines/v2.2.2-balanced.json --after benchmarks/baselines/v2.2.1-lean.json --before-arm pdd:balanced:override=use_slim_agents=true --after-arm pdd:lean
 
 # 离线分析本机近期 Antigravity 历史会话（0 Token，只读脱敏）
 python3 scripts/benchmark.py analyze --local --recent 10
@@ -277,16 +292,17 @@ python3 scripts/release.py sync-gitlab-releases
 
 完整变更记录请查看 [CHANGELOG.md](CHANGELOG.md) 或 [GitLab Releases](https://github.com/carrot1991/agy-pdd/-/releases)。
 
-### v2.2.1（最新）
+### v2.2.2（最新）
 
 **核心发布亮点**
-- **`balanced` 全档位高杠杆降本 + 保留 `Neon High` 强评审**：评审 `markdown_report` 改为 0-Token Gatekeeper 确定性渲染并前置内联文件/函数清单防重读；修复 `oop_files` 跨轮重复拉起 Spec 轴漏洞、提高 Tier M 双会话门槛（`10` 生产文件 / `35KB`）；Tier M 非高危规划降档 `Helium High`（高危自动升 `Neon Medium`）并禁规划期通读大单测正文；Phase 3.5 AST 门禁补齐 `fast_unit` 禁 `time.sleep` 并支持纯测试 R2+ 增量复审降档；`X-01` 隐藏测试 4/4、P0/P1/P2 缺陷召回率跃升至 `100%`。
-- **Tier L 架构级降耗（`L-01` 直降 `-40.2%`，反超无评审基线 `-15.4%`）**：`balanced` Tier L 默认关闭独立 `Plan Critic`（改为 Planner 内置 3 条架构自检）、中小仓（`<=60` 文件）命中预检以 0-Token 骨架替代双并行 `Scout`、按补丁规模动态走 `Neon High` 单会话两轮热复用，并禁止 `use_slim_agents=True` 下跨会话前缀缓存反向升档 effort。
-- **`lean` 档高危熔断加固与双档实测反超裸奔基线**：`lean` Tier L Reviewer/Surgeon 升至 `Neon High`，Tier S/M 高危信号强制保留规划并熔断升级 `Neon Medium`；实测 `balanced+slim` 全量 6 题 `0 reboots`，正向 4 题（`2,854.1k`）反超无评审裸奔基线（`3,242.6k`）**`-12.0%`**；`lean` 全量 `6/6 PASS`，较无评审基线省 **`-62.2%`** 且提速 **`-31.7%`**。
-- **30 组 E2E 回归 + 79 项基准单测全绿**：`scripts/validate_plugin.py` 新增 Scenarios 29–30，覆盖全部高杠杆优化与边界契约。
+- **Tier M `balanced` 五项零降质高杠杆降本提速（方案 1–5）**：放宽 Tier M 单 Turn 双轴合并（`8` 生产文件 / `30KB` / `28k` 载荷）与热会话 R2 单 Turn 合并复审；新增 0-Token 同仓被调契约预注入（AST + ABC 子类穿透）、带反弱化熔断的超大单测 Diff 摘要与 Reviewer 两段式单轮补读纪律；将跨层原子性契约自检左移至多文件/状态变更 Tier M Planner 与 Work R1，并支持可选 `callee_ranges` + AST 兜底只读预注入；R2+ 改为逐文件真实源码增量 Diff 消灭 Diff-of-Diff；Work R1 启用两阶段余量小文件 `COMPLETE` 整文件合并、唯一 `edit_file` 锚点及非 `quality` `impl_markdown=""` 0-Token 渲染。
+- **`v2.2.2-balanced` 实测全量降耗 `-23.1%`、提速 `-21.2%`，正向 4 题全面反超无评审基线**：`6/6 PASS`、`0 reboots`、`X-01` P0/P1 缺陷召回率 `100%`；`M-02-tier-m-heavy` 首次在 `balanced` 档实现 R1 一次过审（`-52.0%` Eq Tokens、`-48.0%` 耗时），`X-01` 降耗 `-30.8%`；正向 4 题在保留完整 `Neon High` 独立双轴评审的前提下全部单题低于无评审裸奔 `baseline:neon-high`，合计省 **`-32.1%`** 且总耗时更快 **`-1.1%`**。
+- **基准引擎并发加速 + 32 组 E2E / 80 项基准单测全绿**：`scripts/benchmark.py run` 支持 `--workers` 多线程隔离并发回归，`scripts/validate_plugin.py` 扩展至 32 组全链路校验。
 
 <details>
-<summary>查看历史版本摘要（v2.0.0 - v2.2.0）</summary>
+<summary>查看历史版本摘要（v2.0.0 - v2.2.1）</summary>
+
+- **v2.2.1**：`balanced` 评审 `markdown_report` 0-Token 渲染与内联清单防重读、`oop_files` 跨轮记忆与 10 文件/35KB 双会话门槛、Tier M 非高危 `Helium High` 规划、`fast_unit` 禁 `time.sleep` AST 门禁与纯测试 R2+ 降档；Tier L 默认关闭独立 Plan Critic（内置 3 条架构自检）、中小仓 0-Token 骨架替代 Scout、按规模动态单会话两轮；`lean` 档高危熔断加固与 Tier L 升 `Neon High`。
 
 - **v2.2.0**：推出 `lean` 极省主力档（单桶锁模、S/M 单会话 `Plan-Then-Act`、`gate-only-skip-review` 免审直通）、全档位 Phase 3.5 0-Token Python AST 静态门禁、Stage 3 极简子 Agent 冷启动压缩体系（`pdd-lean-worker`/`reviewer`/`launcher`，冷启压降 `-86% ~ -96.6%`）、双轨基准测试体系 `benchmarks/`、`initial_dirty_hashes` 并发脏工作区重叠守卫与跨会话前缀缓存治理。
 

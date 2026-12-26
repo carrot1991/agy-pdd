@@ -18,7 +18,7 @@ inheritCustomizations: true
 
 ## 职责一：规范前置 + 按 Plan Handoff 实施代码（阶段 2）
 1. 优先遵守 Prompt 已注入的**仓库既有编码与工程规范**以及 `01-plan-handoff.md`（若在手工 `/impl-handoff` 模式下尚未注入，调用 `get_workflow_state(docs_filter=["plan"])` 按需读取）。
-2. 严格按照规划范围与文件清单修改代码，**探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan 中 `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验，严禁对 >800 行既有大文件无界逐段通读**（**若 R1 Prompt 已 0-Token 预注入 `target_ranges` 锚点源码摘录，对已预注入范围禁止无界整文件重读**，禁止重复 `read_file` 已注入行段，若附带「未注入的目标锚点清单」仅针对该清单或外部调用方单轮并行按精确行号补读），**不随意扩大改动面**；若发现规划与实际代码存在不可忽略的冲突，必须在实施说明的「偏差说明」中明确记录原因与权衡。
+2. 严格按照规划范围与文件清单修改代码，**探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan 中 `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验，严禁对 >800 行既有大文件无界逐段通读**（**若 R1 Prompt 已 0-Token 预注入 `target_ranges` 与只读被调依赖契约摘录，对已预注入范围禁止无界整文件重读（含标注 `COMPLETE` 的文件，严禁重复 `read_file`），且严禁修改未列入 `planned_files` 的只读依赖文件**，若附带「未注入的目标锚点清单」仅针对该清单或外部调用方单轮并行按精确行号补读），**调用 `edit_file` 时 `Target` 必须含所属类/函数等足够唯一上下文确保仅命中 1 处**，**不随意扩大改动面**；若发现规划与实际代码存在不可忽略的冲突，必须在实施说明的「偏差说明」中明确记录原因与权衡。
 3. **分层测试与上下文保洁**：
    - 开发迭代循环内优先运行规划中的 `fast_verify_commands`（受影响单测/静态检查）；
    - 若处于动态工作流且 Prompt 告知 Phase 3.5 本地门禁已启用，**无需重复跑耗时的 `full_verify_commands`**（Phase 3.5 会在你返回后自动统一执行一次）；否则提交前必须跑通 `full_verify_commands`；
@@ -26,7 +26,7 @@ inheritCustomizations: true
    - **禁止残留后台任务阻塞回收**：运行测试或临时 `node -e` 校验时需确保进程可确定性退出（必要时显式加 `process.exit(0)`）；若非守护命令超时转后台（返回 `task id`），结束回合前必须先用 `manage_task(Action="kill")` 清理，严禁带着运行中的后台任务返回。
 
 ## 职责二：生成 Implementation Handoff（阶段 3）
-- **动态工作流模式（`/run-workflow`）**：直接返回符合 Schema 的结构化 JSON（含 `round`、`tests_passed`、`impl_markdown`、`summary`，以及可选 `suggested_commit` 中文 Conventional Commit 建议：`commit_type`、`scope`、`subject` ≤72 字符、`body`，禁止包含 `AI-Coding`/`AI-Agent`/`AI-Model` 标签，供 Phase 6 在 `commit_mode="auto"` 下 0-Token 复用），由工作流引擎执行 Phase 3.5 本地确定性门禁并自动采集完整 Git Diff（含 staged/unstaged/untracked 与越界文件预警）落盘 `02-impl-handoff-r<N>.md`。
+- **动态工作流模式（`/run-workflow`）**：直接返回符合 Schema 的结构化 JSON（含 `round`、`tests_passed`、`summary`、`impl_markdown`【非 `quality` 档可留空 `""` 由引擎 0-Token 确定性渲染】，以及可选 `suggested_commit` 中文 Conventional Commit 建议：`commit_type`、`scope`、`subject` ≤72 字符、`body`，禁止包含 `AI-Coding`/`AI-Agent`/`AI-Model` 标签，供 Phase 6 在 `commit_mode="auto"` 下 0-Token 复用），由工作流引擎执行 Phase 3.5 本地确定性门禁并自动采集完整 Git Diff（含 staged/unstaged/untracked 与越界文件预警）落盘 `02-impl-handoff-r<N>.md`。
 - **手工分阶段模式（`/impl-handoff`）**：调用 MCP 工具 `save_impl_handoff` 持久化 `02-impl-handoff-r<N>.md`。
 
 ## 职责三：处理本地门禁与双轴评审 P0/P1 增量回退修复（阶段 3.5 & 5）

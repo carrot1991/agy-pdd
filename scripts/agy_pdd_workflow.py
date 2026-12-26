@@ -1,4 +1,4 @@
-"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.2.1).
+"""AGY PDD (反重力拼多多 · 快/好/省) Antigravity Dynamic Workflow (/run-workflow) script (v2.2.2).
 
 Cache-First, Tier-Routed, Context-Budgeted Architecture:
   0. Deterministic Pre-Flight (0 Token):
@@ -2264,6 +2264,739 @@ def _extract_modified_function_context(
     )
 
 
+def _merge_line_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged = [ordered[0]]
+    for s, e in ordered[1:]:
+        if s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _is_span_covered(span: tuple[int, int], vis_merged: list[tuple[int, int]]) -> bool:
+    s, e = span
+    return any(vs <= s and e <= ve for vs, ve in vis_merged)
+
+
+_RENDERED_EXCERPT_HDR_RE = re.compile(
+    r"^###\s+`([^`]+)`\s+\(L(\d+)-L(\d+)(\s+·\s+COMPLETE)?\)",
+    re.MULTILINE,
+)
+
+
+def _extract_rendered_excerpt_spans(rendered_text: str) -> tuple[dict[str, list[tuple[int, int]]], set[str]]:
+    """Parse ``### `path` (Ls-Le[ · COMPLETE])`` headers emitted by ``_render_source_excerpts``."""
+    spans: dict[str, list[tuple[int, int]]] = {}
+    complete_files: set[str] = set()
+    if not rendered_text:
+        return spans, complete_files
+    for m in _RENDERED_EXCERPT_HDR_RE.finditer(rendered_text):
+        rel = m.group(1).strip().replace("\\", "/")
+        s_ln, e_ln = int(m.group(2)), int(m.group(3))
+        if s_ln <= e_ln:
+            spans.setdefault(rel, []).append((s_ln, e_ln))
+        if m.group(4):
+            complete_files.add(rel)
+    return {k: _merge_line_spans(v) for k, v in spans.items()}, complete_files
+
+
+def _collect_diff_touched_and_visible(
+    diff_bundle: dict,
+    *,
+    prod_only: bool = True,
+) -> tuple[dict[str, set[int]], dict[str, list[tuple[int, int]]]]:
+    """Collect touched line numbers and already-visible line spans per file from ``diff_bundle``."""
+    touched_by_file: dict[str, set[int]] = {}
+    visible_by_file: dict[str, list[tuple[int, int]]] = {}
+    for entry in list((diff_bundle or {}).get("file_patches") or []):
+        if not isinstance(entry, dict):
+            continue
+        rel = str(entry.get("path") or "").strip().replace("\\", "/")
+        if not rel or _is_secret_file_path(rel):
+            continue
+        if prod_only and not _is_prod_code_path(rel):
+            continue
+        kind = str(entry.get("kind") or "")
+        if kind in ("Staged Diff (-U6)", "Unstaged Diff (-U6)"):
+            diff_text = str(entry.get("text") or "")
+            if not diff_text:
+                continue
+            cur_new = 0
+            in_hunk = False
+            for line in diff_text.splitlines():
+                hm = _HUNK_HEADER_RE.match(line)
+                if hm:
+                    h_start = int(hm.group(1))
+                    h_count = int(hm.group(2)) if hm.group(2) is not None else 1
+                    cur_new = h_start
+                    in_hunk = True
+                    if h_count > 0:
+                        visible_by_file.setdefault(rel, []).append((h_start, h_start + h_count - 1))
+                    continue
+                if not in_hunk:
+                    continue
+                if line.startswith("+++ ") or line.startswith("--- ") or line.startswith("diff --git "):
+                    in_hunk = False
+                    continue
+                if line.startswith("+"):
+                    touched_by_file.setdefault(rel, set()).add(max(1, cur_new))
+                    cur_new += 1
+                elif line.startswith("-"):
+                    touched_by_file.setdefault(rel, set()).add(max(1, cur_new))
+                elif line.startswith(" "):
+                    cur_new += 1
+        elif kind == "New Untracked File":
+            raw_text = str(entry.get("text") or "")
+            # Strip synthetic "### New Untracked File: ..." header line
+            body_lines = raw_text.splitlines()[1:] if raw_text.startswith("### New Untracked File:") else raw_text.splitlines()
+            n_lines = len(body_lines)
+            if n_lines > 0:
+                touched_by_file.setdefault(rel, set()).update(range(1, n_lines + 1))
+                if entry.get("complete_inlined"):
+                    visible_by_file.setdefault(rel, []).append((1, n_lines))
+    return touched_by_file, {k: _merge_line_spans(v) for k, v in visible_by_file.items()}
+
+
+def _resolve_py_module_path(
+    ws_root: Path,
+    importer_rel: str,
+    module: str | None,
+    level: int = 0,
+) -> str | None:
+    """Resolve an intra-repo Python import target to a safe workspace-relative path."""
+    mod_parts = [p for p in (module or "").split(".") if p]
+    candidates: list[Path] = []
+    if level > 0:
+        base = (ws_root / importer_rel).parent
+        for _ in range(level - 1):
+            base = base.parent
+        target_base = base.joinpath(*mod_parts) if mod_parts else base
+        candidates.extend([target_base.with_suffix(".py"), target_base / "__init__.py"])
+    else:
+        if not mod_parts:
+            return None
+        roots = [ws_root, ws_root / "src"]
+        # Also probe ancestor directories of importer_rel (e.g. monorepo/packages/x/src)
+        imp_parent = (ws_root / importer_rel).parent
+        for anc in [imp_parent, *imp_parent.parents]:
+            try:
+                anc.resolve().relative_to(ws_root)
+            except Exception:
+                break
+            if anc not in roots:
+                roots.append(anc)
+        for root in roots:
+            target_base = root.joinpath(*mod_parts)
+            candidates.append(target_base.with_suffix(".py"))
+            candidates.append(target_base / "__init__.py")
+
+    for cand in candidates:
+        try:
+            if not cand.is_file():
+                continue
+            resolved = cand.resolve()
+            rel = resolved.relative_to(ws_root).as_posix()
+        except Exception:
+            continue
+        if _is_secret_file_path(rel):
+            continue
+        return rel
+    return None
+
+
+def _parse_py_file_cached(
+    ws_root: Path,
+    rel: str,
+    cache: dict[str, tuple[list[str], ast.Module] | None],
+) -> tuple[list[str], ast.Module] | None:
+    if rel in cache:
+        return cache[rel]
+    if not rel.lower().endswith(".py") or _is_secret_file_path(rel):
+        cache[rel] = None
+        return None
+    try:
+        cand = (ws_root / rel).resolve()
+        cand.relative_to(ws_root)
+        if not cand.is_file():
+            cache[rel] = None
+            return None
+        raw = cand.read_bytes()
+        if b"\x00" in raw[:1024]:
+            cache[rel] = None
+            return None
+        src = raw.decode("utf-8", errors="replace")
+        tree = ast.parse(src, filename=rel)
+        res = (src.splitlines(), tree)
+        cache[rel] = res
+        return res
+    except Exception:
+        cache[rel] = None
+        return None
+
+
+def _extract_py_annotation_name(ann: ast.AST | None) -> str | None:
+    """Extract primary class/type identifier from a Python type annotation AST."""
+    if ann is None:
+        return None
+    if isinstance(ann, ast.Name):
+        return ann.id
+    if isinstance(ann, ast.Attribute):
+        return ann.attr
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        raw = ann.value.strip()
+        if not raw:
+            return None
+        try:
+            parsed = ast.parse(raw, mode="eval").body
+            return _extract_py_annotation_name(parsed)
+        except SyntaxError:
+            m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", raw)
+            return m.group(1) if m else None
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        left = _extract_py_annotation_name(ann.left)
+        if left and left != "None":
+            return left
+        return _extract_py_annotation_name(ann.right)
+    if isinstance(ann, ast.Subscript):
+        base = _extract_py_annotation_name(ann.value)
+        if base in ("Optional", "Union", "Annotated"):
+            sl = ann.slice
+            elts = sl.elts if isinstance(sl, ast.Tuple) else [sl]
+            for elt in elts:
+                nm = _extract_py_annotation_name(elt)
+                if nm and nm != "None":
+                    return nm
+        return base
+    return None
+
+
+def _py_node_span(node: ast.AST, max_lines: int = 60) -> tuple[int, int]:
+    start_ln = int(getattr(node, "lineno", 1) or 1)
+    decs = getattr(node, "decorator_list", None) or []
+    if decs:
+        start_ln = min([start_ln, *(int(getattr(d, "lineno", start_ln) or start_ln) for d in decs)])
+    end_ln = int(getattr(node, "end_lineno", start_ln) or start_ln)
+    if max_lines > 0 and (end_ln - start_ln + 1) > max_lines:
+        end_ln = start_ln + max_lines - 1
+    return start_ln, max(start_ln, end_ln)
+
+
+def _is_py_abstract_or_stub_method(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in fn.decorator_list or []:
+        nm = _extract_py_annotation_name(dec)
+        if nm and "abstractmethod" in nm:
+            return True
+    stmts = list(fn.body or [])
+    if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str):
+        stmts = stmts[1:]
+    if not stmts:
+        return True
+    if len(stmts) == 1:
+        st = stmts[0]
+        if isinstance(st, ast.Pass):
+            return True
+        if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and st.value.value is Ellipsis:
+            return True
+        if isinstance(st, ast.Raise):
+            exc = st.exc
+            if isinstance(exc, ast.Name) and exc.id == "NotImplementedError":
+                return True
+            if isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id == "NotImplementedError":
+                return True
+    return False
+
+
+def _find_py_symbol_spans(
+    tree: ast.Module,
+    symbol_name: str,
+    *,
+    attr_name: str | None = None,
+    max_lines: int = 60,
+    skip_trivial_classes: bool = True,
+) -> list[tuple[int, int]]:
+    """Locate span(s) of a Python function/class or Class.method (with ABC -> concrete subclass penetration)."""
+    spans: list[tuple[int, int]] = []
+    top_classes: dict[str, ast.ClassDef] = {}
+    top_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            top_classes[node.name] = node
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_funcs[node.name] = node
+
+    if attr_name is None:
+        if symbol_name in top_funcs:
+            spans.append(_py_node_span(top_funcs[symbol_name], max_lines=max_lines))
+            return spans
+        cls = top_classes.get(symbol_name)
+        if cls is not None:
+            methods = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            if skip_trivial_classes and not methods:
+                return []
+            init_fn = next((m for m in methods if m.name == "__init__"), None)
+            cls_s, cls_e = _py_node_span(cls, max_lines=0)
+            if (cls_e - cls_s + 1) <= max_lines:
+                spans.append((cls_s, cls_e))
+            elif init_fn is not None:
+                spans.append(_py_node_span(init_fn, max_lines=max_lines))
+            else:
+                spans.append(_py_node_span(cls, max_lines=max_lines))
+        return spans
+
+    cls = top_classes.get(symbol_name)
+    if cls is None:
+        return []
+    method_node = next(
+        (n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == attr_name),
+        None,
+    )
+    if method_node is None:
+        # Check same-file base classes
+        for base in cls.bases:
+            bn = _extract_py_annotation_name(base)
+            if bn and bn in top_classes:
+                method_node = next(
+                    (n for n in top_classes[bn].body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == attr_name),
+                    None,
+                )
+                if method_node is not None:
+                    break
+    if method_node is None:
+        return []
+
+    spans.append(_py_node_span(method_node, max_lines=max_lines))
+    if _is_py_abstract_or_stub_method(method_node):
+        # Penetrate ABC / stub to first concrete subclass in the same file so Reviewer sees real locking/flush semantics
+        concrete_candidates: list[tuple[int, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+        for other in tree.body:
+            if not isinstance(other, ast.ClassDef) or other.name == symbol_name:
+                continue
+            inherits = any(_extract_py_annotation_name(b) == symbol_name for b in other.bases)
+            for item in other.body:
+                if (
+                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and item.name == attr_name
+                    and not _is_py_abstract_or_stub_method(item)
+                ):
+                    concrete_candidates.append((0 if inherits else 1, item))
+                    break
+        if concrete_candidates:
+            concrete_candidates.sort(key=lambda pair: (pair[0], pair[1].lineno))
+            spans.append(_py_node_span(concrete_candidates[0][1], max_lines=min(45, max_lines)))
+    return spans
+
+
+def _extract_callee_contract_context(
+    ws: Path,
+    diff_bundle: dict,
+    *,
+    already_visible_by_file: dict[str, list[tuple[int, int]]] | None = None,
+    max_file_chars: int = 3500,
+    max_total_chars: int = 8000,
+    max_callee_lines: int = 60,
+) -> tuple[str, list[str]]:
+    """0-Token AST extraction of intra-repo callee contracts referenced by modified/added production Python code.
+
+    Returns ``(rendered_markdown, injected_headers)`` with strict deduplication against spans already
+    visible in the ``-U6`` diff, ``COMPLETE`` new files, or ``_extract_modified_function_context``.
+    Non-Python files and syntax errors degrade cleanly to ``("", [])``.
+    """
+    if max_total_chars <= 0 or max_file_chars <= 0:
+        return "", []
+    ws_root = ws.resolve()
+    touched_by_file, diff_visible = _collect_diff_touched_and_visible(diff_bundle, prod_only=True)
+    if not touched_by_file:
+        return "", []
+
+    vis_merged_by_file: dict[str, list[tuple[int, int]]] = {}
+    for rel, spans in diff_visible.items():
+        vis_merged_by_file.setdefault(rel, []).extend(spans)
+    for rel, spans in (already_visible_by_file or {}).items():
+        vis_merged_by_file.setdefault(rel, []).extend(spans)
+    vis_merged_by_file = {k: _merge_line_spans(v) for k, v in vis_merged_by_file.items()}
+
+    ast_cache: dict[str, tuple[list[str], ast.Module] | None] = {}
+    # Candidate entries: (priority, target_rel, symbol_name, attr_name)
+    candidates: list[tuple[int, str, str, str | None]] = []
+    seen_targets: set[tuple[str, str, str | None]] = set()
+
+    def _add_candidate(priority: int, target_rel: str, sym: str, attr: str | None) -> None:
+        if not target_rel or _is_secret_file_path(target_rel) or not _is_prod_code_path(target_rel):
+            return
+        key = (target_rel, sym, attr)
+        if key not in seen_targets:
+            seen_targets.add(key)
+            candidates.append((priority, target_rel, sym, attr))
+
+    for rel in sorted(touched_by_file.keys()):
+        if not rel.lower().endswith(".py"):
+            continue
+        parsed = _parse_py_file_cached(ws_root, rel, ast_cache)
+        if parsed is None:
+            continue
+        _lines, tree = parsed
+        t_lines = touched_by_file[rel]
+
+        # Build local import map: alias -> (target_rel, original_symbol_or_None)
+        import_map: dict[str, tuple[str, str | None]] = {}
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    tgt = _resolve_py_module_path(ws_root, rel, alias.name, 0)
+                    if tgt:
+                        local_name = alias.asname or alias.name.split(".")[0]
+                        import_map[local_name] = (tgt, None)
+            elif isinstance(node, ast.ImportFrom):
+                base_mod = node.module or ""
+                lvl = int(node.level or 0)
+                base_tgt = _resolve_py_module_path(ws_root, rel, base_mod, lvl) if (base_mod or lvl > 0) else None
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    local_name = alias.asname or alias.name
+                    sub_mod = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                    sub_tgt = _resolve_py_module_path(ws_root, rel, sub_mod, lvl)
+                    if base_tgt and not (sub_tgt and sub_tgt != base_tgt and base_tgt.endswith("/__init__.py")):
+                        import_map[local_name] = (base_tgt, alias.name)
+                    elif sub_tgt:
+                        import_map[local_name] = (sub_tgt, None)
+                    elif base_tgt:
+                        import_map[local_name] = (base_tgt, alias.name)
+
+        top_funcs = {
+            n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        top_classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+
+        def _extract_class_attr_types(cls_node: ast.ClassDef) -> dict[str, str]:
+            attr_types: dict[str, str] = {}
+            for item in cls_node.body:
+                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    tn = _extract_py_annotation_name(item.annotation)
+                    if tn:
+                        attr_types[item.target.id] = tn
+            init_fn = next(
+                (n for n in cls_node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "__init__"),
+                None,
+            )
+            if init_fn is not None:
+                param_types: dict[str, str] = {}
+                all_args = [*init_fn.args.posonlyargs, *init_fn.args.args, *init_fn.args.kwonlyargs]
+                for arg in all_args:
+                    tn = _extract_py_annotation_name(arg.annotation)
+                    if tn:
+                        param_types[arg.arg] = tn
+                for sub in ast.walk(init_fn):
+                    if isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Attribute):
+                        if isinstance(sub.target.value, ast.Name) and sub.target.value.id == "self":
+                            tn = _extract_py_annotation_name(sub.annotation)
+                            if tn:
+                                attr_types[sub.target.attr] = tn
+                    elif isinstance(sub, ast.Assign):
+                        val_type: str | None = None
+                        if isinstance(sub.value, ast.Name) and sub.value.id in param_types:
+                            val_type = param_types[sub.value.id]
+                        elif isinstance(sub.value, ast.Call):
+                            val_type = _extract_py_annotation_name(sub.value.func)
+                        if val_type:
+                            for tgt_node in sub.targets:
+                                if (
+                                    isinstance(tgt_node, ast.Attribute)
+                                    and isinstance(tgt_node.value, ast.Name)
+                                    and tgt_node.value.id == "self"
+                                ):
+                                    attr_types[tgt_node.attr] = val_type
+            return attr_types
+
+        def _scan_calls_in_node(
+            scan_node: ast.AST,
+            enclosing_cls: ast.ClassDef | None,
+            cls_attr_types: dict[str, str],
+        ) -> None:
+            for sub in ast.walk(scan_node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                fn = sub.func
+                # Case 1: self.<attr>.<method>(...)
+                if (
+                    isinstance(fn, ast.Attribute)
+                    and isinstance(fn.value, ast.Attribute)
+                    and isinstance(fn.value.value, ast.Name)
+                    and fn.value.value.id == "self"
+                ):
+                    attr_name = fn.value.attr
+                    method_name = fn.attr
+                    cls_name = cls_attr_types.get(attr_name)
+                    if cls_name:
+                        if cls_name in import_map:
+                            tgt_rel, orig_sym = import_map[cls_name]
+                            _add_candidate(0, tgt_rel, orig_sym or cls_name, method_name)
+                        elif cls_name in top_classes:
+                            _add_candidate(1, rel, cls_name, method_name)
+                    continue
+                # Case 2: self.<method>(...)
+                if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id == "self":
+                    if enclosing_cls is not None:
+                        _add_candidate(1, rel, enclosing_cls.name, fn.attr)
+                    continue
+                # Case 3: ImportedFunc(...) or same-file helper(...)
+                if isinstance(fn, ast.Name):
+                    if fn.id in import_map:
+                        tgt_rel, orig_sym = import_map[fn.id]
+                        if orig_sym:
+                            _add_candidate(0, tgt_rel, orig_sym, None)
+                    elif fn.id in top_funcs:
+                        _add_candidate(2, rel, fn.id, None)
+                    continue
+                # Case 4: ImportedCls.method(...) or ImportedMod.func(...)
+                if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and fn.value.id in import_map:
+                    tgt_rel, orig_sym = import_map[fn.value.id]
+                    if orig_sym is None:
+                        _add_candidate(0, tgt_rel, fn.attr, None)
+                    else:
+                        _add_candidate(0, tgt_rel, orig_sym, fn.attr)
+
+        for node in tree.body:
+            ns_ln = int(getattr(node, "lineno", 0) or 0)
+            ne_ln = int(getattr(node, "end_lineno", ns_ln) or ns_ln)
+            if not any(ns_ln <= ln <= ne_ln for ln in t_lines):
+                continue
+            if isinstance(node, ast.ClassDef):
+                attr_types = _extract_class_attr_types(node)
+                for item in node.body:
+                    is_ln = int(getattr(item, "lineno", 0) or 0)
+                    ie_ln = int(getattr(item, "end_lineno", is_ln) or is_ln)
+                    if any(is_ln <= ln <= ie_ln for ln in t_lines):
+                        _scan_calls_in_node(item, node, attr_types)
+            else:
+                _scan_calls_in_node(node, None, {})
+
+    if not candidates:
+        return "", []
+
+    # Resolve AST spans in strict priority order, filtering spans already visible in diff/func_ctx
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3] or ""))
+    intervals_by_file: dict[str, list[tuple[int, int]]] = {}
+    est_total = 0
+    for _prio, target_rel, sym, attr in candidates:
+        if est_total >= max_total_chars + 1500:
+            break
+        parsed = _parse_py_file_cached(ws_root, target_rel, ast_cache)
+        if parsed is None:
+            continue
+        src_lines, tree = parsed
+        sym_spans = _find_py_symbol_spans(tree, sym, attr_name=attr, max_lines=max_callee_lines)
+        vis_merged = vis_merged_by_file.get(target_rel) or []
+        for sp in sym_spans:
+            if _is_span_covered(sp, vis_merged):
+                continue
+            existing_file_spans = _merge_line_spans(intervals_by_file.get(target_rel) or [])
+            if _is_span_covered(sp, existing_file_spans):
+                continue
+            intervals_by_file.setdefault(target_rel, []).append(sp)
+            span_chars = sum(len(src_lines[i - 1]) + 8 for i in range(sp[0], min(sp[1], len(src_lines)) + 1)) + 64
+            est_total += span_chars
+
+    if not intervals_by_file:
+        return "", []
+
+    rendered = _render_source_excerpts(
+        ws_root,
+        intervals_by_file,
+        context_lines=0,
+        max_file_chars=max_file_chars,
+        max_total_chars=max_total_chars,
+        truncate_label="callee-contract",
+        prod_first=True,
+        include_omitted_manifest=False,
+    )
+    if not rendered:
+        return "", []
+    headers = [
+        f"{m.group(1)} (L{m.group(2)}-L{m.group(3)})"
+        for m in _RENDERED_EXCERPT_HDR_RE.finditer(rendered)
+    ]
+    return rendered, headers
+
+
+_TEST_ASSERT_LINE_RE = re.compile(
+    r"\b(?:assert|self\.assert\w+|expect\s*\(|pytest\.raises|assertRaises)\b"
+)
+_TEST_WEAKEN_RE = re.compile(
+    r"(?:@(?:unittest\.)?skip\b|skipTest\s*\(|pytest\.mark\.(?:skip|skipif|xfail)\b|"
+    r"\btime\.sleep\s*\(|\basyncio\.sleep\s*\(|\.(?:skip|only)\s*\(|\bx(?:it|describe|test)\s*\(|"
+    r"@Disabled\b|@Ignore\b)"
+)
+_NON_PY_TEST_DECL_RE = re.compile(
+    r"^\s*(?:(?:async\s+)?(?:it|test|describe)\s*\(\s*['\"`]([^'\"`]+)['\"`]|"
+    r"func\s+(Test[A-Za-z0-9_]+)\s*\(|"
+    r"(?:public\s+|private\s+)?void\s+(test[A-Za-z0-9_]+)\s*\()"
+)
+_TEST_IGNORED_CALLS = frozenset({
+    "len", "str", "int", "float", "bool", "dict", "list", "set", "tuple", "range", "enumerate",
+    "sorted", "min", "max", "sum", "any", "all", "isinstance", "issubclass", "type", "print",
+    "Path", "TemporaryDirectory", "MagicMock", "Mock", "patch", "loads", "dumps",
+})
+
+
+def _summarize_test_diff_entry(
+    ws: Path,
+    entry: dict,
+    patch_rel: str,
+    *,
+    threshold_bytes: int = 6000,
+) -> str | None:
+    """0-Token structured digest for large passing test diffs with strict anti-weakening circuit breakers.
+
+    Returns ``None`` (caller falls back to verbatim raw diff) whenever test weakening,
+    net assertion deletion, skip/sleep insertion, or parse failure is detected.
+    """
+    if not isinstance(entry, dict) or not entry.get("is_test"):
+        return None
+    rel = str(entry.get("path") or "").strip().replace("\\", "/")
+    if not rel or _is_secret_file_path(rel):
+        return None
+    raw_diff = str(entry.get("text") or "")
+    if not raw_diff:
+        return None
+    kind = str(entry.get("kind") or "")
+    is_new_file = kind == "New Untracked File"
+
+    added_lines = 0
+    removed_lines = 0
+    added_asserts = 0
+    removed_asserts = 0
+    touched_new_lines: set[int] = set()
+    added_body_lines: list[str] = []
+
+    if is_new_file:
+        body_lines = raw_diff.splitlines()[1:] if raw_diff.startswith("### New Untracked File:") else raw_diff.splitlines()
+        added_lines = len(body_lines)
+        for idx, ltxt in enumerate(body_lines, start=1):
+            touched_new_lines.add(idx)
+            added_body_lines.append(ltxt)
+            if _TEST_ASSERT_LINE_RE.search(ltxt):
+                added_asserts += 1
+            if _TEST_WEAKEN_RE.search(ltxt):
+                return None
+    else:
+        cur_new = 0
+        in_hunk = False
+        for line in raw_diff.splitlines():
+            hm = _HUNK_HEADER_RE.match(line)
+            if hm:
+                cur_new = int(hm.group(1))
+                in_hunk = True
+                continue
+            if not in_hunk:
+                continue
+            if line.startswith("+++ ") or line.startswith("--- ") or line.startswith("diff --git "):
+                in_hunk = False
+                continue
+            if line.startswith("+"):
+                added_lines += 1
+                code_ln = line[1:]
+                touched_new_lines.add(max(1, cur_new))
+                added_body_lines.append(code_ln)
+                if _TEST_ASSERT_LINE_RE.search(code_ln):
+                    added_asserts += 1
+                if _TEST_WEAKEN_RE.search(code_ln):
+                    return None
+                cur_new += 1
+            elif line.startswith("-"):
+                removed_lines += 1
+                code_ln = line[1:]
+                touched_new_lines.add(max(1, cur_new))
+                if _TEST_ASSERT_LINE_RE.search(code_ln):
+                    removed_asserts += 1
+            elif line.startswith(" "):
+                cur_new += 1
+
+    # Circuit breaker: never compress when net assertions decreased
+    if removed_asserts > added_asserts:
+        return None
+
+    raw_bytes = int(entry.get("prompt_bytes") or entry.get("bytes") or len(raw_diff.encode("utf-8")))
+    bullets: list[str] = []
+    ws_root = ws.resolve()
+    fpath = ws_root / rel
+
+    if rel.lower().endswith(".py") and fpath.is_file():
+        try:
+            resolved = fpath.resolve()
+            resolved.relative_to(ws_root)
+            src = resolved.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(src, filename=rel)
+        except Exception:
+            return None
+
+        fn_entries: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_entries.append((node.name, node))
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        fn_entries.append((f"{node.name}.{item.name}", item))
+
+        for label, fn in fn_entries:
+            fs, fe = _py_node_span(fn, max_lines=0)
+            hit_count = sum(1 for ln in touched_new_lines if fs <= ln <= fe)
+            if hit_count == 0:
+                continue
+            raises: list[str] = []
+            calls: list[str] = []
+            assert_cnt = 0
+            for sub in ast.walk(fn):
+                if isinstance(sub, ast.Assert):
+                    assert_cnt += 1
+                elif isinstance(sub, ast.Call):
+                    cf = sub.func
+                    cname = cf.attr if isinstance(cf, ast.Attribute) else (cf.id if isinstance(cf, ast.Name) else "")
+                    if not cname:
+                        continue
+                    if cname in ("assertRaises", "assertRaisesRegex", "raises"):
+                        assert_cnt += 1
+                        if sub.args:
+                            exc_nm = _extract_py_annotation_name(sub.args[0])
+                            if exc_nm and exc_nm not in raises:
+                                raises.append(exc_nm)
+                    elif cname.startswith("assert"):
+                        assert_cnt += 1
+                    elif cname not in _TEST_IGNORED_CALLS and not cname.startswith("_") and cname not in calls:
+                        calls.append(cname)
+            parts = [f"- `{label}` (L{fs}-L{fe}, touched~{hit_count}L)", f"asserts={assert_cnt}"]
+            if raises:
+                parts.append(f"raises=[{', '.join(raises[:8])}]")
+            if calls:
+                parts.append(f"calls=[{', '.join(calls[:8])}]")
+            bullets.append(" | ".join(parts))
+    else:
+        seen_names: set[str] = set()
+        for ltxt in added_body_lines:
+            m = _NON_PY_TEST_DECL_RE.match(ltxt)
+            if m:
+                nm = next((g for g in m.groups() if g), "")
+                if nm and nm not in seen_names:
+                    seen_names.add(nm)
+                    bullets.append(f"- `{nm}`")
+
+    if not bullets:
+        return None
+
+    header = (
+        f"### Test Diff Summary: {rel} (+{added_lines}/-{removed_lines} lines, raw={raw_bytes}B > 预算 {threshold_bytes}B；"
+        f"Phase 3.5 本地门禁全绿且无弱化信号，完整测试 Diff 见 `{patch_rel}`，仅怀疑覆盖缺口时按行号有界 `read_file`)"
+    )
+    if len(bullets) > 25:
+        bullets = [*bullets[:25], f"- ... (+{len(bullets) - 25} more test functions)"]
+    return header + "\n" + "\n".join(bullets)
+
+
 def _capture_task_diff_bundle(
     ws: Path,
     initial_dirty: list[str],
@@ -2504,15 +3237,268 @@ def _extract_patch_sections_by_file(patch_text: str) -> dict[str, str]:
     return {k: "\n".join(v) for k, v in sections.items()}
 
 
-def _compute_incremental_changed_files(prev_patch: str, curr_patch: str) -> list[str]:
-    """Return sorted relative file paths whose patch text changed between prev_patch and curr_patch."""
+_SNAPSHOT_OVERSIZED_SENTINEL = "__AGY_PDD_SNAPSHOT_OVERSIZED__"
+
+
+def _capture_round_file_snapshot(
+    ws: Path,
+    changed_files: list[str] | set[str] | tuple[str, ...],
+    max_file_bytes: int = 262_144,
+) -> dict[str, str | None]:
+    """Capture 0-Token per-file text snapshot for changed non-secret, non-binary files in a round."""
+    ws_root = ws.resolve()
+    snap: dict[str, str | None] = {}
+    for raw_rel in sorted({str(p or "").strip().replace("\\", "/") for p in (changed_files or []) if str(p or "").strip()}):
+        rel = _normalize_rel_path(raw_rel)
+        if not rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel) or ".." in Path(rel).parts:
+            continue
+        if _is_secret_file_path(rel):
+            continue
+        cand = ws_root / rel
+        if not cand.exists():
+            snap[rel] = None
+            continue
+        if not cand.is_file():
+            continue
+        try:
+            resolved = cand.resolve()
+            resolved_rel = resolved.relative_to(ws_root).as_posix()
+        except Exception:
+            continue
+        if _is_secret_file_path(resolved_rel):
+            continue
+        try:
+            raw_bytes = resolved.read_bytes()
+        except Exception:
+            continue
+        if b"\x00" in raw_bytes[:1024]:
+            continue
+        if max_file_bytes > 0 and len(raw_bytes) > max_file_bytes:
+            snap[resolved_rel] = _SNAPSHOT_OVERSIZED_SENTINEL
+            continue
+        snap[resolved_rel] = raw_bytes.decode("utf-8", errors="replace")
+    return snap
+
+
+def _save_round_file_snapshot(path: Path, round_num: int, snapshot: dict[str, str | None]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "round": int(round_num),
+        "files": snapshot,
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _load_round_file_snapshot(path: Path) -> dict[str, str | None] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        return None
+    out: dict[str, str | None] = {}
+    for k, v in data["files"].items():
+        if isinstance(k, str) and (v is None or isinstance(v, str)):
+            out[k] = v
+    return out
+
+
+def _read_git_head_file_text(ws: Path | None, rel_path: str, max_file_bytes: int = 262_144) -> str | None:
+    if ws is None or not rel_path or _is_secret_file_path(rel_path):
+        return None
+    try:
+        rc, out, _ = _run_git_raw(ws, ["show", f"HEAD:{rel_path}"])
+    except Exception:
+        return None
+    if rc != 0:
+        return None
+    raw = out.encode("utf-8", errors="replace")
+    if b"\x00" in raw[:1024]:
+        return None
+    if max_file_bytes > 0 and len(raw) > max_file_bytes:
+        return _SNAPSHOT_OVERSIZED_SENTINEL
+    return out
+
+
+def _read_workspace_file_text_safe(ws: Path | None, rel_path: str, max_file_bytes: int = 262_144) -> str | None:
+    if ws is None or not rel_path or _is_secret_file_path(rel_path):
+        return None
+    ws_root = ws.resolve()
+    cand = ws_root / rel_path
+    if not cand.is_file():
+        return None
+    try:
+        resolved = cand.resolve()
+        resolved_rel = resolved.relative_to(ws_root).as_posix()
+        if _is_secret_file_path(resolved_rel):
+            return None
+        raw = resolved.read_bytes()
+    except Exception:
+        return None
+    if b"\x00" in raw[:1024]:
+        return None
+    if max_file_bytes > 0 and len(raw) > max_file_bytes:
+        return _SNAPSHOT_OVERSIZED_SENTINEL
+    return raw.decode("utf-8", errors="replace")
+
+
+def _compute_snapshot_incremental_diff(
+    prev_snapshot: dict[str, str | None],
+    curr_snapshot: dict[str, str | None],
+    *,
+    prev_round: int = 1,
+    curr_round: int = 2,
+    prev_patch: str = "",
+    curr_patch: str = "",
+    ws: Path | None = None,
+    prod_only: bool = False,
+    context_lines: int = 4,
+    max_chars: int = 16000,
+) -> tuple[str, int, list[str]]:
+    """Compute real per-file unified diff between two round snapshots (production files prioritized)."""
+    all_paths = sorted(
+        set(prev_snapshot.keys()) | set(curr_snapshot.keys()),
+        key=lambda p: (0 if _is_prod_code_path(p) else (1 if _is_test_path(p) else 2), p),
+    )
+    prev_patch_map: dict[str, str] | None = None
+    curr_patch_map: dict[str, str] | None = None
+
+    file_sections: list[tuple[str, str, int, int]] = []
+    changed_files: list[str] = []
+    for rel in all_paths:
+        if prod_only and not _is_prod_code_path(rel):
+            continue
+        in_prev = rel in prev_snapshot
+        in_curr = rel in curr_snapshot
+        if in_prev:
+            prev_val = prev_snapshot[rel]
+        else:
+            prev_val = _read_git_head_file_text(ws, rel)
+        if in_curr:
+            curr_val = curr_snapshot[rel]
+        else:
+            curr_val = _read_workspace_file_text_safe(ws, rel)
+
+        if prev_val == _SNAPSHOT_OVERSIZED_SENTINEL or curr_val == _SNAPSHOT_OVERSIZED_SENTINEL:
+            if prev_patch_map is None:
+                prev_patch_map = _extract_patch_sections_by_file(prev_patch)
+                curr_patch_map = _extract_patch_sections_by_file(curr_patch)
+            p_sec = (prev_patch_map or {}).get(rel, "")
+            c_sec = (curr_patch_map or {}).get(rel, "")
+            if p_sec == c_sec:
+                continue
+            delta_lines = list(
+                difflib.unified_diff(
+                    p_sec.splitlines(),
+                    c_sec.splitlines(),
+                    fromfile=f"a/{rel} (R{prev_round} patch)",
+                    tofile=f"b/{rel} (R{curr_round} patch)",
+                    n=3,
+                    lineterm="",
+                )
+            )
+        else:
+            if prev_val == curr_val:
+                continue
+            from_label = "/dev/null" if prev_val is None else f"a/{rel} (R{prev_round})"
+            to_label = "/dev/null" if curr_val is None else f"b/{rel} (R{curr_round})"
+            delta_lines = list(
+                difflib.unified_diff(
+                    (prev_val or "").splitlines(),
+                    (curr_val or "").splitlines(),
+                    fromfile=from_label,
+                    tofile=to_label,
+                    n=context_lines,
+                    lineterm="",
+                )
+            )
+        if not delta_lines:
+            continue
+        adds = sum(1 for ln in delta_lines if ln.startswith("+") and not ln.startswith("+++ "))
+        dels = sum(1 for ln in delta_lines if ln.startswith("-") and not ln.startswith("--- "))
+        changed_files.append(rel)
+        file_sections.append((rel, "\n".join(delta_lines), adds, dels))
+
+    if not file_sections:
+        return _NO_INCREMENTAL_DIFF_MARKER, 0, []
+
+    full_text = "\n".join(sec for _, sec, _, _ in file_sections)
+    raw_bytes = len(full_text.encode("utf-8"))
+    if max_chars <= 0 or len(full_text) <= max_chars:
+        return full_text, raw_bytes, sorted(changed_files)
+
+    kept: list[str] = []
+    omitted_notes: list[str] = []
+    used = 0
+    for idx, (rel, sec, adds, dels) in enumerate(file_sections):
+        sep = 1 if kept else 0
+        if used + sep + len(sec) <= max_chars:
+            kept.append(sec)
+            used += sep + len(sec)
+        elif idx == 0:
+            kept.append(sec[:max_chars] + "\n... [incremental diff truncated]")
+            used = max_chars
+        else:
+            omitted_notes.append(
+                f"... [omitted from incremental diff due to budget: {rel} (+{adds}/-{dels} lines); use bounded read_file if needed]"
+            )
+    rendered = "\n".join(kept)
+    if omitted_notes:
+        rendered = rendered + "\n" + "\n".join(omitted_notes)
+    return rendered, raw_bytes, sorted(changed_files)
+
+
+def _compute_incremental_changed_files(
+    prev_patch: str,
+    curr_patch: str,
+    *,
+    prev_snapshot: dict[str, str | None] | None = None,
+    curr_snapshot: dict[str, str | None] | None = None,
+    ws: Path | None = None,
+) -> list[str]:
+    """Return sorted relative file paths whose content changed between rounds."""
+    if prev_snapshot is not None and curr_snapshot is not None:
+        _, _, changed = _compute_snapshot_incremental_diff(
+            prev_snapshot,
+            curr_snapshot,
+            prev_patch=prev_patch,
+            curr_patch=curr_patch,
+            ws=ws,
+            max_chars=0,
+        )
+        return changed
     prev_map = _extract_patch_sections_by_file(prev_patch)
     curr_map = _extract_patch_sections_by_file(curr_patch)
     return sorted(p for p in (set(prev_map) | set(curr_map)) if prev_map.get(p) != curr_map.get(p))
 
 
-def _compute_prod_incremental_bytes(prev_patch: str, curr_patch: str) -> int:
+def _compute_prod_incremental_bytes(
+    prev_patch: str,
+    curr_patch: str,
+    *,
+    prev_snapshot: dict[str, str | None] | None = None,
+    curr_snapshot: dict[str, str | None] | None = None,
+    prev_round: int = 1,
+    curr_round: int = 2,
+    ws: Path | None = None,
+) -> int:
     """Compute UTF-8 byte size of incremental unified diff across production files only."""
+    if prev_snapshot is not None and curr_snapshot is not None:
+        _, raw_bytes, _ = _compute_snapshot_incremental_diff(
+            prev_snapshot,
+            curr_snapshot,
+            prev_round=prev_round,
+            curr_round=curr_round,
+            prev_patch=prev_patch,
+            curr_patch=curr_patch,
+            ws=ws,
+            prod_only=True,
+            max_chars=0,
+        )
+        return raw_bytes
     prev_prod = _extract_prod_patch_text(prev_patch)
     curr_prod = _extract_prod_patch_text(curr_patch)
     if not prev_prod and not curr_prod:
@@ -2537,8 +3523,28 @@ def _compute_prod_incremental_bytes(prev_patch: str, curr_patch: str) -> int:
 
 
 def _compute_incremental_patch_with_bytes(
-    prev_patch: str, curr_patch: str, max_chars: int = 16000
+    prev_patch: str,
+    curr_patch: str,
+    max_chars: int = 16000,
+    *,
+    prev_snapshot: dict[str, str | None] | None = None,
+    curr_snapshot: dict[str, str | None] | None = None,
+    prev_round: int = 1,
+    curr_round: int = 2,
+    ws: Path | None = None,
 ) -> tuple[str, int]:
+    if prev_snapshot is not None and curr_snapshot is not None:
+        rendered, raw_bytes, _ = _compute_snapshot_incremental_diff(
+            prev_snapshot,
+            curr_snapshot,
+            prev_round=prev_round,
+            curr_round=curr_round,
+            prev_patch=prev_patch,
+            curr_patch=curr_patch,
+            ws=ws,
+            max_chars=max_chars,
+        )
+        return rendered, raw_bytes
     if not prev_patch:
         return curr_patch[:max_chars], len(curr_patch.encode("utf-8"))
     delta = "\n".join(
@@ -2683,6 +3689,29 @@ _HIGH_RISK_REQ_RE = re.compile(
     r"(?:并发|竞态|死锁|锁序|分布式锁|状态机|鉴权|权限体系|越权|清结算|数据库迁移|表结构迁移|安全漏洞|注入漏洞|加解密|密钥轮换|concurrency|deadlock|race condition|distributed lock|state machine|auth(?:entication|orization)?\s+(?:refactor|flow|system|middleware|rewrite|bypass)|rbac|oauth|jwt|sql injection|privilege escalation|xss|csrf|ssrf|schema migration)",
     re.IGNORECASE,
 )
+_STATE_MUTATION_REQ_RE = re.compile(
+    r"(?:批量|原子|回滚|事务|幂等|脱敏|持久化|冻结|转账|状态机|并发|锁|配额|审计|"
+    r"batch|atomic|rollback|transaction|idempoten|redact|sanitiz|persist|freeze|transfer|quota|audit|lock|concurren)",
+    re.IGNORECASE,
+)
+
+
+def _needs_cross_layer_contract_check(
+    tier: str,
+    requirement: str,
+    target_files: list[str] | None = None,
+) -> bool:
+    """Return True when Tier L or multi-file/state-mutating Tier M benefits from shift-left contract self-checks."""
+    t = str(tier or "").strip().upper()
+    if t == "L":
+        return True
+    if t != "M":
+        return False
+    prod_targets = [f for f in (target_files or []) if _is_prod_code_path(str(f))]
+    if len(prod_targets) >= 3:
+        return True
+    req_txt = requirement or ""
+    return bool(_HIGH_RISK_REQ_RE.search(req_txt) or _STATE_MUTATION_REQ_RE.search(req_txt))
 
 
 def _extract_added_lines_by_file(diff_bundle: dict) -> dict[str, set[int]]:
@@ -3742,7 +4771,7 @@ def _check_invalid_unittest_k_expr(cmd: str) -> str | None:
 PLAN_MAX_RECOMMENDED_CHARS = 7500
 
 
-def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fast_cmds: list[str], full_cmds: list[str], parallel_groups: list[dict], target_ranges: list[str] | None = None) -> dict:
+def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fast_cmds: list[str], full_cmds: list[str], parallel_groups: list[dict], target_ranges: list[str] | None = None, callee_ranges: list[str] | None = None) -> dict:
     ac_ids = sorted(set(re.findall(r"\bAC-\d+\b", plan_md)))
     warnings: list[str] = []
     if not ac_ids:
@@ -3812,6 +4841,11 @@ def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fa
         for r in (target_ranges or [])
         if isinstance(r, str) and str(r).strip()
     ]
+    clean_callee_ranges = [
+        str(r).strip()
+        for r in (callee_ranges or [])
+        if isinstance(r, str) and str(r).strip()
+    ]
 
     return {
         "contract_ok": len(warnings) == 0,
@@ -3824,6 +4858,7 @@ def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fa
         "full_verify_commands": clean_full,
         "parallel_groups": valid_groups,
         "target_ranges": clean_target_ranges,
+        "callee_ranges": clean_callee_ranges,
     }
 
 
@@ -3858,10 +4893,19 @@ def _write_impl_handoff(
     raw_summary = str(impl_res.get("summary") or "").strip()
     if raw_impl_md:
         body = raw_impl_md
-    elif raw_summary:
-        body = f"# Implementation Handoff (Round {round_num})\n\n{raw_summary}"
     else:
-        body = f"# Implementation Handoff (Round {round_num})"
+        changed_list = diff_bundle.get("changed_files") or []
+        changed_line = (
+            f"\n\n- **变更文件 ({len(changed_list)})**: "
+            + ", ".join(f"`{f}`" for f in changed_list[:20])
+            + (f" (+{len(changed_list) - 20} more)" if len(changed_list) > 20 else "")
+            if changed_list
+            else ""
+        )
+        if raw_summary:
+            body = f"# Implementation Handoff (Round {round_num})\n\n{raw_summary}{changed_line}"
+        else:
+            body = f"# Implementation Handoff (Round {round_num}){changed_line}"
     appendix = ["\n\n---\n## 附录：自动采集的 Git 变更与本地门禁"]
     if diff_bundle.get("branch"):
         appendix.append(f"- **Branch**: `{diff_bundle['branch']}`")
@@ -4175,8 +5219,16 @@ def _render_source_excerpts(
     truncate_label: str,
     prod_first: bool = False,
     include_omitted_manifest: bool = False,
+    coalesce_small_file_max_lines: int = 0,
+    coalesce_coverage_max_lines: int = 360,
+    coalesce_coverage_ratio: float = 0.55,
 ) -> str:
-    """Render merged ±context_lines numbered source snippets within per-file and total char budgets."""
+    """Render merged ±context_lines numbered source snippets within per-file and total char budgets.
+
+    When ``coalesce_small_file_max_lines > 0``, uses a two-pass slack-funded algorithm so small
+    (or high-coverage) production files expand to full ``COMPLETE`` blocks only from remaining
+    total budget slack—never evicting base planned target anchors of other files.
+    """
     if not intervals_by_file:
         return ""
 
@@ -4185,6 +5237,11 @@ def _render_source_excerpts(
         if prod_first
         else sorted(intervals_by_file.keys())
     )
+
+    def _render_section(rel_p: str, file_lines: list[str], s_ln: int, e_ln: int, complete_tag: bool = False) -> str:
+        snippet_lines = [f"{ln:4d} | {file_lines[ln - 1]}" for ln in range(s_ln, e_ln + 1)]
+        suffix = " · COMPLETE" if complete_tag else ""
+        return f"### `{rel_p}` (L{s_ln}-L{e_ln}{suffix})\n```text\n" + "\n".join(snippet_lines) + "\n```"
 
     # Pre-merge ranges per valid file so budget truncation can emit an exact omitted-ranges manifest
     prepared: list[tuple[str, list[str], list[tuple[int, int]]]] = []
@@ -4217,6 +5274,56 @@ def _render_source_excerpts(
                 merged_ranges.append((s, e))
         prepared.append((rel_path, lines, merged_ranges))
 
+    mark_complete = coalesce_small_file_max_lines > 0
+    if mark_complete and prepared and max_total_chars > 0:
+        # Pass 1: reserve guaranteed base cost of every file's merged anchors
+        base_lens: list[int] = []
+        for rel_path, lines, merged_ranges in prepared:
+            total_lines = len(lines)
+            base_block = "\n\n".join(
+                _render_section(
+                    rel_path,
+                    lines,
+                    s,
+                    e,
+                    complete_tag=(len(merged_ranges) == 1 and s == 1 and e == total_lines),
+                )
+                for s, e in merged_ranges
+            )
+            base_lens.append(min(max_file_chars, len(base_block)))
+        base_total = sum(base_lens) + 2 * max(0, len(prepared) - 1)
+        slack = max(0, max_total_chars - base_total)
+
+        # Pass 2: expand eligible small/high-coverage production files strictly from slack (smallest delta first)
+        if slack > 0:
+            candidates: list[tuple[int, int]] = []
+            for idx, (rel_path, lines, merged_ranges) in enumerate(prepared):
+                if _is_test_path(rel_path) or _is_doc_path(rel_path):
+                    continue
+                total_lines = len(lines)
+                if len(merged_ranges) == 1 and merged_ranges[0] == (1, total_lines):
+                    continue
+                covered_lines = sum(e - s + 1 for s, e in merged_ranges)
+                eligible = (total_lines <= coalesce_small_file_max_lines) or (
+                    coalesce_coverage_max_lines > 0
+                    and total_lines <= coalesce_coverage_max_lines
+                    and (covered_lines / total_lines) >= coalesce_coverage_ratio
+                )
+                if not eligible:
+                    continue
+                full_sec = _render_section(rel_path, lines, 1, total_lines, complete_tag=True)
+                full_len = len(full_sec)
+                if full_len > max_file_chars:
+                    continue
+                delta = max(0, full_len - base_lens[idx])
+                candidates.append((delta, idx))
+            candidates.sort()
+            for delta, idx in candidates:
+                if delta <= slack:
+                    rel_path, lines, _ = prepared[idx]
+                    prepared[idx] = (rel_path, lines, [(1, len(lines))])
+                    slack -= delta
+
     blocks: list[str] = []
     omitted_ranges: list[str] = []
     total_used = 0
@@ -4233,12 +5340,15 @@ def _render_source_excerpts(
         file_budget = min(max_file_chars, max_total_chars - total_used)
         file_parts: list[str] = []
         file_used = 0
+        total_lines = len(lines)
         for r_idx, (s, e) in enumerate(merged_ranges):
-            snippet_lines = [f"{ln:4d} | {lines[ln - 1]}" for ln in range(s, e + 1)]
-            section = f"### `{rel_path}` (L{s}-L{e})\n```text\n" + "\n".join(snippet_lines) + "\n```"
+            is_full_file = mark_complete and s == 1 and e == total_lines
+            section = _render_section(rel_path, lines, s, e, complete_tag=is_full_file)
             if file_used + len(section) > file_budget:
                 remain = max(0, file_budget - file_used - 80)
                 if remain > 120:
+                    if is_full_file:
+                        section = _render_section(rel_path, lines, s, e, complete_tag=False)
                     nl_pos = section.rfind("\n", 0, remain)
                     clipped = section[:nl_pos] if nl_pos > 40 else section[:remain]
                     file_parts.append(clipped + f"\n... [truncated; `{rel_path}`]\n```")
@@ -4332,7 +5442,10 @@ def _extract_target_range_excerpts(
     target_ranges: list[str] | None,
     context_lines: int = 15,
     max_file_chars: int = 14000,
-    max_total_chars: int = 32000,
+    max_total_chars: int = 38000,
+    coalesce_small_file_max_lines: int = 0,
+    coalesce_coverage_max_lines: int = 360,
+    coalesce_coverage_ratio: float = 0.55,
 ) -> str:
     """0-Token extraction of merged ±context_lines numbered source snippets for planned target_ranges."""
     if not target_ranges:
@@ -4382,6 +5495,182 @@ def _extract_target_range_excerpts(
         truncate_label="target",
         prod_first=True,
         include_omitted_manifest=True,
+        coalesce_small_file_max_lines=coalesce_small_file_max_lines,
+        coalesce_coverage_max_lines=coalesce_coverage_max_lines,
+        coalesce_coverage_ratio=coalesce_coverage_ratio,
+    )
+
+
+_CALLEE_INFRA_NAME_RE = re.compile(
+    r"(?:storage|store|audit|quota|idempotenc|lock|auth|tx|transaction|db|repo|cache|client|state|config|guard|ledger)",
+    re.IGNORECASE,
+)
+
+
+def _extract_work_callee_excerpts(
+    ws: Path,
+    planned_files: list[str] | None,
+    callee_ranges: list[str] | None,
+    *,
+    already_injected_text: str = "",
+    context_lines: int = 8,
+    max_file_chars: int = 4500,
+    max_total_chars: int = 10000,
+    small_callee_max_lines: int = 160,
+) -> str:
+    """0-Token read-only dependency contract pre-injection for Work Agent R1.
+
+    Combines Planner-declared ``callee_ranges`` (highest priority) with 0-Token AST
+    intra-repo import backfill from ``planned_files``, strictly excluding files/spans
+    already injected in ``r1_target_excerpts`` and all secret/binary/out-of-repo files.
+    """
+    if max_total_chars <= 0 or max_file_chars <= 0:
+        return ""
+    ws_root = ws.resolve()
+    already_spans, already_complete = _extract_rendered_excerpt_spans(already_injected_text)
+    planned_set = {
+        _normalize_rel_path(re.sub(r"^(?:new:|create:)\s*", "", str(p).strip(), flags=re.IGNORECASE).split(" ", 1)[0].strip("`"))
+        for p in (planned_files or [])
+        if str(p).strip()
+    }
+
+    intervals_by_file: dict[str, list[tuple[int, int]]] = {}
+    explicit_files: set[str] = set()
+
+    # Source 1: Planner-declared explicit callee_ranges
+    for raw in (callee_ranges or []):
+        if not isinstance(raw, str):
+            continue
+        m = _TARGET_RANGE_RE.match(raw.strip())
+        if not m:
+            continue
+        rel_raw = m.group(1).strip().strip("`").replace("\\", "/")
+        while rel_raw.startswith("./"):
+            rel_raw = rel_raw[2:]
+        if not rel_raw or rel_raw.startswith("/") or re.match(r"^[A-Za-z]:", rel_raw):
+            continue
+        if ".." in Path(rel_raw).parts or _is_secret_file_path(rel_raw):
+            continue
+        start = max(1, int(m.group(2)))
+        end = int(m.group(3)) if m.group(3) is not None else start
+        if start > end:
+            start, end = end, start
+        cand = ws_root / rel_raw
+        if not cand.is_file():
+            continue
+        try:
+            resolved_rel = cand.resolve().relative_to(ws_root).as_posix()
+        except Exception:
+            continue
+        if _is_secret_file_path(resolved_rel) or resolved_rel in already_complete:
+            continue
+        if _is_span_covered((start, end), already_spans.get(resolved_rel) or []):
+            continue
+        intervals_by_file.setdefault(resolved_rel, []).append((start, end))
+        explicit_files.add(resolved_rel)
+
+    # Source 2: 0-Token AST intra-repo import backfill from planned production Python files
+    ast_cache: dict[str, tuple[list[str], ast.Module] | None] = {}
+    ref_counts: dict[str, int] = {}
+    for p_rel in sorted(planned_set):
+        if not p_rel.lower().endswith(".py") or not _is_prod_code_path(p_rel):
+            continue
+        parsed = _parse_py_file_cached(ws_root, p_rel, ast_cache)
+        if parsed is None:
+            continue
+        _lines, tree = parsed
+        file_deps: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    tgt = _resolve_py_module_path(ws_root, p_rel, alias.name, 0)
+                    if tgt:
+                        file_deps.add(tgt)
+            elif isinstance(node, ast.ImportFrom):
+                base_mod = node.module or ""
+                lvl = int(node.level or 0)
+                if base_mod or lvl > 0:
+                    tgt = _resolve_py_module_path(ws_root, p_rel, base_mod, lvl)
+                    if tgt:
+                        file_deps.add(tgt)
+        for dep in file_deps:
+            if (
+                dep in planned_set
+                or dep in already_complete
+                or dep in explicit_files
+                or not _is_prod_code_path(dep)
+                or _is_secret_file_path(dep)
+                or dep.endswith("/__init__.py")
+                or dep == "__init__.py"
+            ):
+                continue
+            ref_counts[dep] = ref_counts.get(dep, 0) + 1
+
+    if ref_counts:
+        ranked_deps: list[tuple[int, int, int, str, int]] = []
+        for dep, cnt in ref_counts.items():
+            parsed = _parse_py_file_cached(ws_root, dep, ast_cache)
+            if parsed is None:
+                continue
+            dep_lines, _dep_tree = parsed
+            n_lines = len(dep_lines)
+            if n_lines == 0:
+                continue
+            infra_hit = 0 if _CALLEE_INFRA_NAME_RE.search(dep) else 1
+            ranked_deps.append((infra_hit, -cnt, n_lines, dep, n_lines))
+        ranked_deps.sort()
+        est_auto = 0
+        for _infra, _neg_cnt, _n_l, dep, n_lines in ranked_deps[:5]:
+            if est_auto >= max_total_chars:
+                break
+            parsed = _parse_py_file_cached(ws_root, dep, ast_cache)
+            if parsed is None:
+                continue
+            dep_lines, dep_tree = parsed
+            if n_lines <= small_callee_max_lines:
+                sp = (1, n_lines)
+                if not _is_span_covered(sp, already_spans.get(dep) or []):
+                    intervals_by_file.setdefault(dep, []).append(sp)
+                    est_auto += sum(len(l) + 8 for l in dep_lines) + 80
+            else:
+                # Larger dependency module: inject top interface class / key locking or commit methods (capped <=110 lines)
+                key_spans: list[tuple[int, int]] = []
+                used_lines = 0
+                for node in dep_tree.body:
+                    if isinstance(node, ast.ClassDef):
+                        # Include class header + key methods matching infra/commit/lock/record/check/reserve/get/put
+                        for item in node.body:
+                            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                                if re.search(
+                                    r"(?:lock|commit|flush|record|check|consume|reserve|release|hash|validate|put_|append_|get_|set_)",
+                                    item.name,
+                                    re.IGNORECASE,
+                                ):
+                                    sp = _py_node_span(item, max_lines=35)
+                                    sp_len = sp[1] - sp[0] + 1
+                                    if used_lines + sp_len <= 110:
+                                        key_spans.append(sp)
+                                        used_lines += sp_len
+                if not key_spans:
+                    key_spans = [(1, min(n_lines, 90))]
+                for sp in _merge_line_spans(key_spans):
+                    if not _is_span_covered(sp, already_spans.get(dep) or []):
+                        intervals_by_file.setdefault(dep, []).append(sp)
+                        est_auto += sum(len(dep_lines[i - 1]) + 8 for i in range(sp[0], min(sp[1], n_lines) + 1)) + 64
+
+    if not intervals_by_file:
+        return ""
+    return _render_source_excerpts(
+        ws_root,
+        intervals_by_file,
+        context_lines=context_lines,
+        max_file_chars=max_file_chars,
+        max_total_chars=max_total_chars,
+        truncate_label="callee",
+        prod_first=True,
+        include_omitted_manifest=False,
+        coalesce_small_file_max_lines=small_callee_max_lines,
+        coalesce_coverage_max_lines=0,
     )
 
 
@@ -4952,21 +6241,27 @@ dual_session_min_files = int(args.get("dual_session_min_files", 10))
 dual_session_min_files_prod_patch_bytes = int(args.get("dual_session_min_files_prod_patch_bytes", 35_000))
 r1_single_turn_max_bytes = int(args.get("r1_single_turn_max_bytes", 15_000))
 r1_single_turn_max_prod_files = int(args.get("r1_single_turn_max_prod_files", 3))
-r1_tier_m_single_turn_max_prod_bytes = int(args.get("r1_tier_m_single_turn_max_prod_bytes", 20_000))
-r1_tier_m_single_turn_max_payload_tokens = int(args.get("r1_tier_m_single_turn_max_payload_tokens", 25_000))
+r1_tier_m_single_turn_max_prod_files = int(args.get("r1_tier_m_single_turn_max_prod_files", 8))
+r1_tier_m_single_turn_max_prod_bytes = int(args.get("r1_tier_m_single_turn_max_prod_bytes", 30_000))
+r1_tier_m_single_turn_max_payload_tokens = int(args.get("r1_tier_m_single_turn_max_payload_tokens", 28_000))
 p2_light_work_max_items = int(args.get("p2_light_work_max_items", 2))
 p2_light_work_localized_max_items = int(args.get("p2_light_work_localized_max_items", 4))
 p2_single_turn_max_bytes = int(args.get("p2_single_turn_max_bytes", 30_000))
 p2_single_turn_prod_max_bytes = int(args.get("p2_single_turn_prod_max_bytes", 18_000))
 r2_reboot_single_turn_max_prod_bytes = int(args.get("r2_reboot_single_turn_max_prod_bytes", 15_000))
+r2_warm_single_turn_max_prod_bytes = int(args.get("r2_warm_single_turn_max_prod_bytes", 15_000))
 standards_max_chars = int(args.get("standards_max_chars", 18000))
 work_standards_max_chars = int(args.get("work_standards_max_chars", 8000))
 recheck_standards_max_chars = int(args.get("recheck_standards_max_chars", 4000))
 target_range_context_lines = int(args.get("target_range_context_lines", 15))
 target_range_max_file_chars = int(args.get("target_range_max_file_chars", 14000))
-target_range_max_total_chars = int(args.get("target_range_max_total_chars", 32000))
+target_range_max_total_chars = int(args.get("target_range_max_total_chars", 38000))
+target_range_coalesce_max_lines = int(args.get("target_range_coalesce_max_lines", 260))
+work_callee_max_total_chars = int(args.get("work_callee_max_total_chars", 10000))
 new_file_inline_max_chars = int(args.get("new_file_inline_max_chars", 24000))
 prod_func_context_max_chars = int(args.get("prod_func_context_max_chars", 16000))
+callee_contract_max_chars = int(args.get("callee_contract_max_chars", 8000))
+test_diff_inline_max_bytes = int(args.get("test_diff_inline_max_bytes", 6000))
 inline_diff_max_bytes = int(args.get("inline_diff_max_bytes", 45_000))
 force_dual_session_review = bool(args.get("force_dual_session_review", False))
 commit_mode = str(args.get("commit_mode") or "auto").strip().lower()
@@ -5302,6 +6597,7 @@ state["context_policy"] = {
     "dual_session_min_files_prod_patch_bytes": dual_session_min_files_prod_patch_bytes,
     "r1_single_turn_max_bytes": r1_single_turn_max_bytes,
     "r1_single_turn_max_prod_files": r1_single_turn_max_prod_files,
+    "r1_tier_m_single_turn_max_prod_files": r1_tier_m_single_turn_max_prod_files,
     "r1_tier_m_single_turn_max_prod_bytes": r1_tier_m_single_turn_max_prod_bytes,
     "r1_tier_m_single_turn_max_payload_tokens": r1_tier_m_single_turn_max_payload_tokens,
     "p2_light_work_max_items": p2_light_work_max_items,
@@ -5309,14 +6605,19 @@ state["context_policy"] = {
     "p2_single_turn_max_bytes": p2_single_turn_max_bytes,
     "p2_single_turn_prod_max_bytes": p2_single_turn_prod_max_bytes,
     "r2_reboot_single_turn_max_prod_bytes": r2_reboot_single_turn_max_prod_bytes,
+    "r2_warm_single_turn_max_prod_bytes": r2_warm_single_turn_max_prod_bytes,
     "standards_max_chars": standards_max_chars,
     "work_standards_max_chars": work_standards_max_chars,
     "recheck_standards_max_chars": recheck_standards_max_chars,
     "target_range_context_lines": target_range_context_lines,
     "target_range_max_file_chars": target_range_max_file_chars,
     "target_range_max_total_chars": target_range_max_total_chars,
+    "target_range_coalesce_max_lines": target_range_coalesce_max_lines,
+    "work_callee_max_total_chars": work_callee_max_total_chars,
     "new_file_inline_max_chars": new_file_inline_max_chars,
     "prod_func_context_max_chars": prod_func_context_max_chars,
+    "callee_contract_max_chars": callee_contract_max_chars,
+    "test_diff_inline_max_bytes": test_diff_inline_max_bytes,
     "local_gate_mode": local_gate_mode,
     "local_gate_parallel_grace_seconds": local_gate_parallel_grace_seconds,
     "inline_diff_max_bytes": inline_diff_max_bytes,
@@ -5483,6 +6784,11 @@ PLAN_SCHEMA = {
             "type": "array",
             "items": {"type": "string"},
         },
+        "callee_ranges": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional read-only key dependency/callee contract ranges (up to 6, e.g. ['src/pkg/audit.py:55-95']) called by planned changes, for 0-Token read-only pre-injection into Work Agent R1.",
+        },
         "summary": {"type": "string"},
     },
 }
@@ -5551,7 +6857,8 @@ LEAN_IMPL_SCHEMA = {
     },
 }
 
-active_impl_schema = LEAN_IMPL_SCHEMA if is_lean_profile else IMPL_SCHEMA
+compact_impl_handoff = profile != "quality"
+active_impl_schema = LEAN_IMPL_SCHEMA if compact_impl_handoff else IMPL_SCHEMA
 
 ISSUE_ITEM_SCHEMA = {
     "anyOf": [
@@ -6228,12 +7535,22 @@ try:
             if (is_lean_profile or tier in ("S", "M"))
             else f"硬目标 `<= {plan_max_chars:,}` 字符（严禁写完整实现代码或冗长背景复述），超 `7,500` 字符将触发契约告警"
         )
+        needs_planner_contract_check = (
+            (tier == "L" and not enable_plan_critique)
+            or (tier == "M" and _needs_cross_layer_contract_check(tier, requirement, discovered_req_files))
+        )
+        contract_check_title = (
+            "Tier L 架构自检红线（已替代独立 Plan Critic；落盘前在思考内完成核对，并将关键约束简明写入「关键契约与防漏」，严禁展开冗长正文）"
+            if tier == "L"
+            else "跨层与原子性契约自检红线（落盘前在思考内完成核对，并将关键约束简明写入「关键契约与防漏」，严禁展开冗长正文）"
+        )
         tier_l_self_check_note = (
-            "\n6. **Tier L 架构自检红线（已替代独立 Plan Critic；落盘前在思考内完成核对，严禁在正文中冗长展开）**："
-            "① 全仓调用方与向后兼容边界是否无遗漏；"
-            "② 并发锁序、状态机终态/幂等性、原子持久化与异常链（`raise ... from exc`）是否闭环；"
-            "③ 每条 `AC-*` 是否具备确定性快速/全量验证路径。"
-            if (tier == "L" and not enable_plan_critique)
+            f"\n6. **{contract_check_title}**："
+            "① **写前全量前置校验（Fail-Before-Write）**：若流程在加锁或写入持久化状态后调用下游钩子（审计/日志/事件/配额/回调），必须核查被调函数入参前置条件并要求于加锁与状态变更前完成全部校验，杜绝写后抛错破坏原子性或误释放幂等键；"
+            "② **跨层单一归一化与异常链**：若 Service/CLI/API 层与领域 Engine/Model 层共同消费多形态结构化输入（如模型对象与 Mapping/dict），必须指定单一共享校验与归一化入口，确保幂等指纹与核心执行行为一致且保留 `raise ... from exc` 异常链；"
+            "③ **原子提交与并发原语对齐**：多实体更新/持久化须复用既有原子提交原语（如 `commit_*`/统一排序锁/单次落盘边界）与同类单笔实现，避免逐条零散写导致并发读撕裂；"
+            "④ **全仓调用方与验证闭环**：核对签名/校验变更波及的调用方与既有测试，并确保每条 `AC-*`（含失败回滚与非法入参）具备确定性快速/全量验证路径。"
+            if needs_planner_contract_check
             else ""
         )
         plan_prompt = f"""{_cold_context_header()}## 仓库既有编码与工程规范（静态基线，方案必须严格遵循；已内联核心规范摘要，禁止重复通读已内联文件或整文件通读超长上下文文档）
@@ -6264,7 +7581,7 @@ try:
    - 目标在 **`<= 3–4` 轮只读探查内**完成规划；若需求已附带明确目标模块/文件/行号的审计或交接文档，仅聚焦目标文件与直接调用方，**严禁漫游无关部署脚本或外围模块**。
 2. `plan_markdown` 必须保持紧凑精炼（**{plan_budget_note}**；聚焦契约、文件清单、关键符号/行号锚点与编号 `AC-*`，**禁止预写大段完整实现代码或大段复抄输入交接文档原文**），内容包含：目标与背景、改动范围与文件清单（新建文件标注 `new:`；对每个既有目标文件与待改测试文件须提供精确 `file:start-end` 行号锚点及关键函数/符号签名摘录，供 Work Agent 有界核验）、技术方案与接口/数据契约、分步实施清单、带编号的验收标准（`AC-1`, `AC-2`...）、必跑验证命令、非目标（Out of Scope）与风险。
    - **迁移/重命名/替换类防漏**：若需求涉及路径、环境变量、常量或配置迁移/重命名/替换，**必须全仓检索所有调用方、测试与白名单配置并纳入文件清单与 `target_ranges`**。
-3. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）；同步填写可选字段 `target_ranges`（形如 `["path/to/file.py:100-180", ...]`），尽量覆盖全部待改核心函数/配置区间，供引擎在 Work R1 0-Token 预注入目标锚点源码摘录。
+3. `planned_files` 列出所有预期改动/新建的相对文件路径（新建文件前加 `new:`）；同步填写可选字段 `target_ranges`（形如 `["path/to/file.py:100-180", ...]`），尽量覆盖全部待改核心函数/配置区间，供引擎在 Work R1 0-Token 预注入目标锚点源码摘录；若改动需调用未修改模块的关键原语（如审计记录、幂等、配额、存储锁/原子提交），可将其只读契约区间填入可选字段 `callee_ranges`（上限 6 条）供只读预注入。
 4. `fast_verify_commands` 填写秒级定向单测/Lint 命令（供开发循环内高频验证及 Phase 3.5 快速前置门禁）；`full_verify_commands` 填写完整构建/测试门禁命令（禁止写 `<command>` 等占位符；每条命令必须可自行干净退出并返回 exit code，临时 `node -e` 命令须显式包含 `process.exit(0)`，禁止写入会挂起事件循环或常驻的命令；**严禁在 Python `unittest -k` 中混用 pytest 布尔表达式如 `not`/`and`/`or`**（应显式指定模块/文件路径或改用 `pytest`）；**禁止在规划阶段执行耗时全量基线测试套件**，仅允许带输出上限的 `--collect-only`、单用例或语法检查（如 `py_compile`）做一次快速可执行性核验；若发现开发机环境依赖导致的既有失败用例或已知破损基线目录，**禁止将其保留在 `full_verify_commands` 中**，应输出当前环境可稳定通过的确定性测试命令或明确区分环境依赖项）。
 5. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。{tier_l_self_check_note}"""
 
@@ -6360,6 +7677,7 @@ try:
             plan_res.get("full_verify_commands") or [],
             plan_res.get("parallel_groups") or [],
             plan_res.get("target_ranges") or [],
+            plan_res.get("callee_ranges") or [],
         )
         state["plan_contract"] = plan_contract
         state["status"] = "READY_FOR_IMPL"
@@ -6407,6 +7725,8 @@ try:
     review_mode = ""
     review_routing_metrics: dict = {}
     prev_patch_text = ""
+    prev_file_snapshot: dict[str, str | None] | None = None
+    prev_snapshot_round = 0
     prev_changed_files: set[str] = set()
     prev_standards_passed = False
     prev_spec_passed = False
@@ -6547,6 +7867,8 @@ try:
             prev_patch_file = task_dir / "diffs" / f"r{start_round - 1}.patch"
             if prev_patch_file.exists():
                 prev_patch_text = prev_patch_file.read_text(encoding="utf-8", errors="replace").strip()
+            prev_file_snapshot = _load_round_file_snapshot(task_dir / "diffs" / f"r{start_round - 1}.snapshot.json")
+            prev_snapshot_round = (start_round - 1) if prev_file_snapshot is not None else 0
             prev_last_impl = state.get("last_impl") if isinstance(state.get("last_impl"), dict) else {}
             prev_changed_files = set(prev_last_impl.get("changed_files") or prev_diff_bundle.get("changed_files") or [])
             prev_suggested_commit = _validate_suggested_commit(prev_last_impl.get("suggested_commit"))
@@ -6591,7 +7913,7 @@ try:
 1. **严格仅修复上述选定的 P2 项**，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读；**已预注入源码摘录的文件严禁执行无界整文件 `read_file`**，仅在确需追踪调用方/外部定义时按精确行号区间或 `read_slices` 读取），不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
 2. {_render_verify_instruction_fix()}
 3. 结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`。
-4. 返回 JSON 结构结果（{"`round={start_round}`、`tests_passed`、`summary` ≤80 字，**`impl_markdown` 留空由引擎自动渲染**" if is_lean_profile else f"`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`"}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，`commit_type`、`scope`、`subject` ≤72 字符、`body`；**禁止仅描述本轮 P2 局部补丁**；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
+4. 返回 JSON 结构结果（{f'`round={start_round}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else f'`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，`commit_type`、`scope`、`subject` ≤72 字符、`body`；**禁止仅描述本轮 P2 局部补丁**；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
             impl_res, _ = await work_session.run_turn(p2_fix_prompt, p2_fix_prompt, active_impl_schema, f"P2 Fix R{start_round}")
             log(f"[P2 Fix Started] task_id={task_id} start_round={start_round} selected_count={len(selected_p2_items)}")
         elif skip_impl:
@@ -6614,9 +7936,19 @@ try:
                 context_lines=target_range_context_lines,
                 max_file_chars=target_range_max_file_chars,
                 max_total_chars=target_range_max_total_chars,
+                coalesce_small_file_max_lines=target_range_coalesce_max_lines,
             )
+            r1_callee_excerpts = _extract_work_callee_excerpts(
+                workspace_root,
+                planned_files or discovered_req_files,
+                plan_contract.get("callee_ranges") or [],
+                already_injected_text=r1_target_excerpts or lean_preflight_code_context,
+                max_total_chars=work_callee_max_total_chars,
+            )
+            if r1_callee_excerpts:
+                log(f"[Work Callee 0-Token] pre-injected ~{len(r1_callee_excerpts)} chars read-only dependency contracts")
             r1_target_excerpt_block = (
-                f"\n\n## 目标代码锚点源码摘录（0-Token 预注入；对已预注入范围禁止无界整文件重读或重复 `read_file`；若下方含「未注入的目标锚点清单」，仅针对该清单或外部调用方单轮并行按精确行号补读）\n{r1_target_excerpts}"
+                f"\n\n## 目标代码锚点源码摘录（0-Token 预注入；**标注 `COMPLETE` 的文件已完整注入，严禁再次 `read_file`**；其余已预注入范围禁止无界整文件重读或重复 `read_file`；若下方含「未注入的目标锚点清单」，仅针对该清单或外部调用方单轮并行按精确行号补读）\n{r1_target_excerpts}"
                 if r1_target_excerpts
                 else (
                     f"\n\n## 目标文件 0-Token 预注入代码与骨架（标注 `COMPLETE` 的文件严禁重复 `read_file`；仅对骨架文件按精确行号单轮并行补读）\n{lean_preflight_code_context}"
@@ -6624,9 +7956,19 @@ try:
                     else ""
                 )
             )
+            r1_callee_excerpt_block = (
+                f"\n\n## 关键被调依赖只读契约摘录（0-Token 预注入 · **只读参考，严禁修改未列入 `planned_files` 的下列文件**；标注 `COMPLETE` 与已预注入范围禁止重复 `read_file`）\n{r1_callee_excerpts}"
+                if r1_callee_excerpts
+                else ""
+            )
             r1_preinject_guard = (
-                "（**已预注入范围禁止无界整文件重读**，禁止重复 `read_file` 已注入行段，仅针对未注入目标锚点清单或外部调用方单轮并行按精确行号补读）"
-                if (r1_target_excerpts or lean_preflight_code_context)
+                "（**标注 `COMPLETE` 的文件与已预注入范围禁止重复 `read_file` 或无界整文件重读**，仅针对未注入目标锚点清单或外部调用方单轮并行按精确行号补读）"
+                if (r1_target_excerpts or lean_preflight_code_context or r1_callee_excerpts)
+                else ""
+            )
+            work_contract_self_check = (
+                "\n5. **提交前跨层契约自检（防 R1 打回）**：调用 `finish` 前核对 ① 所有写后钩子（审计/事件/配额/回调）的入参校验均已前置到加锁与写存储之前；② 跨层多形态输入（模型对象/Mapping）经由同一共享函数校验与归一化再计算幂等负载，且异常链保留 `raise ... from exc`；③ 多实体提交复用既有原子原语，且未触碰任何只读依赖文件或无关脏文件。"
+                if _needs_cross_layer_contract_check(tier, requirement, planned_files or discovered_req_files)
                 else ""
             )
             initial_dirty_guard = (
@@ -6640,17 +7982,17 @@ try:
                 else ""
             )
             phase(f"2-3. Work Agent Implement & Local Verify ({models['implementer']} · Round 1)")
-            impl_r1_prompt = f"""{work_static_prefix}{r1_target_excerpt_block}
+            impl_r1_prompt = f"""{work_static_prefix}{r1_target_excerpt_block}{r1_callee_excerpt_block}
 {f'''
 ## 并行子模块已完成进展（请完成集成联调与全量验证）
 {parallel_notes}''' if parallel_notes else ''}
 
 ---
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：{inline_plan_guidance}
-1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读）{r1_preinject_guard}，**禁止随意扩大改动范围**。
+1. 严格按上述规划与仓库规范实施代码改动并补充/更新必要测试，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读）{r1_preinject_guard}，**调用 `edit_file` 时 `Target` 必须包含足够唯一的周边上下文（如所属类/函数签名）确保仅命中 1 处，禁止用高频短行做 `Target`**，**禁止随意扩大改动范围**。
 2. {verify_instruction_r1}（若实测发现规划的 `full_verify_commands` 自身存在语法或环境缺陷，可在返回 JSON 的可选字段 `updated_full_verify_commands` 中回传已实测通过的替代命令列表，引擎将在 Phase 3.5 前核验黑名单与语法后采纳；**严禁回传已知失败命令**。）
 3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
-4. 返回 JSON 结构结果（{"`round=1`、`tests_passed`、`summary` ≤80 字，**`impl_markdown` 留空由引擎自动采集 diff/门禁渲染**" if is_lean_profile else "`round=1`、`tests_passed`、`impl_markdown`、`summary`"}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
+4. 返回 JSON 结构结果（{'`round=1`、`tests_passed`、`summary` ≤120 字，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else '`round=1`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。{work_contract_self_check}"""
 
             impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, active_impl_schema, "Implement R1")
 
@@ -6681,7 +8023,7 @@ try:
 要求：
 1. 若为业务代码或测试缺陷，仅修复失败项并重新跑通校验（并发/线程测试须放入集成测试并用 `threading.Barrier`/`Event` 同步且防死锁自终止，严禁在快速单元测试中使用 `time.sleep`）；
 2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；
-3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
+3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（{f'`round={round_num}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""` 由引擎自动渲染**' if compact_impl_handoff else f'`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
         p2_commit_reboot_block = f"\n\n{prev_commit_context_block}" if (p2_fix_mode and prev_commit_context_block) else ""
         cold_gate_fix = f"""{p2_work_static_prefix if p2_fix_mode else work_cold_fix_static_prefix}{p2_commit_reboot_block}
@@ -6973,8 +8315,15 @@ try:
     # ---------------------------------------------------------------------------
 
 
-    def _build_diff_context_block(bundle: dict, patch_rel: str) -> str:
-        entries = list(bundle.get("file_patches") or [])
+    def _build_diff_context_block(
+        bundle: dict,
+        patch_rel: str,
+        *,
+        gate_passed: bool = False,
+        allow_test_summary: bool = False,
+        protected_test_paths: set[str] | None = None,
+    ) -> str:
+        raw_entries = list(bundle.get("file_patches") or [])
         func_ctx = (
             _extract_modified_function_context(
                 workspace_root,
@@ -6984,12 +8333,73 @@ try:
             if prod_func_context_max_chars > 0
             else ""
         )
+        func_ctx_spans, _ = _extract_rendered_excerpt_spans(func_ctx)
+        callee_ctx, callee_headers = (
+            _extract_callee_contract_context(
+                workspace_root,
+                bundle,
+                already_visible_by_file=func_ctx_spans,
+                max_total_chars=callee_contract_max_chars,
+            )
+            if callee_contract_max_chars > 0
+            else ("", [])
+        )
+        if callee_ctx:
+            log(f"[Callee Contract 0-Token] pre-injected ~{len(callee_ctx)} chars ({len(callee_headers)} section(s))")
+
         func_ctx_block = (
             f"\n\n### 生产变更函数完整上下文（0-Token 预注入；已覆盖超出 -U6 视野的改动函数完整体，严禁对已完整展示的函数重复 `read_file`）\n{func_ctx}"
             if func_ctx
             else ""
         )
-        func_ctx_headers = re.findall(r"^####\s+`([^`]+)`", func_ctx, flags=re.MULTILINE) if func_ctx else []
+        callee_ctx_block = (
+            f"\n\n### 生产变更调用的同仓关键依赖契约（0-Token 预注入；已覆盖改动代码直接调用的内部方法/校验/锁原语，严禁重复 `read_file`）\n{callee_ctx}"
+            if callee_ctx
+            else ""
+        )
+        extra_ctx_block = func_ctx_block + callee_ctx_block
+        func_ctx_headers = [
+            f"{m.group(1)} (L{m.group(2)}-L{m.group(3)})"
+            for m in _RENDERED_EXCERPT_HDR_RE.finditer(func_ctx)
+        ] if func_ctx else []
+        if not func_ctx_headers and func_ctx:
+            func_ctx_headers = re.findall(r"^####\s+`([^`]+)`", func_ctx, flags=re.MULTILINE)
+
+        # Scheme 2B: budget-summarize large passing test diffs with anti-weakening circuit breakers
+        entries: list[dict] = []
+        summarized_tests: list[str] = []
+        saved_test_bytes = 0
+        protected_set = {_normalize_rel_path(p) for p in (protected_test_paths or set()) if p}
+        for e in raw_entries:
+            e_copy = dict(e)
+            ep_norm = _normalize_rel_path(str(e_copy.get("path") or ""))
+            e_bytes = int(e_copy.get("prompt_bytes") or e_copy.get("bytes") or len(str(e_copy.get("prompt_text") or e_copy.get("text") or "").encode("utf-8")))
+            if (
+                allow_test_summary
+                and gate_passed
+                and test_diff_inline_max_bytes > 0
+                and e_copy.get("is_test")
+                and ep_norm not in protected_set
+                and e_bytes > test_diff_inline_max_bytes
+            ):
+                summary_txt = _summarize_test_diff_entry(
+                    workspace_root,
+                    e_copy,
+                    patch_rel,
+                    threshold_bytes=test_diff_inline_max_bytes,
+                )
+                if summary_txt:
+                    s_bytes = len(summary_txt.encode("utf-8"))
+                    if s_bytes < e_bytes:
+                        e_copy["prompt_text"] = summary_txt
+                        e_copy["prompt_bytes"] = s_bytes
+                        e_copy["complete_inlined"] = False
+                        e_copy["test_summarized"] = True
+                        summarized_tests.append(ep_norm)
+                        saved_test_bytes += e_bytes - s_bytes
+            entries.append(e_copy)
+        if summarized_tests:
+            log(f"[Test Diff Budget] summarized={summarized_tests} saved_bytes={saved_test_bytes}")
 
         def _format_inlined_manifest(inlined_entries: list[dict]) -> str:
             manifest_lines: list[str] = []
@@ -6997,12 +8407,16 @@ try:
                 ep = str(e.get("path") or "")
                 if not ep:
                     continue
-                if e.get("complete_inlined"):
+                if e.get("test_summarized"):
+                    manifest_lines.append(f"- `{ep}`（单测结构化摘要已内联，完整测试 Diff 见 `{patch_rel}`）")
+                elif e.get("complete_inlined"):
                     manifest_lines.append(f"- `{ep}`（COMPLETE 完整文件已内联，禁重读）")
                 else:
                     manifest_lines.append(f"- `{ep}`（-U6 净变更 Diff 已内联）")
             if func_ctx_headers:
                 manifest_lines.append(f"- 已完整内联生产函数体（禁重复 `read_file`）: {', '.join(f'`{h}`' for h in func_ctx_headers[:24])}")
+            if callee_headers:
+                manifest_lines.append(f"- 已内联被调依赖契约（禁重复 `read_file`）: {', '.join(f'`{h}`' for h in callee_headers[:24])}")
             if not manifest_lines:
                 return ""
             return (
@@ -7011,7 +8425,12 @@ try:
                 + "\n\n"
             )
 
-        if bundle["patch_bytes"] <= inline_diff_max_bytes:
+        effective_prompt_bytes = (
+            sum(int(e.get("prompt_bytes") or e.get("bytes") or len(str(e.get("prompt_text") or e.get("text") or "").encode("utf-8"))) for e in entries)
+            if entries
+            else int(bundle.get("patch_bytes") or 0)
+        )
+        if effective_prompt_bytes <= inline_diff_max_bytes:
             if entries:
                 rendered_parts = [str(e.get("prompt_text") or e.get("text") or "") for e in entries]
                 prompt_patch = "\n\n".join(p for p in rendered_parts if p) or "(empty diff)"
@@ -7025,7 +8444,7 @@ try:
 ### 任务净变更 Diff（-U6 函数上下文；新增文件 `<= {new_file_inline_max_chars}c` 完整内联防双重读，超限仅输出符号索引；完整文件亦保存于 `{patch_rel}`）
 ```diff
 {prompt_patch}
-```{func_ctx_block}"""
+```{extra_ctx_block}"""
 
         # Production-first tiered inlining: inline production source diffs first up to budget,
         # then test diffs if space remains, and index omitted large files instead of dropping all diffs.
@@ -7076,7 +8495,7 @@ try:
 ### 优先内联 Diff（生产代码优先，-U6 上下文，已内联 {used_bytes}B）
 ```diff
 {chr(10).join(inlined_texts) or "(empty diff)"}
-```{func_ctx_block}"""
+```{extra_ctx_block}"""
 
         return f"""### 变更文件与统计（Diff 体积 {bundle['patch_bytes']}B 超过内联阈值 {inline_diff_max_bytes}B，已分层落盘防窗口膨胀）
 - **完整补丁文件**: `{patch_rel}`（请按需分段 `read_file` 或直读重点修改函数体）
@@ -7084,19 +8503,19 @@ try:
 ```text
 {bundle.get("diff_stat") or ""}
 {bundle.get("staged_diff_stat") or ""}
-```{func_ctx_block}"""
+```{extra_ctx_block}"""
 
 
     _reviewer_noise_guard = (
-        "- **定向读取防窗口膨胀与防双重读**：优先基于内联 Diff 与上方「生产变更函数完整上下文」；**对标注 `COMPLETE` 已完整内联的新文件及已预注入完整函数体的生产代码，严禁再次 `read_file` 重读**；"
+        "- **定向读取防窗口膨胀与防双重读**：优先基于内联 Diff、上方「生产变更函数完整上下文」与「生产变更调用的同仓关键依赖契约」；**对标注 `COMPLETE` 已完整内联的新文件、已预注入完整函数体及已内联被调依赖契约的代码，严禁再次 `read_file` 重读**；"
         "**对上方已完整内联 Diff 的文件严禁执行无界整文件 `read_file`**，"
         "仅在上下文不足需核验外部调用方或未展示的外围逻辑时按精确局部行号范围 `read_file(StartLine, EndLine)` 读取；"
         "探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，"
         "再执行有界 `read_file(StartLine, EndLine)` 仅读取变更涉及的函数或类完整上下文，**严禁对大文件（>800 行）逐段整文件通读**；\n"
-        "- **严禁重复探测与单轮并行批量读取（硬限 <= 1–2 轮探查）**：变更文件清单、Diff 快照、生产改动函数完整上下文与 Phase 3.5 门禁状态均已前置注入，"
+        "- **信息收集与深度推理严格两段式（硬限 <= 1 轮并行补读，严禁二次深思考）**：变更文件清单、Diff 快照、生产改动函数完整上下文、同仓关键依赖契约与 Phase 3.5 门禁状态均已前置注入，"
         "**严禁重复执行 `git status`、`git branch`、`git log`、`ls` 或已通过/并行运行中的门禁命令，严禁对同一文件反复 `read_file` 两遍，非必要严禁通读完整测试文件正文**；"
-        "若确需核验外部调用方，请将所有必需的只读核验**合并在至多 1–2 轮内并行批量发出，随后立即输出评审 JSON（严禁多轮串行翻文件）**，"
-        "将 R1 评审耗时压至 `<200s` 以保全 Work Agent `270s` TTL；\n"
+        "若已有内联上下文足够判断，**0 补读直接推理输出 JSON**；若确需核验缺失的外部调用方/契约，**在 Call #1 极短思考内一次性并行发出全部 `read_file`（严禁在 Call #1 展开深度推理后再追加第 2 轮 `read_file` 触发二次重想）**，"
+        "收到 Call #1 结果后**必须直接收敛输出评审 JSON（`finish`）**，将 R1 评审耗时压至 `<200s` 以保全 Work Agent `270s` TTL；\n"
         "- **复用本地门禁结果**：上方已提供 Phase 3.5 本地门禁已通过/并行运行中的命令、耗时与日志路径，"
         "**非有充分怀疑严禁重复执行已通过的全量测试/校验命令**（含并行运行中的全量门禁，必要时仅查日志或跑最小定向单点验证）；\n"
         "- **高信噪比输出收敛（0-Token 报告渲染，压降高价输出 Token）**：**`markdown_report` 请留空 `\"\"`（或不传），由 0-Token Gatekeeper 根据 `summary` 与 `p0_issues`/`p1_issues`/`p2_issues` 确定性渲染完整评审报告**；"
@@ -7340,13 +8759,19 @@ try:
         inc_diff: str,
         oop_files: list[str],
         gate_summary: str = "",
+        warm_reuse: bool = False,
     ) -> str:
         oop_line = f"- **自动检出越界改动文件（不在 Plan 清单中）**: {oop_files}" if oop_files else "- **越界改动检查**: 无明显越界文件"
         gate_block = f"- **本轮本地门禁（Round {round_num}）**: {gate_summary}\n" if gate_summary else ""
         prev_items = "\n".join(f"  - {item}" for item in prev_blocking_all) if prev_blocking_all else "  - （无上一轮阻断项记录）"
+        mode_intro = (
+            "本轮在既有热会话中执行 **单会话单 Turn 独立双轴合并复审**（直接复用上轮已读上下文，严禁重读未改动完整文件；下方为真实按文件增量 Diff，行号与当前源码严格对应）。"
+            if warm_reuse
+            else "本轮因双轴既有 Reviewer 会话均已冷过期且本轮生产净增量较小，已自动收敛为 **单会话单 Turn 双轴合并复审**。"
+        )
         return f"""---
 ### 复审任务指令（单 Turn 独立双轴合并复审 · Standards 轴 + Spec 轴 · Round {round_num} · Scope Lock）
-本轮因双轴既有 Reviewer 会话均已冷过期且本轮生产净增量较小，已自动收敛为 **单会话单 Turn 双轴合并复审**。请在本回合内分别独立完成 **Standards 轴** 与 **Spec 轴** 两份核验并写入各自顶层字段（`standards` 与 `spec`），**严禁两轴互相掩盖**，严格遵守 **Scope Lock**：
+{mode_intro}请在本回合内分别独立完成 **Standards 轴** 与 **Spec 轴** 两份核验并写入各自顶层字段（`standards` 与 `spec`），**严禁两轴互相掩盖**，严格遵守 **Scope Lock**：
 {oop_line}
 - **上一轮待核验阻断项清单（必逐条核验）**:
 {prev_items}
@@ -7355,7 +8780,7 @@ try:
 {inc_diff}
 ```
 要求：
-1. **Standards 轴（写入 `standards`，`axis="standards"`）**：独立核验 ① 上一轮阻断项是否已彻底修复（未修复继续打回）；② 本轮修复增量是否引入新的 P0/P1 规范或逻辑回归（直读被修改函数完整上下文）。
+1. **Standards 轴（写入 `standards`，`axis="standards"`）**：独立核验 ① 上一轮阻断项是否已彻底修复（未修复继续打回）；② 本轮修复增量是否引入新的 P0/P1 规范或逻辑回归（仅在增量 Diff 视野不足时按精确行号有界补读被修改函数）。
 2. **Spec 轴（写入 `spec`，`axis="spec"`）**：独立核验 ① 上一轮阻断项与对应 `AC-*` 是否彻底达成；② 本轮修复是否破坏既有 `AC-*` 或引入范围蔓延。
 3. **Scope Lock 约束**：禁止对未改动的老代码新开主观 P1，仅围绕上一轮阻断项闭环与本轮修复引入的新回归给出证据结论。
 4. **证据门槛与返回格式约束**：两轴各自的 {_p01_object_format_note}
@@ -7438,17 +8863,45 @@ try:
 
     pending_veto_recheck_notes: list[str] = []
     for round_num in ([] if closeout_only else range(start_round, loop_end_round + 1)):
-        # Save round diff patch deterministically
+        # Save round diff patch & per-file source snapshot deterministically
         diffs_dir = task_dir / "diffs"
         diffs_dir.mkdir(parents=True, exist_ok=True)
         patch_file = diffs_dir / f"r{round_num}.patch"
         curr_patch_text = diff_bundle.get("full_patch") or ""
         patch_file.write_text(curr_patch_text + "\n", encoding="utf-8")
+        curr_file_snapshot = _capture_round_file_snapshot(workspace_root, diff_bundle.get("changed_files") or [])
+        _save_round_file_snapshot(diffs_dir / f"r{round_num}.snapshot.json", round_num, curr_file_snapshot)
         patch_rel = str(patch_file.relative_to(workspace_root))
         if patch_rel not in state["artifacts"].setdefault("diffs", []):
             state["artifacts"]["diffs"].append(patch_rel)
 
-        diff_block = _build_diff_context_block(diff_bundle, patch_rel)
+        has_prod_changes_in_round = any(_is_prod_code_path(p) for p in (diff_bundle.get("changed_files") or []))
+        prev_blocking_for_guard = (
+            [*(final_review.get("p0_issues") or []), *(final_review.get("p1_issues") or [])]
+            if (final_review and not (p2_fix_mode and round_num == start_round))
+            else []
+        )
+        protected_test_paths: set[str] = set()
+        for b_item in prev_blocking_for_guard:
+            b_loc = _parse_issue_location(str(b_item))
+            if b_loc and _is_test_path(b_loc[0]):
+                protected_test_paths.add(_normalize_rel_path(b_loc[0]))
+        allow_test_summary_now = (
+            bool(gate_res.get("passed"))
+            and (active_full_gate_task is None)
+            and (not gate_res.get("static_issues"))
+            and (not skip_impl)
+            and (not p2_fix_mode)
+            and profile != "quality"
+            and has_prod_changes_in_round
+        )
+        diff_block = _build_diff_context_block(
+            diff_bundle,
+            patch_rel,
+            gate_passed=bool(gate_res.get("passed")),
+            allow_test_summary=allow_test_summary_now,
+            protected_test_paths=protected_test_paths,
+        )
         gate_summary = _format_local_gate_summary(gate_res)
 
         # Frozen Static Shared Prefix (Layer 1 + Layer 2)
@@ -7483,8 +8936,16 @@ try:
         is_first_loop_round = round_num == start_round
         is_p2_first_recheck = p2_fix_mode and is_first_loop_round
         inc_diff, inc_diff_raw_bytes = (
-            _compute_incremental_patch_with_bytes(prev_patch_text, curr_patch_text)
-            if (round_num >= 2 and prev_patch_text)
+            _compute_incremental_patch_with_bytes(
+                prev_patch_text,
+                curr_patch_text,
+                prev_snapshot=prev_file_snapshot,
+                curr_snapshot=curr_file_snapshot,
+                prev_round=prev_snapshot_round or (round_num - 1),
+                curr_round=round_num,
+                ws=workspace_root,
+            )
+            if (round_num >= 2 and (prev_patch_text or prev_file_snapshot is not None))
             else ("", 0)
         )
         prev_blocking_all = [*(final_review.get("p0_issues") or []), *(final_review.get("p1_issues") or [])] if (final_review and not is_p2_first_recheck) else []
@@ -7539,7 +9000,15 @@ try:
             prod_changed_files = [p for p in curr_changed_files if _is_prod_code_path(p)]
             prod_changed_file_count = len(prod_changed_files)
             inc_prod_bytes = (
-                _compute_prod_incremental_bytes(prev_patch_text, curr_patch_text)
+                _compute_prod_incremental_bytes(
+                    prev_patch_text,
+                    curr_patch_text,
+                    prev_snapshot=prev_file_snapshot,
+                    curr_snapshot=curr_file_snapshot,
+                    prev_round=prev_snapshot_round or (round_num - 1),
+                    curr_round=round_num,
+                    ws=workspace_root,
+                )
                 if use_recheck_cold_prefix
                 else 0
             )
@@ -7594,7 +9063,7 @@ try:
                 and routing_patch_bytes > 0
                 and (not raw_patch_exceeds_cap)
                 and prod_patch_bytes <= r1_tier_m_single_turn_max_prod_bytes
-                and prod_changed_file_count <= r1_single_turn_max_prod_files
+                and prod_changed_file_count <= r1_tier_m_single_turn_max_prod_files
                 and payload_tokens <= min(r1_tier_m_single_turn_max_payload_tokens, single_session_review_max_tokens)
             )
             use_r1_single_turn_combined = (
@@ -7764,8 +9233,10 @@ try:
                 f"prod_files={prod_changed_file_count} prod_patch_bytes={prod_patch_bytes} "
                 f"(threshold={dual_session_patch_bytes}, min_prod_patch={dual_session_min_files_prod_patch_bytes}) "
                 f"r1_single_turn_max_bytes={r1_single_turn_max_bytes} "
+                f"r1_tier_m_single_turn_max_prod_files={r1_tier_m_single_turn_max_prod_files} "
                 f"r1_tier_m_single_turn_max_prod_bytes={r1_tier_m_single_turn_max_prod_bytes} "
                 f"r1_tier_m_single_turn_max_payload_tokens={r1_tier_m_single_turn_max_payload_tokens} "
+                f"r2_warm_single_turn_max_prod_bytes={r2_warm_single_turn_max_prod_bytes} "
                 f"p2_single_turn_max_bytes={p2_single_turn_max_bytes} "
                 f"p2_single_turn_prod_max_bytes={p2_single_turn_prod_max_bytes} "
                 f"inc_prod_bytes={inc_prod_bytes} "
@@ -7774,13 +9245,6 @@ try:
                 + (f" lean_escalated={lean_applied_escalation}" if lean_applied_escalation else "")
                 + (f" p2_rev={p2_rev_model}" if p2_fix_mode else "")
                 + (f" prefix=recheck-light total_patch_bytes={cumulative_patch_bytes}" if use_recheck_cold_prefix else "")
-            )
-
-        if (not is_first_loop_round) and review_mode == "single-session-single-turn-combined":
-            review_mode = "single-session-two-turn"
-            log(
-                f"[Review Routing] R{round_num} transition single-session-single-turn-combined -> "
-                "single-session-two-turn (reuse warm session)"
             )
 
         # Subsequent round Axis Skip Logic: P2 first recheck ALWAYS runs both axes; later bounce-back skips passed axes.
@@ -7792,6 +9256,54 @@ try:
         run_standards = is_first_loop_round or (not prev_standards_passed) or bool(newly_added_files)
         run_spec = is_first_loop_round or (not prev_spec_passed) or bool(newly_added_files) or bool(unapproved_oop_files)
         p2_recheck_arg = selected_p2_items if is_p2_first_recheck else None
+
+        # Scheme 1: R2+ single-session routing — if ONLY one axis needs recheck, transition to
+        # single-session-two-turn for 0-Token Axis Skip; if BOTH axes need recheck on a small
+        # incremental prod patch (non-L, non-quality), keep/converge to warm single-turn combined.
+        r2_warm_combined_recheck = False
+        if (not is_first_loop_round) and review_mode in ("single-session-single-turn-combined", "single-session-two-turn"):
+            r2_inc_prod_bytes_warm = (
+                _compute_prod_incremental_bytes(
+                    prev_patch_text,
+                    curr_patch_text,
+                    prev_snapshot=prev_file_snapshot,
+                    curr_snapshot=curr_file_snapshot,
+                    prev_round=prev_snapshot_round or (round_num - 1),
+                    curr_round=round_num,
+                    ws=workspace_root,
+                )
+                if has_real_inc_diff
+                else 0
+            )
+            can_r2_warm_combined = (
+                (not p2_fix_mode)
+                and run_standards
+                and run_spec
+                and single_reviewer is not None
+                and tier != "L"
+                and profile != "quality"
+                and (not force_dual_session_review)
+                and r2_warm_single_turn_max_prod_bytes > 0
+                and has_real_inc_diff
+                and 0 < r2_inc_prod_bytes_warm <= r2_warm_single_turn_max_prod_bytes
+            )
+            if can_r2_warm_combined:
+                r2_warm_combined_recheck = True
+                prev_mode_label = review_mode
+                review_mode = "single-session-single-turn-combined"
+                review_routing_metrics["r2_warm_combined"] = True
+                review_routing_metrics["mode"] = review_mode
+                log(
+                    f"[Review Routing] R{round_num} warm single-turn combined recheck "
+                    f"(from={prev_mode_label}, inc_prod_bytes={r2_inc_prod_bytes_warm}, "
+                    f"max={r2_warm_single_turn_max_prod_bytes})"
+                )
+            elif review_mode == "single-session-single-turn-combined":
+                review_mode = "single-session-two-turn"
+                log(
+                    f"[Review Routing] R{round_num} transition single-session-single-turn-combined -> "
+                    "single-session-two-turn (reuse warm session)"
+                )
 
         # P1-4: Pure test-only incremental R2+ re-review downgrade (0-risk guard: only when EVERY
         # file in inc_diff is a test file, inc_prod_bytes == 0, newly_added_files are test-only,
@@ -7809,8 +9321,22 @@ try:
             and all(_is_test_path(f) for f in newly_added_files)
             and (not unapproved_oop_files)
         ):
-            inc_file_paths = _compute_incremental_changed_files(prev_patch_text, curr_patch_text)
-            inc_prod_only_bytes = _compute_prod_incremental_bytes(prev_patch_text, curr_patch_text)
+            inc_file_paths = _compute_incremental_changed_files(
+                prev_patch_text,
+                curr_patch_text,
+                prev_snapshot=prev_file_snapshot,
+                curr_snapshot=curr_file_snapshot,
+                ws=workspace_root,
+            )
+            inc_prod_only_bytes = _compute_prod_incremental_bytes(
+                prev_patch_text,
+                curr_patch_text,
+                prev_snapshot=prev_file_snapshot,
+                curr_snapshot=curr_file_snapshot,
+                prev_round=prev_snapshot_round or (round_num - 1),
+                curr_round=round_num,
+                ws=workspace_root,
+            )
             prev_blocking_locs = [_parse_issue_location(item) for item in prev_blocking_all]
             all_prev_in_tests = bool(prev_blocking_locs) and all(
                 (loc is not None and _is_test_path(loc[0])) for loc in prev_blocking_locs
@@ -7851,7 +9377,15 @@ try:
             std_warm_ok, _ = standards_reviewer.can_warm_reuse(probe_now_ts, probe_inc_tokens)
             spec_warm_ok, _ = spec_reviewer.can_warm_reuse(probe_now_ts, probe_inc_tokens)
             if (not std_warm_ok) and (not spec_warm_ok):
-                r2_inc_prod_bytes = _compute_prod_incremental_bytes(prev_patch_text, curr_patch_text)
+                r2_inc_prod_bytes = _compute_prod_incremental_bytes(
+                    prev_patch_text,
+                    curr_patch_text,
+                    prev_snapshot=prev_file_snapshot,
+                    curr_snapshot=curr_file_snapshot,
+                    prev_round=prev_snapshot_round or (round_num - 1),
+                    curr_round=round_num,
+                    ws=workspace_root,
+                )
                 if 0 < r2_inc_prod_bytes <= r2_reboot_single_turn_max_prod_bytes:
                     cand_r2_tail = _build_r2_recheck_combined_tail(
                         round_num,
@@ -8111,26 +9645,47 @@ try:
             }
         elif review_mode == "single-session-single-turn-combined":
             assert single_reviewer is not None
-            # active_cold_prefix already carries the full gate_summary; omit duplicate gate_block in tail.
-            if p2_fix_mode:
-                combined_tail = _build_p2_combined_tail(
+            if r2_warm_combined_recheck:
+                # Warm session receives append-only incremental tail (carrying gate_summary);
+                # cold_prompt is used only if TTL/watermark triggers a clean checkpoint reboot.
+                combined_warm = _build_r2_recheck_combined_tail(
                     round_num,
+                    prev_blocking_all,
                     inc_diff,
-                    oop_files,
-                    selected_p2_items,
-                )
-            elif r2_converged_combined_tail is not None:
-                combined_tail = r2_converged_combined_tail
-            else:
-                combined_tail = _build_r1_combined_tail(
-                    round_num,
                     effective_oop_files,
-                    static_issues=gate_res.get("static_issues") if gate_res.get("static_audit_collect") else None,
+                    gate_summary=gate_summary,
+                    warm_reuse=True,
                 )
-            combined_prompt = active_cold_prefix + "\n\n" + combined_tail
+                combined_cold = active_cold_prefix + "\n\n" + _build_r2_recheck_combined_tail(
+                    round_num,
+                    prev_blocking_all,
+                    inc_diff,
+                    effective_oop_files,
+                    gate_summary="",
+                    warm_reuse=False,
+                )
+            else:
+                # active_cold_prefix already carries the full gate_summary; omit duplicate gate_block in tail.
+                if p2_fix_mode:
+                    combined_tail = _build_p2_combined_tail(
+                        round_num,
+                        inc_diff,
+                        oop_files,
+                        selected_p2_items,
+                    )
+                elif r2_converged_combined_tail is not None:
+                    combined_tail = r2_converged_combined_tail
+                else:
+                    combined_tail = _build_r1_combined_tail(
+                        round_num,
+                        effective_oop_files,
+                        static_issues=gate_res.get("static_issues") if gate_res.get("static_audit_collect") else None,
+                    )
+                combined_warm = active_cold_prefix + "\n\n" + combined_tail
+                combined_cold = combined_warm
             combined_res, _ = await single_reviewer.run_turn(
-                combined_prompt,
-                combined_prompt,
+                combined_warm,
+                combined_cold,
                 COMBINED_DUAL_AXIS_REVIEW_SCHEMA,
                 f"Combined Dual-Axis R{round_num}",
             )
@@ -8317,6 +9872,8 @@ try:
             inherit_prev_p2=(round_num >= 2 and not p2_fix_mode and collect_p2),
         )
         prev_patch_text = curr_patch_text
+        prev_file_snapshot = curr_file_snapshot
+        prev_snapshot_round = round_num
         prev_changed_files = curr_changed_files
         prev_standards_passed = final_review["standards_passed"]
         prev_spec_passed = final_review["spec_passed"]
@@ -8537,7 +10094,7 @@ try:
 要求：
 1. 逐条彻底修复全部必修复项（P2 暂不改动，留待收尾后汇报用户；若新增并发/线程测试须放入集成测试并用 `threading.Barrier`/`Event` 同步且防死锁自终止，严禁在快速单元测试中使用 `time.sleep`）。
 2. {_render_verify_instruction_fix()}
-3. 返回 JSON（`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
+3. 返回 JSON（{f'`round={next_round}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else f'`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
         p2_commit_reboot_block = f"\n\n{prev_commit_context_block}" if (p2_fix_mode and prev_commit_context_block) else ""
         fix_target_issues = list(p0_issues) + (list(p1_issues) if blocking_policy != "P0" else [])

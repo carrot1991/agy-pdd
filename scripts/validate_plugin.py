@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.2.1).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.2.2).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints
@@ -242,8 +242,14 @@ def validate_structure() -> list[str]:
             "dual_session_raw_patch_bytes",
             "r1_single_turn_max_bytes",
             "r1_single_turn_max_prod_files",
+            "r1_tier_m_single_turn_max_prod_files",
             "r1_tier_m_single_turn_max_prod_bytes",
             "r1_tier_m_single_turn_max_payload_tokens",
+            "r2_warm_single_turn_max_prod_bytes",
+            "target_range_coalesce_max_lines",
+            "_capture_round_file_snapshot",
+            "_compute_snapshot_incremental_diff",
+            "compact_impl_handoff",
             "p2_light_work_max_items",
             "p2_light_work_localized_max_items",
             "_is_localized_p2_batch",
@@ -338,8 +344,11 @@ def validate_structure() -> list[str]:
             "dual_session_raw_patch_bytes",
             "r1_single_turn_max_bytes",
             "r1_single_turn_max_prod_files",
+            "r1_tier_m_single_turn_max_prod_files",
             "r1_tier_m_single_turn_max_prod_bytes",
             "r1_tier_m_single_turn_max_payload_tokens",
+            "r2_warm_single_turn_max_prod_bytes",
+            "target_range_coalesce_max_lines",
             "p2_light_work_max_items",
             "p2_light_work_localized_max_items",
             "cross_session_prefix_cache_ttl_seconds",
@@ -1649,7 +1658,7 @@ def run_workflow_v210_closeout_and_p2_tests() -> None:
 
                 return _turn()
 
-        _, logs_c = _exec_workflow({"p2_fix_items": [1], "cross_session_prefix_cache_ttl_seconds": 0}, ws, P2FixWithBounceAgent)
+        _, logs_c = _exec_workflow({"p2_fix_items": [1], "p2_single_turn_max_bytes": 0, "cross_session_prefix_cache_ttl_seconds": 0}, ws, P2FixWithBounceAgent)
         assert len(rev_turns_c) == 3, f"Expected R2 Std, R2 Spec, R3 Std (Spec skipped), got {len(rev_turns_c)}"
         assert any("[Axis Skip R3] Spec axis inherited PASS" in l for l in logs_c)
         assert commit_calls_c[0] == 1
@@ -3258,7 +3267,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
             return dict(usage_map.get(getattr(handle, "iid", -1), {}))
 
         _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "r2_warm_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             RecheckDedupAgent,
             fake_tokens_used=_tok_fn,
@@ -3322,7 +3331,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
                 return _turn()
 
         _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "r2_warm_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             ColdRebootAgent,
             fake_tokens_used=lambda h: dict(usage_cold.get(getattr(h, "iid", -1), {})),
@@ -5687,8 +5696,8 @@ def run_workflow_v217_prod_patch_tier_m_and_contract_tests() -> None:
 
     for cname, prof, n_prod, prod_lines, extra_args, expect_mode in (
         ("quality_guard", "quality", 1, 5, {}, "single-session-two-turn"),
-        ("gt_3_prod", "balanced", 4, 5, {}, "single-session-two-turn"),
-        ("prod_gt_20kb", "balanced", 1, 680, {}, "single-session-two-turn"),
+        ("gt_8_prod", "balanced", 9, 5, {}, "single-session-two-turn"),
+        ("prod_gt_30kb", "balanced", 1, 960, {}, "single-session-two-turn"),
         ("payload_cap", "balanced", 1, 5, {"r1_tier_m_single_turn_max_payload_tokens": 50}, "single-session-two-turn"),
         ("disabled", "balanced", 1, 5, {"r1_tier_m_single_turn_max_prod_bytes": 0}, "single-session-two-turn"),
     ):
@@ -5720,8 +5729,10 @@ def run_workflow_v217_prod_patch_tier_m_and_contract_tests() -> None:
         assert cp["dual_session_raw_patch_bytes"] == 120000, cp
         assert cp["dual_session_raw_min_prod_patch_bytes"] == 15000, cp
         assert cp["cache_ttl_tiered"] is True, cp
-        assert cp["r1_tier_m_single_turn_max_prod_bytes"] == 20000, cp
-        assert cp["r1_tier_m_single_turn_max_payload_tokens"] == 25000, cp
+        assert cp["r1_tier_m_single_turn_max_prod_files"] == 8, cp
+        assert cp["r1_tier_m_single_turn_max_prod_bytes"] == 30000, cp
+        assert cp["r1_tier_m_single_turn_max_payload_tokens"] == 28000, cp
+        assert cp["r2_warm_single_turn_max_prod_bytes"] == 15000, cp
 
     skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
@@ -6911,7 +6922,8 @@ def run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests() -> Non
         # MCP context_policy defaults parity
         init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "check s23 context_policy"})
         cp = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))["context_policy"]
-        assert cp["target_range_context_lines"] == 15 and cp["target_range_max_file_chars"] == 14000 and cp["target_range_max_total_chars"] == 32000, cp
+        assert cp["target_range_context_lines"] == 15 and cp["target_range_max_file_chars"] == 14000 and cp["target_range_max_total_chars"] == 38000, cp
+        assert cp["target_range_coalesce_max_lines"] == 260, cp
         assert cp["new_file_inline_max_chars"] == 24000 and cp["prod_func_context_max_chars"] == 16000, cp
         assert cp["local_gate_mode"] == "auto" and cp["local_gate_parallel_grace_seconds"] == 10.0, cp
 
@@ -7209,7 +7221,7 @@ def run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests() -> Non
                         (ws / "app.py").write_text("def greet() -> str:\n    return 'fixed_for_full'\n", encoding="utf-8")
                         return {"round": 2, "tests_passed": True, "impl_markdown": "POST_VETO_R2_HANDOFF_BODY", "summary": "fixed code"}
                     r_prompts_p3.append(prompt)
-                    if len(r_prompts_p3) == 1:
+                    if isinstance(schema, dict) and "standards" in (schema.get("properties") or {}):
                         return {
                             "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
                             "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
@@ -7378,6 +7390,11 @@ def run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests() -> Non
                                 "p1_issues": [{"location": "app.py:1", "title": "fix", "evidence": "ev", "fix_criteria": "fc"}],
                                 "p2_issues": [], "markdown_report": "r1", "summary": "r1",
                             },
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        }
+                    if isinstance(schema, dict) and "standards" in (schema.get("properties") or {}):
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
                             "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
                         }
                     return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"}
@@ -9356,7 +9373,15 @@ def run_workflow_balanced_high_leverage_opts_tests() -> None:
                 return _t()
 
         _, logs_29 = _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {
+                "task_id": tid,
+                "skip_plan": True,
+                "r1_tier_m_single_turn_max_prod_bytes": 0,
+                "r2_warm_single_turn_max_prod_bytes": 0,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
             ws,
             S29LoopAgent,
         )
@@ -9517,6 +9542,681 @@ def run_workflow_tier_l_balanced_opts_tests() -> None:
         assert not any("[Prefix Cache Reuse] Phase 1b Plan Critic" in l for l in logs_sc), logs_sc
 
 
+def run_workflow_m02_schemes_1_4_5_tests() -> None:
+    """Scenario 31: Verify Schemes 1 + 4 + 5 deterministic engine & prompt optimizations:
+    - 31a (Scheme 1): Tier M R1 7-file/26KB single-turn combined routing, warm R2 single-turn combined
+      recheck (append-only, no static prefix resend), R2 single-axis Axis Skip, and R2 cold reboot fallback.
+    - 31b (Scheme 4): Per-file real incremental unified diff via round snapshots (exact line numbers, no
+      prev-round.patch meta-diff, prod-first budget truncation, secret/binary filtering, legacy fallback).
+    - 31c (Scheme 5a): Two-pass slack-funded whole-file coalescing in _extract_target_range_excerpts
+      (COMPLETE tagging for small prod files, tests skipped, never evicting other files' base anchors).
+    - 31d (Scheme 5b+5c): edit_file unique Target guard + compact_impl_handoff 0-Token rendering on
+      balanced/economy (impl_markdown optional) vs quality strict IMPL_SCHEMA.
+    """
+    wf_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = wf_path.read_text(encoding="utf-8")
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    ns: dict[str, Any] = {"WORKSPACES": [], "ARGS": {}, "phase": lambda *_a, **_kw: None, "log": lambda *_a, **_kw: None}
+    exec(compile(prefix_src, str(wf_path), "exec"), ns)
+
+    def _setup_s31_repo(ws: Path, tid: str, *, tier: str = "M", profile: str = "balanced", n_prod: int = 7) -> Path:
+        _init_temp_git_repo(ws)
+        (ws / "AGENTS.md").write_text("# Guide\n- Fast verify: `python3 -c 'print(1)'`\n", encoding="utf-8")
+        (ws / "tests").mkdir(exist_ok=True)
+        (ws / "tests" / "test_unit.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        for i in range(n_prod):
+            (ws / f"mod_{i}.py").write_text(f"def f_{i}() -> int:\n    return {i}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init s31"], cwd=str(ws), check=True)
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        planned = [f"mod_{i}.py" for i in range(n_prod)] + ["tests/test_unit.py"]
+        (tdir / "01-plan-handoff.md").write_text(
+            "# Plan\n## 验收标准\n- AC-1: update modules\n- AC-2: pass tests\n",
+            encoding="utf-8",
+        )
+        (tdir / "state.json").write_text(
+            json.dumps(
+                {
+                    "task_id": tid,
+                    "title": "s31 test",
+                    "status": "READY_FOR_IMPL",
+                    "tier": tier,
+                    "profile": profile,
+                    "blocking_policy": "P0+P1",
+                    "round": 0,
+                    "max_rounds": 3,
+                    "plan_contract": {
+                        "planned_files": planned,
+                        "fast_verify_commands": ["python3 -c 'print(1)'"],
+                        "full_verify_commands": ["python3 -c 'print(1)'"],
+                    },
+                    "git_baseline": {"base_head": "HEAD", "initial_dirty_files": []},
+                    "sessions": {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []},
+                    "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return tdir
+
+    # 31a-1: Tier M balanced 7 prod files (~26KB) -> R1 combined -> both axes FAIL -> R2 warm single-turn combined + real per-file diff
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261226-s31-warm-r2"
+        tdir = _setup_s31_repo(ws, tid, tier="M", profile="balanced", n_prod=7)
+        rev_prompts: list[str] = []
+        work_schemas: list[dict] = []
+        work_round = [0]
+
+        class WarmR2CombinedAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.model = model
+                self.conversation_id = f"s31-{'w' if 'Work' in role else 'r'}"
+
+            def __call__(self, prompt, schema=None):
+                async def _t():
+                    if "Work Agent" in self.role:
+                        work_schemas.append(dict(schema or {}))
+                        work_round[0] += 1
+                        if work_round[0] == 1:
+                            for i in range(7):
+                                (ws / f"mod_{i}.py").write_text(
+                                    f"def f_{i}() -> int:\n    return {i + 1}\n" + (f"# pad_{i}_{'a'*32}\n" * 80),
+                                    encoding="utf-8",
+                                )
+                            # Omit impl_markdown on balanced to also verify 5c compact_impl_handoff
+                            return {"round": 1, "tests_passed": True, "summary": "r1 compact summary"}
+                        (ws / "mod_0.py").write_text(
+                            "def f_0() -> int:\n    return 999\n" + (f"# pad_0_{'a'*32}\n" * 80),
+                            encoding="utf-8",
+                        )
+                        return {"round": 2, "tests_passed": True, "summary": "r2 fixed both axes"}
+                    rev_prompts.append(prompt)
+                    assert isinstance(schema, dict) and "standards" in (schema.get("properties") or {}) and "spec" in (schema.get("properties") or {}), schema
+                    if len(rev_prompts) == 1:
+                        return {
+                            "standards": {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": [{"location": "mod_0.py:2", "title": "std bug", "evidence": "ev", "fix_criteria": "fc"}], "p2_issues": [], "summary": "std p1"},
+                            "spec": {"axis": "spec", "passed": False, "p0_issues": [], "p1_issues": [{"location": "mod_0.py:2", "title": "spec bug", "evidence": "ev", "fix_criteria": "fc"}], "p2_issues": [], "summary": "spec p1"},
+                        }
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                    }
+
+                return _t()
+
+        _, logs_31a = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            WarmR2CombinedAgent,
+        )
+        st_31a = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert any("mode=single-session-single-turn-combined" in l and "prod_files=7" in l for l in logs_31a), logs_31a
+        assert any("R2 warm single-turn combined recheck" in l for l in logs_31a), logs_31a
+        assert len(rev_prompts) == 2, f"Expected 2 total combined review calls (R1+R2), got {len(rev_prompts)}"
+        assert st_31a["metrics"]["review_reboots"] == 0, st_31a["metrics"]
+        assert st_31a["status"] == "APPROVED"
+        # R2 warm prompt MUST be append-only (no static prefix re-injection) & carry real per-file diff!
+        r2_p = rev_prompts[1]
+        assert "## [Layer 1 · Static]" not in r2_p, r2_p[:400]
+        assert "单会话单 Turn 独立双轴合并复审" in r2_p, r2_p[:400]
+        assert "--- a/mod_0.py (R1)" in r2_p and "+++ b/mod_0.py (R2)" in r2_p, r2_p
+        assert "prev-round.patch" not in r2_p, r2_p
+        assert (tdir / "diffs" / "r1.snapshot.json").is_file() and (tdir / "diffs" / "r2.snapshot.json").is_file()
+        # 5c: balanced omits impl_markdown from required & renders 0-Token impl handoff with changed files
+        assert "impl_markdown" not in (work_schemas[0].get("required") or []), work_schemas[0]
+        r1_handoff_txt = (tdir / "02-impl-handoff-r1.md").read_text(encoding="utf-8")
+        assert "r1 compact summary" in r1_handoff_txt and "变更文件 (7)" in r1_handoff_txt, r1_handoff_txt
+
+    # 31a-2: R2 warm combined triggers clean cold-reboot fallback when TTL expires (cache_ttl_seconds=0)
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261226-s31-cold-r2"
+        tdir = _setup_s31_repo(ws, tid, tier="M", profile="balanced", n_prod=2)
+        cold_rev_prompts: list[str] = []
+        work_r = [0]
+
+        class ColdR2CombinedAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.conversation_id = f"s31c-{id(self)}"
+
+            def __call__(self, prompt, schema=None):
+                async def _t():
+                    if "Work Agent" in self.role:
+                        work_r[0] += 1
+                        (ws / "mod_0.py").write_text(f"def f_0() -> int:\n    return {work_r[0] + 10}\n", encoding="utf-8")
+                        return {"round": work_r[0], "tests_passed": True, "summary": f"r{work_r[0]}"}
+                    cold_rev_prompts.append(prompt)
+                    if len(cold_rev_prompts) == 1:
+                        return {
+                            "standards": {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": [{"location": "mod_0.py:2", "title": "s", "evidence": "e", "fix_criteria": "f"}], "p2_issues": [], "summary": "p1"},
+                            "spec": {"axis": "spec", "passed": False, "p0_issues": [], "p1_issues": [{"location": "mod_0.py:2", "title": "p", "evidence": "e", "fix_criteria": "f"}], "p2_issues": [], "summary": "p1"},
+                        }
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                    }
+
+                return _t()
+
+        _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "cache_ttl_seconds": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            ColdR2CombinedAgent,
+        )
+        st_cold = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert len(cold_rev_prompts) == 2 and st_cold["metrics"]["review_reboots"] == 1
+        assert "Recheck Lightweight" in cold_rev_prompts[1], cold_rev_prompts[1][:500]
+        assert "--- a/mod_0.py (R1)" in cold_rev_prompts[1], cold_rev_prompts[1]
+
+    # 31b (Scheme 4): Snapshot capture security, per-file diff, HEAD baseline for new R2 file, prod-first truncation & legacy fallback
+    cap_snap_fn = ns["_capture_round_file_snapshot"]
+    inc_patch_fn = ns["_compute_incremental_patch_with_bytes"]
+    inc_prod_fn = ns["_compute_prod_incremental_bytes"]
+    inc_files_fn = ns["_compute_incremental_changed_files"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "src").mkdir()
+        (ws / "tests").mkdir()
+        (ws / "src" / "core.py").write_text("def calc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+        (ws / "src" / "extra.py").write_text("VAL = 1\n", encoding="utf-8")
+        (ws / "tests" / "test_big.py").write_text("def test_a():\n    assert 1 == 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=str(ws), check=True)
+
+        # R1 edits src/core.py + has secret/binary paths that MUST be filtered out
+        (ws / "src" / "core.py").write_text("def calc(x: int) -> int:\n    return x + 2\n", encoding="utf-8")
+        (ws / ".env").write_text("SECRET=should_never_snapshot\n", encoding="utf-8")
+        (ws / "src" / "bin.dat").write_bytes(b"\x00\x01binary")
+        snap_r1 = cap_snap_fn(ws, ["src/core.py", ".env", "src/bin.dat", "../escape.py"])
+        assert set(snap_r1.keys()) == {"src/core.py"}, snap_r1
+
+        # R2 edits src/core.py, newly touches src/extra.py (present in HEAD), and adds huge test diff
+        (ws / "src" / "core.py").write_text("def calc(x: int) -> int:\n    return x + 3\n", encoding="utf-8")
+        (ws / "src" / "extra.py").write_text("VAL = 2\n", encoding="utf-8")
+        (ws / "tests" / "test_big.py").write_text(
+            "def test_a():\n" + "".join(f"    assert {i} == {i}  # {'z'*40}\n" for i in range(80)),
+            encoding="utf-8",
+        )
+        snap_r2 = cap_snap_fn(ws, ["src/core.py", "src/extra.py", "tests/test_big.py"])
+        diff_txt, diff_bytes = inc_patch_fn(
+            "", "", max_chars=900, prev_snapshot=snap_r1, curr_snapshot=snap_r2, prev_round=1, curr_round=2, ws=ws
+        )
+        assert diff_bytes > 0
+        assert "--- a/src/core.py (R1)" in diff_txt and "+++ b/src/core.py (R2)" in diff_txt, diff_txt
+        assert "--- a/src/extra.py (R1)" in diff_txt and "+VAL = 2" in diff_txt, diff_txt
+        assert "omitted from incremental diff due to budget: tests/test_big.py" in diff_txt, diff_txt
+        assert "prev-round.patch" not in diff_txt
+        prod_inc_b = inc_prod_fn("", "", prev_snapshot=snap_r1, curr_snapshot=snap_r2, prev_round=1, curr_round=2, ws=ws)
+        assert 0 < prod_inc_b < diff_bytes, (prod_inc_b, diff_bytes)
+        chg = inc_files_fn("", "", prev_snapshot=snap_r1, curr_snapshot=snap_r2, ws=ws)
+        assert chg == ["src/core.py", "src/extra.py", "tests/test_big.py"], chg
+
+        # Legacy fallback (no snapshots -> falls back cleanly to prev_patch vs curr_patch)
+        leg_txt, leg_b = inc_patch_fn("a\nb\n", "a\nc\n")
+        assert leg_b > 0 and "prev-round.patch" in leg_txt, leg_txt
+
+    # 31c (Scheme 5a): Two-pass slack-funded coalescing in _extract_target_range_excerpts
+    extract_fn = ns["_extract_target_range_excerpts"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        (ws / "src").mkdir()
+        (ws / "tests").mkdir()
+        (ws / "src" / "small_a.py").write_text("\n".join(f"a_{i} = {i}" for i in range(1, 81)) + "\n", encoding="utf-8")
+        (ws / "src" / "small_b.py").write_text("\n".join(f"b_{i} = {i}" for i in range(1, 91)) + "\n", encoding="utf-8")
+        (ws / "src" / "big_c.py").write_text("\n".join(f"c_{i} = {i}" for i in range(1, 401)) + "\n", encoding="utf-8")
+        (ws / "tests" / "test_small.py").write_text("\n".join(f"t_{i} = {i}" for i in range(1, 61)) + "\n", encoding="utf-8")
+
+        ranges = ["src/small_a.py:10-20", "src/small_b.py:5-15", "src/big_c.py:200-210", "tests/test_small.py:10-20"]
+        ex_coal = extract_fn(
+            ws, ranges, context_lines=5, max_file_chars=14000, max_total_chars=38000, coalesce_small_file_max_lines=260
+        )
+        assert "### `src/small_a.py` (L1-L80 · COMPLETE)" in ex_coal, ex_coal
+        assert "### `src/small_b.py` (L1-L90 · COMPLETE)" in ex_coal, ex_coal
+        assert "### `src/big_c.py` (L195-L215)" in ex_coal and "src/big_c.py` (L1-L400" not in ex_coal, ex_coal
+        assert "### `tests/test_small.py` (L5-L25)" in ex_coal and "test_small.py` (L1-L60 · COMPLETE)" not in ex_coal, ex_coal
+
+        # Tight budget: base anchors fit, slack~0 -> Pass 2 MUST NOT evict big_c base anchor!
+        ex_no_coal = extract_fn(ws, ranges, context_lines=5, max_file_chars=14000, max_total_chars=38000, coalesce_small_file_max_lines=0)
+        tight_cap = len(ex_no_coal) + 20
+        ex_tight = extract_fn(
+            ws, ranges, context_lines=5, max_file_chars=14000, max_total_chars=tight_cap, coalesce_small_file_max_lines=260
+        )
+        assert "### `src/big_c.py` (L195-L215)" in ex_tight, ex_tight
+        assert "### `tests/test_small.py` (L5-L25)" in ex_tight, ex_tight
+
+    # 31d (Scheme 5b + 5c): edit_file unique anchor guard + quality profile keeps strict IMPL_SCHEMA
+    lean_worker_md = (PLUGIN_ROOT / "agents" / "pdd-lean-worker.md").read_text(encoding="utf-8")
+    impl_md = (PLUGIN_ROOT / "agents" / "code-implementer.md").read_text(encoding="utf-8")
+    assert "matches exactly once" in lean_worker_md and "COMPLETE" in lean_worker_md
+    assert "确保仅命中 1 处" in impl_md and "确保仅命中 1 处" in wf_src
+
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        tid = "20261226-s31-quality-schema"
+        _setup_s31_repo(ws, tid, tier="M", profile="quality", n_prod=1)
+        q_work_schemas: list[dict] = []
+
+        class QualitySchemaAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.conversation_id = f"s31q-{id(self)}"
+
+            def __call__(self, prompt, schema=None):
+                async def _t():
+                    if "Work Agent" in self.role:
+                        q_work_schemas.append(dict(schema or {}))
+                        (ws / "mod_0.py").write_text("def f_0() -> int:\n    return 42\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "# Full quality handoff", "summary": "done"}
+                    axis = "standards" if "Standards 轴" in prompt else "spec"
+                    return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"}
+
+                return _t()
+
+        _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "profile": "quality", "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            QualitySchemaAgent,
+        )
+        assert q_work_schemas and "impl_markdown" in (q_work_schemas[0].get("required") or []), q_work_schemas
+
+
+def run_workflow_m02_schemes_2_3_tests() -> None:
+    """Scenario 32: Verify Schemes 2 + 3 deterministic optimizations & shift-left contracts:
+    - 32a (Scheme 2A): _extract_callee_contract_context AST resolution (self._attr.method cross-file,
+      ABC -> concrete subclass penetration, direct imported helper, same-class helper, dedup against
+      already-visible spans, secret exclusion, non-Python/syntax-error graceful fallback).
+    - 32b (Scheme 2B+2C): _summarize_test_diff_entry coverage digest (raises/calls/asserts) +
+      anti-weakening circuit breakers (skip/time.sleep/net deleted assertions -> fallback verbatim)
+      + E2E balanced vs skip_impl/quality behavior & <= 1-round parallel read Reviewer guard.
+    - 32c (Scheme 3A+3B+3C): _needs_cross_layer_contract_check, PLAN_SCHEMA optional callee_ranges,
+      _extract_work_callee_excerpts (explicit callee_ranges + AST import backfill + COMPLETE/secret
+      exclusion), and full Phase 1 -> Phase 2 -> Phase 4 E2E shift-left self-check injection.
+    """
+    wf_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = wf_path.read_text(encoding="utf-8")
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    ns: dict[str, Any] = {"WORKSPACES": [], "ARGS": {}, "phase": lambda *_a, **_kw: None, "log": lambda *_a, **_kw: None}
+    exec(compile(prefix_src, str(wf_path), "exec"), ns)
+
+    extract_callee_fn = ns["_extract_callee_contract_context"]
+    summarize_test_fn = ns["_summarize_test_diff_entry"]
+    capture_bundle_fn = ns["_capture_task_diff_bundle"]
+    needs_contract_fn = ns["_needs_cross_layer_contract_check"]
+    validate_plan_fn = ns["_validate_plan_contract"]
+    extract_work_callee_fn = ns["_extract_work_callee_excerpts"]
+
+    # 32a (Scheme 2A): AST intra-repo callee contract extraction & ABC penetration
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        pkg = ws / "src" / "demo"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "models.py").write_text(
+            "def require_non_empty_str(val: str, field: str) -> str:\n"
+            "    if not isinstance(val, str) or not val.strip():\n"
+            "        raise ValueError(f'{field} required')\n"
+            "    return val.strip()\n",
+            encoding="utf-8",
+        )
+        (pkg / "audit.py").write_text(
+            "from demo.models import require_non_empty_str\n\n"
+            "class AuditLogger:\n"
+            "    def record(self, action: str, *, actor: str) -> dict:\n"
+            "        clean = require_non_empty_str(actor, 'actor')\n"
+            "        return {'action': action, 'actor': clean}\n",
+            encoding="utf-8",
+        )
+        (pkg / "storage.py").write_text(
+            "from abc import ABC, abstractmethod\n\n"
+            "class StorageBackend(ABC):\n"
+            "    @abstractmethod\n"
+            "    def commit_transfer(self, src: str, dst: str, amount: int) -> None:\n"
+            "        raise NotImplementedError\n\n"
+            "class InMemoryStorage(StorageBackend):\n"
+            "    def commit_transfer(self, src: str, dst: str, amount: int) -> None:\n"
+            "        # atomic under _meta_lock\n"
+            "        self._last = (src, dst, amount)\n",
+            encoding="utf-8",
+        )
+        (pkg / "ledger.py").write_text(
+            "from demo.audit import AuditLogger\n"
+            "from demo.models import require_non_empty_str\n"
+            "from demo.storage import StorageBackend\n\n"
+            "class Ledger:\n"
+            "    def __init__(self, storage: StorageBackend, audit: AuditLogger) -> None:\n"
+            "        self._storage = storage\n"
+            "        self._audit = audit\n\n"
+            "    def _check_currency(self, cur: str) -> str:\n"
+            "        return cur.upper()\n"
+            + ("\n    # spacer line\n" * 10)
+            + "    def transfer(self, src: str, dst: str, amount: int) -> None:\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "broken.py").write_text("def oops(:\n", encoding="utf-8")
+        (ws / "src" / "helper.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        (ws / ".env").write_text("API_KEY=secret_value\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base s32a"], cwd=str(ws), check=True)
+
+        # Modify ledger.py to call cross-file self._audit.record, ABC self._storage.commit_transfer,
+        # direct import require_non_empty_str, and same-class self._check_currency
+        old_ledger = (pkg / "ledger.py").read_text(encoding="utf-8")
+        (pkg / "ledger.py").write_text(
+            old_ledger
+            + "\n    def transfer_batch(self, src: str, dst: str, amount: int, actor: str = 'sys') -> None:\n"
+            "        require_non_empty_str(src, 'src')\n"
+            "        self._check_currency('usd')\n"
+            "        self._storage.commit_transfer(src, dst, amount)\n"
+            "        self._audit.record('BATCH', actor=actor)\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "helper.ts").write_text("export const x = 2;\n", encoding="utf-8")
+        bundle = capture_bundle_fn(ws, [])
+        callee_md, callee_hdrs = extract_callee_fn(ws, bundle, max_total_chars=8000)
+        assert "src/demo/audit.py" in callee_md and "require_non_empty_str(actor, 'actor')" in callee_md, callee_md
+        assert "src/demo/storage.py" in callee_md and "atomic under _meta_lock" in callee_md, callee_md
+        assert "src/demo/models.py" in callee_md and "def require_non_empty_str" in callee_md, callee_md
+        assert "def _check_currency" in callee_md, callee_md
+        assert ".env" not in callee_md and callee_hdrs, (callee_md, callee_hdrs)
+
+        # Deduplication against already_visible_by_file + disable with max_total_chars=0
+        callee_dedup, _ = extract_callee_fn(
+            ws,
+            bundle,
+            already_visible_by_file={"src/demo/audit.py": [(1, 20)]},
+            max_total_chars=8000,
+        )
+        assert "src/demo/audit.py" not in callee_dedup and "src/demo/storage.py" in callee_dedup, callee_dedup
+        assert extract_callee_fn(ws, bundle, max_total_chars=0) == ("", [])
+
+    # 32b (Scheme 2B): _summarize_test_diff_entry + anti-weakening circuit breakers
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "tests").mkdir()
+        (ws / "tests" / "test_big.py").write_text(
+            "import unittest\n\nclass TestDemo(unittest.TestCase):\n"
+            "    def test_existing(self):\n"
+            "        self.assertEqual(1, 1)\n"
+            "        self.assertEqual(2, 2)\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base s32b"], cwd=str(ws), check=True)
+
+        # Add >6KB clean passing unit tests
+        big_tests = (
+            "import unittest\n\nclass TestDemo(unittest.TestCase):\n"
+            "    def test_existing(self):\n"
+            "        self.assertEqual(1, 1)\n"
+            "        self.assertEqual(2, 2)\n\n"
+            "    def test_batch_atomic_and_errors(self):\n"
+            "        with self.assertRaises(BatchTransferError):\n"
+            "            self.svc.transfer_batch([])\n"
+            + "".join(f"        self.assertEqual({i}, {i})  # {'pad_' * 18}\n" for i in range(95))
+            + "\n    def test_freeze_reason(self):\n"
+            "        with self.assertRaises(InvalidFreezeReasonError):\n"
+            "            self.svc.freeze_account('a1', reason='  ')\n"
+            "        self.assertTrue(True)\n"
+        )
+        (ws / "tests" / "test_big.py").write_text(big_tests, encoding="utf-8")
+        b_clean = capture_bundle_fn(ws, [])
+        t_entry = next(e for e in b_clean["file_patches"] if e["path"] == "tests/test_big.py")
+        assert t_entry["bytes"] > 6000
+        digest = summarize_test_fn(ws, t_entry, ".handoff/t/diffs/r1.patch", threshold_bytes=6000)
+        assert digest is not None and len(digest) < t_entry["bytes"] // 3, digest
+        assert "TestDemo.test_batch_atomic_and_errors" in digest and "BatchTransferError" in digest, digest
+        assert "transfer_batch" in digest and "InvalidFreezeReasonError" in digest, digest
+
+        # Circuit breaker 1: @unittest.skip / time.sleep -> MUST return None (fallback verbatim)
+        (ws / "tests" / "test_big.py").write_text(
+            big_tests + "\n    @unittest.skip('flaky')\n    def test_skipped(self):\n        pass\n",
+            encoding="utf-8",
+        )
+        b_skip = capture_bundle_fn(ws, [])
+        t_skip = next(e for e in b_skip["file_patches"] if e["path"] == "tests/test_big.py")
+        assert summarize_test_fn(ws, t_skip, ".handoff/t/diffs/r1.patch") is None
+
+        # Circuit breaker 2: net deleted assertions -> MUST return None
+        (ws / "tests" / "test_big.py").write_text(
+            "import unittest\n\nclass TestDemo(unittest.TestCase):\n"
+            "    def test_existing(self):\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        b_del = capture_bundle_fn(ws, [])
+        t_del = next(e for e in b_del["file_patches"] if e["path"] == "tests/test_big.py")
+        assert summarize_test_fn(ws, t_del, ".handoff/t/diffs/r1.patch") is None
+
+    # 32c (Scheme 3A+3B): _needs_cross_layer_contract_check, _validate_plan_contract(callee_ranges), _extract_work_callee_excerpts
+    assert needs_contract_fn("S", "批量原子转账幂等", ["a.py", "b.py", "c.py"]) is False
+    assert needs_contract_fn("M", "修改文案", ["a.py"]) is False
+    assert needs_contract_fn("M", "修改文案", ["a.py", "b.py", "c.py"]) is True
+    assert needs_contract_fn("M", "新增批量原子转账与幂等校验", ["a.py"]) is True
+    assert needs_contract_fn("L", "简单任务", ["a.py"]) is True
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        pkg = ws / "src" / "app"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "service.py").write_text(
+            "from app.idempotency import IdempotencyStore\n"
+            "from app.storage import StorageBackend\n\n"
+            "class Svc:\n    pass\n",
+            encoding="utf-8",
+        )
+        (pkg / "idempotency.py").write_text(
+            "class IdempotencyStore:\n"
+            "    def reserve(self, key: str) -> None:\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        (pkg / "storage.py").write_text(
+            "class StorageBackend:\n"
+            "    def lock_accounts(self, ids):\n"
+            "        pass\n"
+            "    def commit_transfer(self, src, dst):\n"
+            "        pass\n"
+            + ("\n# filler\n" * 180),
+            encoding="utf-8",
+        )
+        (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+        # _validate_plan_contract backward compat + callee_ranges normalization
+        c_legacy = validate_plan_fn(ws, "# Plan\n- AC-1: ok\n", ["src/app/service.py"], ["python3 -c 'print(1)'"], ["python3 -c 'print(1)'"], [])
+        assert c_legacy["callee_ranges"] == [], c_legacy
+        c_with_callee = validate_plan_fn(
+            ws, "# Plan\n- AC-1: ok\n", ["src/app/service.py"], ["python3 -c 'print(1)'"], ["python3 -c 'print(1)'"], [],
+            ["src/app/service.py:1-5"], ["src/app/idempotency.py:1-3", "  ", 42],
+        )
+        assert c_with_callee["callee_ranges"] == ["src/app/idempotency.py:1-3"], c_with_callee
+
+        # _extract_work_callee_excerpts merges explicit callee_ranges + AST import backfill & blocks secrets/COMPLETE
+        w_callees = extract_work_callee_fn(
+            ws,
+            ["src/app/service.py"],
+            ["src/app/idempotency.py:1-3", ".env:1-1", "../escape.py:1-2"],
+            already_injected_text="### `src/app/service.py` (L1-L5 · COMPLETE)\n```text\n1 | x\n```",
+            max_total_chars=10000,
+        )
+        assert "src/app/idempotency.py" in w_callees and "COMPLETE" in w_callees, w_callees
+        assert "src/app/storage.py" in w_callees and "def lock_accounts" in w_callees and "def commit_transfer" in w_callees, w_callees
+        assert "src/app/service.py" not in w_callees and ".env" not in w_callees, w_callees
+
+    # 32d (Full E2E: Phase 1 -> Phase 2 -> Phase 4 for Schemes 2+3 + skip_impl/quality test-diff bypass)
+    with tempfile.TemporaryDirectory() as ws_tmp:
+        ws = Path(ws_tmp)
+        _init_temp_git_repo(ws)
+        (ws / "AGENTS.md").write_text("# Guide\n- Fast: `python3 -c 'print(1)'`\n", encoding="utf-8")
+        pkg = ws / "src" / "lf"
+        pkg.mkdir(parents=True)
+        (ws / "tests").mkdir()
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "audit.py").write_text(
+            "class AuditLogger:\n"
+            "    def record(self, action: str, *, actor: str) -> None:\n"
+            "        if not actor.strip():\n"
+            "            raise ValueError('actor required')\n",
+            encoding="utf-8",
+        )
+        (pkg / "idempotency.py").write_text(
+            "def compute_request_hash(payload: dict) -> str:\n"
+            "    return str(sorted(payload.items()))\n",
+            encoding="utf-8",
+        )
+        (pkg / "ledger.py").write_text(
+            "from lf.audit import AuditLogger\n"
+            "from lf.idempotency import compute_request_hash\n\n"
+            "class Ledger:\n"
+            "    def __init__(self, audit: AuditLogger) -> None:\n"
+            "        self._audit = audit\n\n"
+            "    def ping(self) -> str:\n"
+            "        return 'ok'\n",
+            encoding="utf-8",
+        )
+        (ws / "tests" / "test_fast.py").write_text(
+            "import unittest\n\nclass T(unittest.TestCase):\n    def test_base(self):\n        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "-A"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init s32d"], cwd=str(ws), check=True)
+
+        seen_prompts: dict[str, list[str]] = {"planner": [], "work": [], "reviewer": []}
+
+        class S32E2EAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.prompt = prompt
+                self.schema = schema
+                self.conversation_id = f"s32d-{id(self)}"
+
+            def _run(self, prompt, schema):
+                if "Planner" in self.role:
+                    seen_prompts["planner"].append(prompt)
+                    assert "callee_ranges" in (schema or {}).get("properties", {}), schema
+                    return {
+                        "plan_markdown": "# Plan\n## 关键契约与防漏\n- 写前校验 actor\n## 验收标准\n- AC-1: transfer_batch\n",
+                        "planned_files": ["src/lf/ledger.py", "tests/test_fast.py"],
+                        "fast_verify_commands": ["python3 -c 'print(1)'"],
+                        "full_verify_commands": ["python3 -c 'print(1)'"],
+                        "target_ranges": ["src/lf/ledger.py:1-10"],
+                        "callee_ranges": ["src/lf/audit.py:1-4"],
+                        "summary": "plan ok",
+                    }
+                if "Work Agent" in self.role:
+                    seen_prompts["work"].append(prompt)
+                    old_l = (pkg / "ledger.py").read_text(encoding="utf-8")
+                    (pkg / "ledger.py").write_text(
+                        old_l
+                        + "\n    def transfer_batch(self, actor: str) -> str:\n"
+                        "        h = compute_request_hash({'actor': actor})\n"
+                        "        self._audit.record('BATCH', actor=actor)\n"
+                        "        return h\n",
+                        encoding="utf-8",
+                    )
+                    (ws / "tests" / "test_fast.py").write_text(
+                        "import unittest\n\nclass T(unittest.TestCase):\n    def test_base(self):\n        self.assertTrue(True)\n\n"
+                        "    def test_batch_contract(self):\n"
+                        "        with self.assertRaises(ValueError):\n"
+                        "            self.ledger.transfer_batch('')\n"
+                        + "".join(f"        self.assertEqual({i}, {i})  # {'z' * 55}\n" for i in range(95)),
+                        encoding="utf-8",
+                    )
+                    return {"round": 1, "tests_passed": True, "summary": "implemented batch"}
+                seen_prompts["reviewer"].append(prompt)
+                return {
+                    "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                    "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                }
+
+            def __await__(self):
+                async def _oneshot():
+                    return self._run(self.prompt, self.schema)
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    return self._run(prompt, schema)
+                return _turn()
+
+        _, logs_32d = _exec_workflow(
+            {
+                "requirement": "为 src/lf/ledger.py 新增批量原子转账与幂等校验，调用 audit.record 与 compute_request_hash",
+                "tier": "M",
+                "profile": "balanced",
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            S32E2EAgent,
+        )
+        # Verify Plan 3 in Planner & Work Agent prompts
+        assert seen_prompts["planner"] and "跨层与原子性契约自检红线" in seen_prompts["planner"][0]
+        assert "Fail-Before-Write" in seen_prompts["planner"][0] and "callee_ranges" in seen_prompts["planner"][0]
+        assert seen_prompts["work"] and "关键被调依赖只读契约摘录" in seen_prompts["work"][0]
+        assert "src/lf/audit.py" in seen_prompts["work"][0] and "src/lf/idempotency.py" in seen_prompts["work"][0]
+        assert "提交前跨层契约自检" in seen_prompts["work"][0]
+        assert any("[Work Callee 0-Token]" in l for l in logs_32d), logs_32d
+        # Verify Plan 2 in Reviewer prompt (callee contract + summarized large test diff + <=1 round read guard)
+        rev_p = seen_prompts["reviewer"][0]
+        assert "生产变更调用的同仓关键依赖契约" in rev_p and "actor required" in rev_p and "compute_request_hash" in rev_p, rev_p
+        assert "### Test Diff Summary: tests/test_fast.py" in rev_p and "T.test_batch_contract" in rev_p, rev_p
+        assert "硬限 <= 1 轮并行补读" in rev_p, rev_p
+        assert any("[Callee Contract 0-Token]" in l for l in logs_32d), logs_32d
+        assert any("[Test Diff Budget]" in l for l in logs_32d), logs_32d
+
+        # Verify skip_impl=True bypasses test diff summarization (X-01 quality invariant)
+        task_dirs = [p for p in (ws / ".handoff").iterdir() if p.is_dir()]
+        assert len(task_dirs) == 1
+        tid_32 = task_dirs[0].name
+        st_32 = json.loads((task_dirs[0] / "state.json").read_text(encoding="utf-8"))
+        cp_32 = st_32["context_policy"]
+        assert cp_32["callee_contract_max_chars"] == 8000
+        assert cp_32["test_diff_inline_max_bytes"] == 6000
+        assert cp_32["work_callee_max_total_chars"] == 10000
+        assert st_32["plan_contract"]["callee_ranges"] == ["src/lf/audit.py:1-4"]
+
+        skip_rev_prompts: list[str] = []
+
+        class SkipImplCheckAgent(S32E2EAgent):
+            def _run(self, prompt, schema):
+                skip_rev_prompts.append(prompt)
+                if isinstance(schema, dict) and "standards" in (schema.get("properties") or {}):
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                    }
+                axis = "standards" if "Standards 轴" in prompt else "spec"
+                return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"}
+
+        _exec_workflow(
+            {"task_id": tid_32, "skip_impl": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            SkipImplCheckAgent,
+        )
+        assert skip_rev_prompts and "### Test Diff Summary:" not in skip_rev_prompts[0], skip_rev_prompts[0][:800]
+        assert "def test_batch_contract" in skip_rev_prompts[0], skip_rev_prompts[0][:800]
+
+    # Verify agent & protocol doc invariants for Schemes 2+3
+    lean_rev_md = (PLUGIN_ROOT / "agents" / "pdd-lean-reviewer.md").read_text(encoding="utf-8")
+    plan_rev_md = (PLUGIN_ROOT / "agents" / "planner-reviewer.md").read_text(encoding="utf-8")
+    lean_work_md = (PLUGIN_ROOT / "agents" / "pdd-lean-worker.md").read_text(encoding="utf-8")
+    code_impl_md = (PLUGIN_ROOT / "agents" / "code-implementer.md").read_text(encoding="utf-8")
+    assert "<= 1 parallel read round" in lean_rev_md and "callee contracts" in lean_rev_md
+    assert "callee_ranges" in plan_rev_md and "<= 1 轮并行补读" in plan_rev_md
+    assert "read-only callee" in lean_work_md and "严禁修改未列入 `planned_files` 的只读依赖文件" in code_impl_md
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -9612,6 +10312,12 @@ def main() -> None:
 
     run_workflow_tier_l_balanced_opts_tests()
     print("30. Workflow E2E (Tier L balanced opts: 0-Token preflight skip Scouts, Plan Critic off+self-check, single-session-two-turn moderate review & slim no-upgrade prefix guard): PASS")
+
+    run_workflow_m02_schemes_1_4_5_tests()
+    print("31. Workflow E2E (Schemes 1+4+5: Tier M 8-file/30KB combined + warm R2 combined recheck, per-file snapshot real inc diff, two-pass COMPLETE target coalescing & compact_impl_handoff): PASS")
+
+    run_workflow_m02_schemes_2_3_tests()
+    print("32. Workflow E2E (Schemes 2+3: 0-Token callee contract & ABC penetration, test diff budget & anti-weakening breakers, <=1-round review guard, cross-layer self-check & Work R1 callee pre-injection): PASS")
 
 
 if __name__ == "__main__":

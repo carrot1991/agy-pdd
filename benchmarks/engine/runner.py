@@ -11,6 +11,7 @@ Zero external dependencies: Python 3.9+ standard library only.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import math
 import os
@@ -18,6 +19,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -216,7 +218,10 @@ def _slugify(value: str) -> str:
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
 
 
 def _read_plugin_version(repo_root: Path) -> str:
@@ -435,7 +440,7 @@ def resolve_pdd_wrapper_cli_model(
     raw_spec = str(raw_override).strip() if raw_override is not None else ""
     if not raw_spec and pdd_wrapper_model:
         raw_spec = str(pdd_wrapper_model).strip()
-    if not raw_spec and arm.profile == "lean":
+    if not raw_spec and arm.profile in {"lean", "economy"}:
         raw_spec = DEFAULT_LEAN_WRAPPER_MODEL
     if not raw_spec or raw_spec.lower() in {"default", "none", "auto"}:
         return None
@@ -461,7 +466,7 @@ def _is_slim_agents_enabled_for_arm(
             return True
         if norm in {"false", "0", "no", "off"}:
             return False
-    return arm.profile == "lean"
+    return arm.profile in {"lean", "economy"}
 
 
 def resolve_pdd_wrapper_cli_agent(
@@ -1287,6 +1292,7 @@ def run_benchmark(
     pdd_wrapper_model: str | None = None,
     pdd_wrapper_agent: str | None = None,
     repeats: int = 1,
+    workers: int = 1,
     repo_mode: str = "fixture",
     external_repo_path: Path | str | None = None,
     base_commit: str | None = None,
@@ -1301,6 +1307,8 @@ def run_benchmark(
     """Orchestrate a full ``cases x arms x repeats`` benchmark batch with checkpointing."""
     if repeats < 1:
         raise RunnerError(f"repeats must be >= 1, got {repeats}")
+    if workers < 1:
+        raise RunnerError(f"workers must be >= 1, got {workers}")
     if timeout_seconds is not None and not (timeout_seconds > 0):
         raise RunnerError(f"timeout_seconds must be > 0, got {timeout_seconds}")
 
@@ -1348,6 +1356,7 @@ def run_benchmark(
         aggregates={},
     )
 
+    tasks: list[tuple[int, DiscoveredCase, ArmSpec, int, Path]] = []
     for disc in cases:
         for arm in parsed_arms:
             if not is_arm_applicable(arm, disc.case_spec):
@@ -1355,52 +1364,81 @@ def run_benchmark(
             arm_slug = _slugify(arm.raw)
             for rep in range(int(repeats)):
                 item_dir = batch_dir / f"{disc.case_spec.case_id}__{arm_slug}__r{rep}"
-                prepared: PreparedCaseRun | None = None
-                try:
-                    prepared = prepare_case_run(
-                        disc.case_spec,
-                        disc.case_dir,
-                        arm,
-                        item_dir,
-                        repeat_index=rep,
-                        repo_mode=repo_mode,
-                        external_repo_path=external_repo_path,
-                        base_commit=base_commit,
-                        pdd_wrapper_model=pdd_wrapper_model,
-                        pdd_wrapper_agent=pdd_wrapper_agent,
-                        timeout_seconds=(
-                            int(math.ceil(timeout_seconds))
-                            if timeout_seconds is not None
-                            else None
-                        ),
-                        repo_root=root_repo,
-                        pricing=pricing_cfg,
-                    )
-                    outcome = execute_case_run(
-                        prepared,
-                        agy_bin=agy_bin,
-                        timeout_seconds=timeout_seconds,
-                    )
-                    record = grade_case_run(
-                        prepared,
-                        outcome,
-                        brain_dir=brain_dir,
-                        pricing=pricing_cfg,
-                    )
-                except Exception as exc:
-                    record = _error_record(disc.case_spec, arm, rep, exc)
-                    _write_json(item_dir / "result.json", record.to_dict())
-                finally:
-                    if prepared is not None and not keep_workspaces:
-                        _cleanup_prepared(prepared)
+                tasks.append((len(tasks), disc, arm, rep, item_dir))
 
-                summary.records.append(record)
-                summary.aggregates = compute_run_aggregates(
-                    summary.records,
-                    repeats=int(repeats),
-                )
-                _write_json(summary_path, summary.to_dict())
+    def _run_one(
+        task: tuple[int, DiscoveredCase, ArmSpec, int, Path],
+    ) -> tuple[int, CaseRunRecord]:
+        idx, disc, arm, rep, item_dir = task
+        prepared: PreparedCaseRun | None = None
+        try:
+            prepared = prepare_case_run(
+                disc.case_spec,
+                disc.case_dir,
+                arm,
+                item_dir,
+                repeat_index=rep,
+                repo_mode=repo_mode,
+                external_repo_path=external_repo_path,
+                base_commit=base_commit,
+                pdd_wrapper_model=pdd_wrapper_model,
+                pdd_wrapper_agent=pdd_wrapper_agent,
+                timeout_seconds=(
+                    int(math.ceil(timeout_seconds))
+                    if timeout_seconds is not None
+                    else None
+                ),
+                repo_root=root_repo,
+                pricing=pricing_cfg,
+            )
+            outcome = execute_case_run(
+                prepared,
+                agy_bin=agy_bin,
+                timeout_seconds=timeout_seconds,
+            )
+            record = grade_case_run(
+                prepared,
+                outcome,
+                brain_dir=brain_dir,
+                pricing=pricing_cfg,
+            )
+        except Exception as exc:
+            record = _error_record(disc.case_spec, arm, rep, exc)
+            _write_json(item_dir / "result.json", record.to_dict())
+        finally:
+            if prepared is not None and not keep_workspaces:
+                _cleanup_prepared(prepared)
+        return idx, record
 
+    indexed_records: dict[int, CaseRunRecord] = {}
+    checkpoint_lock = threading.Lock()
+
+    def _checkpoint(idx: int, record: CaseRunRecord) -> None:
+        with checkpoint_lock:
+            indexed_records[idx] = record
+            summary.records = [indexed_records[i] for i in sorted(indexed_records)]
+            summary.aggregates = compute_run_aggregates(
+                summary.records,
+                repeats=int(repeats),
+            )
+            _write_json(summary_path, summary.to_dict())
+
+    effective_workers = min(int(workers), len(tasks)) if tasks else 1
+    if effective_workers <= 1:
+        for task in tasks:
+            idx, record = _run_one(task)
+            _checkpoint(idx, record)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=effective_workers,
+            thread_name_prefix="agy-bench",
+        ) as executor:
+            futures = [executor.submit(_run_one, task) for task in tasks]
+            for fut in concurrent.futures.as_completed(futures):
+                idx, record = fut.result()
+                _checkpoint(idx, record)
+
+    summary.records = [indexed_records[i] for i in sorted(indexed_records)]
     summary.aggregates = compute_run_aggregates(summary.records, repeats=int(repeats))
     _write_json(summary_path, summary.to_dict())
     return summary

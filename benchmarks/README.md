@@ -60,19 +60,19 @@ python3 scripts/benchmark.py list --tier S,X --format json
 
 ### 4.2 `run` — 端到端自动执行
 ```bash
-# 冒烟集：对比基线与当前 balanced 配置
-python3 scripts/benchmark.py run --suite smoke --arms baseline:neon-high,pdd:balanced
+# 冒烟集：对比基线与当前 balanced 配置（支持 --workers / -j 并发加速，建议 3–4）
+python3 scripts/benchmark.py run --suite smoke --arms baseline:neon-high,pdd:balanced --workers 4
 
 # 跨版本纵向 A/B（通过 git archive 隔离导出历史脚本，零切分支）
-python3 scripts/benchmark.py run --tier M --arms pdd@v2.1.6:economy,pdd:economy --repeats 3
+python3 scripts/benchmark.py run --tier M --arms pdd@v2.1.6:economy,pdd:economy --repeats 3 --workers 3
 
 # 覆盖基线模型或传递工作流 override
 python3 scripts/benchmark.py run --case S-01-tier-s-bugfix \
-  --arms baseline,pdd:balanced:override=cache_ttl_tiered=false \
+  --arms baseline,pdd:balanced:override=use_slim_agents=true \
   --baseline-model helium-high --timeout 600
 ```
 
-> 说明：执行 `pdd` 类 Arm 时，引擎会强制覆写 `auto_push=False` 与 `auto_cleanup=False`，确保 `.handoff/<task-id>/state.json` 与评审报告完整留存且不推送远端。
+> 说明：执行 `pdd` 类 Arm 时，引擎会强制覆写 `auto_push=False` 与 `auto_cleanup=False`，确保 `.handoff/<task-id>/state.json` 与评审报告完整留存且不推送远端；每个并发任务拥有独立临时 Git 工作区、独立进程组与原子 `summary.json` 断点写入。
 
 ### 4.3 `prepare` — 仅准备隔离靶场
 ```bash

@@ -665,6 +665,63 @@ class TestRepeatsAggregation(unittest.TestCase):
             finally:
                 _cleanup_prepared(p_ov)
 
+            p_econ = prepare_case_run(
+                s01.case_spec,
+                s01.case_dir,
+                "pdd:economy",
+                tdir / "econ",
+                repo_root=REPO_ROOT,
+            )
+            try:
+                self.assertEqual(p_econ.workflow_args["profile"], "economy")
+                self.assertIn("--agent", p_econ.cli_args)
+                self.assertEqual(p_econ.cli_args[p_econ.cli_args.index("--agent") + 1], "pdd-lean-launcher")
+                self.assertIn("--model", p_econ.cli_args)
+                self.assertEqual(p_econ.cli_args[p_econ.cli_args.index("--model") + 1], "gemini-helium-low")
+            finally:
+                _cleanup_prepared(p_econ)
+
+    def test_run_benchmark_parallel_workers_preserves_order_and_speedup(self) -> None:
+        with self.assertRaises(RunnerError):
+            run_benchmark(case_ids=["S-01-tier-s-bugfix"], workers=0)
+
+        with tempfile.TemporaryDirectory(prefix="agy-pdd-par-") as tmp:
+            tdir = Path(tmp)
+            mock_agy = _write_executable(
+                tdir / "mock_agy.py",
+                """
+                import json, time
+                time.sleep(0.35)
+                print(json.dumps({"conversation_id": "par-check"}))
+                """,
+            )
+            t0 = time.monotonic()
+            summary = run_benchmark(
+                suite="smoke",
+                arms=["baseline:neon-high", "pdd:balanced"],
+                workers=4,
+                runs_dir=tdir / "runs",
+                run_id="par-test",
+                agy_bin=str(mock_agy),
+                timeout_seconds=10,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(len(summary.records), 4)
+            # Deterministic order matches cases x arms regardless of completion order
+            self.assertEqual(
+                [(r.case_id, r.arm) for r in summary.records],
+                [
+                    ("M-01-tier-m-light", "baseline:neon-high"),
+                    ("M-01-tier-m-light", "pdd:balanced"),
+                    ("S-01-tier-s-bugfix", "baseline:neon-high"),
+                    ("S-01-tier-s-bugfix", "pdd:balanced"),
+                ],
+            )
+            # 4 tasks x 0.35s in parallel should finish well under 4x serial time
+            self.assertLess(elapsed, 3.0)
+            saved = json.loads((tdir / "runs" / "par-test" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["records"]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

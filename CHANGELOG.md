@@ -9,6 +9,23 @@
 
 ## [Unreleased]
 
+## [v2.2.2] - 2026-12-26
+
+### 优化
+- **Tier M `balanced` 五项零降质高杠杆降本提速（方案 1–5）**：
+  - **方案 1 · 放宽 Tier M R1 单 Turn 双轴合并与热会话 R2 单 Turn 合并复审**：将 Tier M（非 `quality`）与 Tier S 的 `prod_files` 阈值解耦（`r1_tier_m_single_turn_max_prod_files=8`、`r1_tier_m_single_turn_max_prod_bytes=30000`、`r1_tier_m_single_turn_max_payload_tokens=28000`）；R2+ 单会话双轴均需复审且生产净增量 `<= r2_warm_single_turn_max_prod_bytes=15000` 时，直接在热会话追加单回合独立双轴合并复审（仅单轴未通过时仍走 0-Token `Axis Skip`）。
+  - **方案 2 · 0-Token 同仓被调契约预注入 + 反弱化测试 Diff 预算化 + Reviewer 单轮补读纪律**：新增 `_extract_callee_contract_context`（`callee_contract_max_chars=8000`）基于 AST 解析改动生产代码的 `self._attr.method`/导入函数/同类支撑方法调用并支持 ABC 抽象方法穿透至同文件具体子类实现；新增 `_summarize_test_diff_entry`（`test_diff_inline_max_bytes=6000`）在 Phase 3.5 全量门禁通过、非 `skip_impl`/非 `p2_fix_mode`/非 `quality` 且存在生产改动时将超大单测 Diff 压缩为 `raises`/`calls`/`asserts` 覆盖指纹（命中 `skip`/`xfail`/`time.sleep`/净删断言或上轮阻断项指向该测试文件时自动熔断回退原文）；收紧 Reviewer 信息收集与深度推理两段式纪律（硬限 `<= 1` 轮并行补读），根治 `Neon (High)` 二次深思考税。
+  - **方案 3 · 跨层不变量契约左移与 Work Agent R1 只读依赖预注入**：新增 `_needs_cross_layer_contract_check`，将架构/跨层契约自检红线（写前全量前置校验 Fail-Before-Write、跨层单一归一化与异常链、原子提交与并发原语对齐、调用方闭环）扩展至多文件或状态变更 Tier M 任务，并在 Work Agent R1 附带零额外回合提交前自检；`PLAN_SCHEMA` 与 `_validate_plan_contract` 新增可选 `callee_ranges`，Work R1 通过独立预算 `_extract_work_callee_excerpts`（`work_callee_max_total_chars=10000`）合并 `callee_ranges` 与 AST 同仓导入预注入只读依赖契约块（严格隔离 `planned_files` 防误改）。
+  - **方案 4 · R2+ 逐文件真实源码增量 Diff（消灭 Diff-of-Diff）**：每轮落盘改动文件轻量快照（`diffs/r<N>.snapshot.json`，过滤敏感与二进制文件），R2+ 直接逐文件生成带真实路径与行号的 `unified_diff`（生产文件优先预算裁剪，旧任务兼容回退）。
+  - **方案 5 · Work Agent 预注入两阶段 `COMPLETE` 整文件合并、唯一 `edit_file` 锚点与 0-Token 实施交接渲染**：`_extract_target_range_excerpts` 总预算提至 `38000` 并以两阶段余量算法对 `<= target_range_coalesce_max_lines=260` 行小型生产文件整文件合并标注 `COMPLETE`（绝不挤占他文件保底锚点）；`pdd-lean-worker.md` / `code-implementer.md` 强化 `edit_file` 唯一上下文锚点防多处误替换回滚；非 `quality` 档默认启用 `impl_markdown=""` 由引擎 0-Token 渲染 `02-impl-handoff`。
+- **基准执行引擎并发加速（`--workers` / `-j`）**：`scripts/benchmark.py run` 与 `benchmarks/engine/runner.py` 支持多线程隔离并发执行与原子 `summary.json` 断点落盘，大幅缩短全量 6 题回归耗时。
+
+### 基准与工程化
+- **固化 `v2.2.1-{balanced,economy,lean}` 与 `v2.2.2-balanced` 脱敏基线快照并刷新 README 实测数据**：
+  - `v2.2.2-balanced`（[MD](benchmarks/baselines/v2.2.2-balanced.md) / [JSON](benchmarks/baselines/v2.2.2-balanced.json)）全量 `6/6 PASS`、`0 reboots`、`X-01` P0/P1 缺陷召回率 `100%`；较 `v2.2.1-balanced` 全量 6 题总降耗 **`-23.1%`**（`3,442.7k → 2,648.4k`）、提速 **`-21.2%`**（`1,210.3s → 953.7s`），其中 `M-02-tier-m-heavy` 首次在 `balanced` 档实现 R1 一次过审、直降 **`-52.0%`**（`1,207.0k → 579.8k`）并提速 **`-48.0%`**（`438.0s → 228.0s`），`X-01` 降耗 **`-30.8%`**、提速 **`-24.0%`**；
+  - 正向 4 题（`S-01`、`M-01`、`M-02`、`L-01`）在保留完整 `Gemini Neon (High)` 独立双轴评审的前提下，**4 题单题成本全部低于无评审裸奔基线 `baseline:neon-high`**，合计降耗 **`-32.1%`**（`3,242.6k → 2,202.2k`，三组权重方向 100% 一致）且端到端总耗时反而更快 **`-1.1%`**（`794.0s → 785.4s`）。
+- **回归测试扩展至 32 组 E2E + 80 项基准单测**：`scripts/validate_plugin.py` 新增 Scenarios 31–32 完整覆盖方案 1–5 全部契约与边界，`benchmarks/tests/` 增补并发执行单测至 80 项全绿。
+
 ## [v2.2.1] - 2026-12-26
 
 ### 优化
@@ -170,7 +187,8 @@
 ### 新增
 - 重构为 Cache-First、Tier-Routed（S/M/L）、0-Token 本地门禁与 0-Token Python Gatekeeper 双轴评审闭环架构。
 
-[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.2.1...main
+[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.2.2...main
+[v2.2.2]: https://github.com/carrot1991/agy-pdd/compare/v2.2.1...v2.2.2
 [v2.2.1]: https://github.com/carrot1991/agy-pdd/compare/v2.2.0...v2.2.1
 [v2.2.0]: https://github.com/carrot1991/agy-pdd/compare/v2.1.6...v2.2.0
 [v2.1.6]: https://github.com/carrot1991/agy-pdd/compare/v2.1.5...v2.1.6

@@ -166,6 +166,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         pdd_wrapper_model=args.pdd_wrapper_model,
         pdd_wrapper_agent=args.pdd_wrapper_agent,
         repeats=args.repeats,
+        workers=args.workers,
         repo_mode=repo_mode,
         external_repo_path=ext_path,
         base_commit=base_commit,
@@ -355,6 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--pdd-wrapper-model", default=None, help="覆盖 PDD CLI 外壳模型（如 helium-low；pdd:lean 默认 helium-low）")
     p_run.add_argument("--pdd-wrapper-agent", default=None, help="覆盖 PDD CLI 外壳 Agent（pdd:lean 且启用极简子 Agent 时默认 pdd-lean-launcher；传 none 关闭）")
     p_run.add_argument("--repeats", type=_positive_int, default=1, help="每组用例×Arm 重复次数")
+    p_run.add_argument("--workers", "-j", type=_positive_int, default=1, help="并行执行工作线程数（建议 3–4 加速回归，默认 1 串行）")
     p_run.add_argument("--repo-path", default=None, help="外部仓库路径（插拔模式）")
     p_run.add_argument("--base-commit", default=None, help="外部仓库基准 Commit")
     p_run.add_argument("--timeout", type=_positive_float, default=None, help="单次执行超时秒数")

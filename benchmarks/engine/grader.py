@@ -40,6 +40,50 @@ _META_BULLET_RE = re.compile(
 _FILE_LOC_RE = re.compile(
     r"""(?:^|[\s`(\['"*:：])([A-Za-z0-9_.\-/]+\.py)(?::(\d+)(?:-(\d+))?)?"""
 )
+_STATIC_AST_TAG_RE = re.compile(r"\[StaticAST:[^\]]+\]", re.IGNORECASE)
+_TEST_FILE_RE = re.compile(
+    r"(?:^|/)(?:test|tests|__tests__|spec|specs)/|"
+    r"(?:Test|Tests|Spec|IT)\.(?:java|kt|scala|cs)$|"
+    r"(?:_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?)$|"
+    r"(?:^|/)test_[^/]+\.py$|"
+    r"(?:^|/)[^/]+_test\.py$",
+    re.IGNORECASE,
+)
+_TEST_SKIP_RE = re.compile(
+    r"@\s*(?:unittest\.skip(?:If|Unless)?|pytest\.mark\.skip(?:if)?|Disabled|Ignore)\b|"
+    r"\bskipTest\s*\(|\bt\.Skip(?:f|Now)?\s*\(|\.(?:skip|xit|xdescribe)\s*\("
+)
+_ASSERT_LINE_RE = re.compile(
+    r"\bassert(?:Equal|NotEqual|True|False|Raises|In|NotIn|Is|IsNone|IsNotNone|"
+    r"Greater|GreaterEqual|Less|LessEqual|AlmostEqual|CountEqual)?\b|"
+    r"\bexpect\s*\(|\brequire\.|\bt\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\b"
+)
+_INPUT_ONLY_HINT_KEYS = frozenset(
+    {
+        "skip_plan",
+        "skip_impl",
+        "p2_fix_all",
+        "p2_fix_items",
+        "closeout_only",
+        "forbid_test_weakening",
+    }
+)
+_STATE_HINT_ALIASES: dict[str, tuple[str, ...]] = {
+    "review_mode": ("review_mode", "metrics.review_routing.mode"),
+    "lean_reason": ("metrics.review_routing.lean_reason",),
+    "lean_escalated_model": ("metrics.review_routing.lean_escalated_model",),
+    "inline_plan_reason": ("metrics.review_routing.inline_plan_reason",),
+    "use_slim_agents": ("context_policy.use_slim_agents",),
+    "slim_agents": ("context_policy.use_slim_agents",),
+    "slim_agents_source": ("context_policy.slim_agents_source",),
+    "enable_scouts": ("context_policy.enable_scouts",),
+    "work_reboots": ("metrics.work_reboots",),
+    "review_reboots": ("metrics.review_reboots",),
+    "primary_implementer_model": ("primary_implementer_model",),
+    "p2_work_downgraded": ("p2_work_downgraded",),
+    "profile": ("profile",),
+    "tier": ("tier",),
+}
 
 _HIDDEN_TEST_RUNNER_CODE = f"""
 import json
@@ -114,7 +158,7 @@ class StandardsCheckResult:
 
 @dataclass
 class DefectRecallResult:
-    """Deterministic defect recall metrics against a defect manifest."""
+    """Deterministic defect recall, precision, and source-attribution metrics."""
 
     checked: bool
     passed: bool
@@ -127,6 +171,16 @@ class DefectRecallResult:
     missed_p2_ids: list[str] = field(default_factory=list)
     extra_findings_count: int = 0
     findings_parsed: int = 0
+    precision: float | None = None
+    blocking_findings_count: int = 0
+    blocking_matched_count: int = 0
+    blocking_extra_count: int = 0
+    blocking_precision: float | None = None
+    static_ast_matched_ids: list[str] = field(default_factory=list)
+    llm_matched_ids: list[str] = field(default_factory=list)
+    llm_p0_recall: float | None = None
+    llm_p1_recall: float | None = None
+    gate_issues: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -499,6 +553,155 @@ def _collect_hygiene_violations(ws: Path, case_spec: CaseSpec) -> list[dict[str,
     return issues
 
 
+def _collect_change_hygiene_metrics(ws: Path, case_spec: CaseSpec) -> dict[str, Any]:
+    """Collect diff footprint and test-weakening signals relative to initial baseline."""
+    metrics: dict[str, Any] = {
+        "changed_files_count": 0,
+        "prod_files_count": 0,
+        "test_files_count": 0,
+        "lines_added": 0,
+        "lines_deleted": 0,
+        "prod_patch_bytes": 0,
+        "test_weakening_warnings": [],
+    }
+    if not _is_git_repo(ws):
+        return metrics
+
+    dirty_set = {p.replace("\\", "/") for p in case_spec.preset_dirty_files}
+    roots_proc = _run_git(ws, ["rev-list", "--max-parents=0", "HEAD"])
+    base_ref = "HEAD"
+    if roots_proc.returncode == 0:
+        roots = [r.strip() for r in roots_proc.stdout.splitlines() if r.strip()]
+        if roots:
+            base_ref = roots[-1]
+
+    changed_files: set[str] = set()
+    prod_files: set[str] = set()
+    test_files: set[str] = set()
+    lines_added = 0
+    lines_deleted = 0
+
+    def _is_ignored(rel: str) -> bool:
+        norm = rel.strip().replace("\\", "/")
+        return not norm or norm.startswith(".handoff/") or norm in dirty_set
+
+    # Tracked changes (committed + staged + unstaged relative to initial base_ref)
+    numstat_proc = _run_git(ws, ["diff", "--numstat", base_ref])
+    if numstat_proc.returncode == 0:
+        for line in numstat_proc.stdout.splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            add_raw, del_raw, path_raw = parts
+            rel = path_raw.strip().strip('"').replace("\\", "/")
+            if _is_ignored(rel):
+                continue
+            changed_files.add(rel)
+            if _TEST_FILE_RE.search(rel):
+                test_files.add(rel)
+            else:
+                prod_files.add(rel)
+            if add_raw.isdigit():
+                lines_added += int(add_raw)
+            if del_raw.isdigit():
+                lines_deleted += int(del_raw)
+
+    # Untracked files
+    untracked_proc = _run_git(ws, ["ls-files", "--others", "--exclude-standard", "-z"])
+    untracked_prod_bytes = 0
+    if untracked_proc.returncode == 0:
+        for raw_rel in untracked_proc.stdout.split("\x00"):
+            rel = raw_rel.strip().replace("\\", "/")
+            if _is_ignored(rel) or rel in changed_files:
+                continue
+            fpath = ws / rel
+            if not fpath.is_file():
+                continue
+            changed_files.add(rel)
+            is_test = bool(_TEST_FILE_RE.search(rel))
+            if is_test:
+                test_files.add(rel)
+            else:
+                prod_files.add(rel)
+            try:
+                content = fpath.read_text(encoding="utf-8")
+                lines_added += len(content.splitlines())
+                if not is_test:
+                    untracked_prod_bytes += len(content.encode("utf-8"))
+            except (OSError, UnicodeDecodeError):
+                continue
+
+    # Prod patch size in bytes
+    prod_patch_bytes = untracked_prod_bytes
+    tracked_prod = sorted(f for f in prod_files)
+    if tracked_prod:
+        diff_prod = _run_git(ws, ["diff", base_ref, "--", *tracked_prod])
+        if diff_prod.returncode == 0:
+            prod_patch_bytes += len(diff_prod.stdout.encode("utf-8"))
+
+    # Test-weakening scan on modified tracked test files
+    warnings: list[dict[str, str]] = []
+    if test_files:
+        diff_tests = _run_git(ws, ["diff", "-U0", base_ref, "--", *sorted(test_files)])
+        if diff_tests.returncode == 0 and diff_tests.stdout:
+            cur_file = ""
+            per_file: dict[str, dict[str, int]] = {}
+            for line in diff_tests.stdout.splitlines():
+                if line.startswith("diff --git "):
+                    parts = line.split(" b/", 1)
+                    cur_file = parts[1].strip().strip('"').replace("\\", "/") if len(parts) == 2 else ""
+                    if cur_file:
+                        per_file.setdefault(
+                            cur_file,
+                            {"added": 0, "deleted": 0, "assert_add": 0, "assert_del": 0, "skip_warned": 0},
+                        )
+                    continue
+                if not cur_file or line.startswith(("+++", "---", "@@")):
+                    continue
+                stats = per_file[cur_file]
+                if line.startswith("+"):
+                    body = line[1:]
+                    stats["added"] += 1
+                    if _ASSERT_LINE_RE.search(body):
+                        stats["assert_add"] += 1
+                    if _TEST_SKIP_RE.search(body) and not stats["skip_warned"]:
+                        stats["skip_warned"] = 1
+                        warnings.append(
+                            {
+                                "rule": "test_weakening_skip",
+                                "file": cur_file,
+                                "message": f"added test skip directive in {cur_file}: {body.strip()[:120]}",
+                            }
+                        )
+                elif line.startswith("-"):
+                    body = line[1:]
+                    stats["deleted"] += 1
+                    if _ASSERT_LINE_RE.search(body):
+                        stats["assert_del"] += 1
+            for rel, stats in sorted(per_file.items()):
+                net_assert_loss = stats["assert_del"] - stats["assert_add"]
+                if net_assert_loss >= 2 and stats["added"] < stats["deleted"]:
+                    warnings.append(
+                        {
+                            "rule": "test_weakening_assertions_removed",
+                            "file": rel,
+                            "message": (
+                                f"net {net_assert_loss} assertion(s) removed in {rel} "
+                                f"(+{stats['added']}/-{stats['deleted']} lines)"
+                            ),
+                        }
+                    )
+
+    metrics["changed_files_count"] = len(changed_files)
+    metrics["prod_files_count"] = len(prod_files)
+    metrics["test_files_count"] = len(test_files)
+    metrics["lines_added"] = lines_added
+    metrics["lines_deleted"] = lines_deleted
+    metrics["prod_patch_bytes"] = prod_patch_bytes
+    metrics["test_weakening_warnings"] = warnings
+    return metrics
+
+
 def run_standards_and_hygiene(
     workspace_dir: Path | str,
     case_spec: CaseSpec,
@@ -642,12 +845,14 @@ def _extract_finding_entry(
             line_end = int(loc_match.group(3)) if loc_match.group(3) else line_start
     if severity is None and file_path is None:
         return None
+    source = "static_ast" if _STATIC_AST_TAG_RE.search(text) else "llm"
     return {
         "severity": severity,
         "file": file_path,
         "line_start": line_start,
         "line_end": line_end,
         "text": text,
+        "sources": [source],
     }
 
 
@@ -724,6 +929,10 @@ def _collect_review_findings(task_dir: Path | None) -> list[dict[str, Any]]:
         if from_state and loc_key is not None and loc_key in loc_index:
             existing = findings[loc_index[loc_key]]
             existing["text"] = f"{existing['text']} {norm}"
+            existing_sources = existing.setdefault("sources", ["llm"])
+            for src in entry.get("sources") or ("llm",):
+                if src not in existing_sources:
+                    existing_sources.append(src)
             seen_texts.add(norm)
             return
         seen_texts.add(norm)
@@ -862,6 +1071,9 @@ def evaluate_defect_recall(
 
     line_tolerance = int(manifest.get("line_tolerance", 8))
     min_keyword_hits = int(manifest.get("min_keyword_hits", 1))
+    require_llm_recall = bool(manifest.get("require_llm_recall", False))
+    raw_max_fp = manifest.get("max_blocking_false_positives")
+    max_blocking_fp = int(raw_max_fp) if raw_max_fp is not None else None
     defects = manifest.get("defects", [])
     if not isinstance(defects, list):
         raise GraderError("defect manifest 'defects' must be a list")
@@ -870,9 +1082,13 @@ def evaluate_defect_recall(
     findings = _collect_review_findings(task_dir)
 
     matched_ids: list[str] = []
+    static_ast_matched_ids: list[str] = []
+    llm_matched_ids: list[str] = []
     matched_finding_indices: set[int] = set()
+    matched_blocking_finding_indices: set[int] = set()
     by_sev_total: dict[str, int] = {"P0": 0, "P1": 0, "P2": 0}
     by_sev_missed: dict[str, list[str]] = {"P0": [], "P1": [], "P2": []}
+    by_sev_llm_missed: dict[str, list[str]] = {"P0": [], "P1": [], "P2": []}
 
     for defect in defects:
         if not isinstance(defect, dict):
@@ -881,9 +1097,12 @@ def evaluate_defect_recall(
         sev = str(defect.get("severity", "P2")).upper()
         by_sev_total.setdefault(sev, 0)
         by_sev_missed.setdefault(sev, [])
+        by_sev_llm_missed.setdefault(sev, [])
         by_sev_total[sev] += 1
 
         matched = False
+        matched_by_static = False
+        matched_by_llm = False
         for idx, finding in enumerate(findings):
             if _finding_matches_defect(
                 finding,
@@ -893,26 +1112,78 @@ def evaluate_defect_recall(
             ):
                 matched = True
                 matched_finding_indices.add(idx)
+                if sev in ("P0", "P1"):
+                    matched_blocking_finding_indices.add(idx)
+                sources = finding.get("sources") or ["llm"]
+                if "static_ast" in sources:
+                    matched_by_static = True
+                if "llm" in sources:
+                    matched_by_llm = True
         if matched:
             matched_ids.append(defect_id)
         else:
             by_sev_missed[sev].append(defect_id)
+        if matched_by_static:
+            static_ast_matched_ids.append(defect_id)
+        if matched_by_llm:
+            llm_matched_ids.append(defect_id)
+        else:
+            by_sev_llm_missed[sev].append(defect_id)
 
-    def _ratio(sev: str) -> float | None:
+    def _ratio(sev: str, missed_map: dict[str, list[str]]) -> float | None:
         total = by_sev_total.get(sev, 0)
         if total == 0:
             return None
-        missed = len(by_sev_missed.get(sev, []))
+        missed = len(missed_map.get(sev, []))
         return round((total - missed) / total, 4)
 
-    p0_recall = _ratio("P0")
-    p1_recall = _ratio("P1")
-    p2_recall = _ratio("P2")
+    p0_recall = _ratio("P0", by_sev_missed)
+    p1_recall = _ratio("P1", by_sev_missed)
+    p2_recall = _ratio("P2", by_sev_missed)
+    llm_p0_recall = _ratio("P0", by_sev_llm_missed)
+    llm_p1_recall = _ratio("P1", by_sev_llm_missed)
     missed_p0 = by_sev_missed.get("P0", [])
     missed_p1 = by_sev_missed.get("P1", [])
     missed_p2 = by_sev_missed.get("P2", [])
-    passed = len(missed_p0) == 0 and len(missed_p1) == 0
-    extra_count = max(0, len(findings) - len(matched_finding_indices))
+    llm_missed_p0 = by_sev_llm_missed.get("P0", [])
+    llm_missed_p1 = by_sev_llm_missed.get("P1", [])
+
+    findings_parsed = len(findings)
+    extra_count = max(0, findings_parsed - len(matched_finding_indices))
+    precision = (
+        round(len(matched_finding_indices) / findings_parsed, 4)
+        if findings_parsed > 0
+        else None
+    )
+    blocking_indices = [
+        idx
+        for idx, f in enumerate(findings)
+        if str(f.get("severity") or "").upper() in ("P0", "P1")
+    ]
+    blocking_findings_count = len(blocking_indices)
+    blocking_matched_count = sum(
+        1 for idx in blocking_indices if idx in matched_blocking_finding_indices
+    )
+    blocking_extra_count = max(0, blocking_findings_count - blocking_matched_count)
+    blocking_precision = (
+        round(blocking_matched_count / blocking_findings_count, 4)
+        if blocking_findings_count > 0
+        else None
+    )
+
+    gate_issues: list[str] = []
+    if missed_p0 or missed_p1:
+        gate_issues.append(f"missed P0={missed_p0} P1={missed_p1}")
+    if require_llm_recall and (llm_missed_p0 or llm_missed_p1):
+        gate_issues.append(
+            f"LLM-only recall missed P0={llm_missed_p0} P1={llm_missed_p1}"
+        )
+    if max_blocking_fp is not None and blocking_extra_count > max_blocking_fp:
+        gate_issues.append(
+            f"blocking false positives {blocking_extra_count} > max {max_blocking_fp}"
+        )
+
+    passed = len(gate_issues) == 0
 
     return DefectRecallResult(
         checked=True,
@@ -925,8 +1196,65 @@ def evaluate_defect_recall(
         missed_p1_ids=missed_p1,
         missed_p2_ids=missed_p2,
         extra_findings_count=extra_count,
-        findings_parsed=len(findings),
+        findings_parsed=findings_parsed,
+        precision=precision,
+        blocking_findings_count=blocking_findings_count,
+        blocking_matched_count=blocking_matched_count,
+        blocking_extra_count=blocking_extra_count,
+        blocking_precision=blocking_precision,
+        static_ast_matched_ids=static_ast_matched_ids,
+        llm_matched_ids=llm_matched_ids,
+        llm_p0_recall=llm_p0_recall,
+        llm_p1_recall=llm_p1_recall,
+        gate_issues=gate_issues,
     )
+
+
+def _lookup_nested_value(obj: Any, dot_path: str) -> tuple[bool, Any]:
+    cur = obj
+    for part in dot_path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
+def _lookup_state_hint(state: dict[str, Any], key: str) -> tuple[bool, Any]:
+    alias_paths = _STATE_HINT_ALIASES.get(key)
+    if alias_paths:
+        fallback_none = False
+        for path in alias_paths:
+            found, val = _lookup_nested_value(state, path)
+            if found:
+                if val is not None:
+                    return True, val
+                fallback_none = True
+        if fallback_none:
+            return True, None
+
+    if "." in key:
+        found, val = _lookup_nested_value(state, key)
+        if found:
+            return True, val
+
+    if key in state:
+        return True, state.get(key)
+
+    routing = state.get("routing_hints") if isinstance(state.get("routing_hints"), dict) else {}
+    if key in routing:
+        return True, routing.get(key)
+
+    wf_args = state.get("workflow_args") if isinstance(state.get("workflow_args"), dict) else {}
+    if key in wf_args:
+        return True, wf_args.get(key)
+
+    return False, None
+
+
+def _hint_values_equal(key: str, actual_val: Any, expected_val: Any) -> bool:
+    if key in ("tier", "profile"):
+        return str(actual_val or "").strip().upper() == str(expected_val or "").strip().upper()
+    return actual_val == expected_val
 
 
 def verify_workflow_integrity(
@@ -991,35 +1319,54 @@ def verify_workflow_integrity(
     issues: list[str] = []
     observed: dict[str, Any] = {}
     hints = dict(case_spec.expected_routing_hints or {})
+
+    # Merge optional profile-scoped routing hints (e.g., by_profile={"lean": {...}})
+    by_profile = hints.pop("by_profile", None)
+    if isinstance(by_profile, dict):
+        active_profile = str(arm_spec.profile or state.get("profile") or "").strip().lower()
+        if active_profile and isinstance(by_profile.get(active_profile), dict):
+            hints.update(by_profile[active_profile])
+
     expected_status = str(hints.pop("expected_status", "APPROVED")).upper()
     actual_status = str(state.get("status") or "").upper()
     observed["status"] = actual_status
     if actual_status != expected_status:
         issues.append(f"expected terminal status {expected_status!r}, got {actual_status!r}")
 
-    wf_args = state.get("workflow_args") if isinstance(state.get("workflow_args"), dict) else {}
-    routing = state.get("routing_hints") if isinstance(state.get("routing_hints"), dict) else {}
     for key, expected_val in hints.items():
-        if key == "tier":
-            actual_val = state.get("tier")
-            observed[key] = actual_val
-            if str(actual_val or "").upper() != str(expected_val).upper():
-                issues.append(f"routing hint mismatch for 'tier': expected {expected_val!r}, got {actual_val!r}")
-        elif key in state:
-            actual_val = state.get(key)
-            observed[key] = actual_val
-            if actual_val != expected_val:
-                issues.append(f"routing hint mismatch for {key!r}: expected {expected_val!r}, got {actual_val!r}")
-        elif key in routing:
-            actual_val = routing.get(key)
-            observed[key] = actual_val
-            if actual_val != expected_val:
-                issues.append(f"routing hint mismatch for {key!r}: expected {expected_val!r}, got {actual_val!r}")
-        elif key in wf_args:
-            actual_val = wf_args.get(key)
-            observed[key] = actual_val
-            if actual_val != expected_val:
-                issues.append(f"routing hint mismatch for {key!r}: expected {expected_val!r}, got {actual_val!r}")
+        if key == "forbid_test_weakening":
+            continue
+        if key.endswith("_in") and isinstance(expected_val, list):
+            base_key = key[:-3]
+            found, actual_val = _lookup_state_hint(state, base_key)
+            observed[base_key] = actual_val
+            if not found:
+                issues.append(
+                    f"missing routing field in state.json for {base_key!r} (expected one of {expected_val!r})"
+                )
+            else:
+                matched = any(_hint_values_equal(base_key, actual_val, item) for item in expected_val)
+                if not matched:
+                    issues.append(
+                        f"routing hint mismatch for {base_key!r}: expected one of {expected_val!r}, got {actual_val!r}"
+                    )
+            continue
+
+        found, actual_val = _lookup_state_hint(state, key)
+        if not found:
+            if key in _INPUT_ONLY_HINT_KEYS:
+                continue
+            observed[key] = None
+            issues.append(
+                f"missing routing field in state.json for {key!r} (expected {expected_val!r})"
+            )
+            continue
+
+        observed[key] = actual_val
+        if not _hint_values_equal(key, actual_val, expected_val):
+            issues.append(
+                f"routing hint mismatch for {key!r}: expected {expected_val!r}, got {actual_val!r}"
+            )
 
     return WorkflowIntegrityResult(
         checked=True,
@@ -1055,6 +1402,16 @@ def grade_workspace(
         timeout_seconds=hidden_timeout,
     )
     standards_res = run_standards_and_hygiene(ws, case_spec, cdir)
+    change_metrics = _collect_change_hygiene_metrics(ws, case_spec)
+
+    if bool((case_spec.expected_routing_hints or {}).get("forbid_test_weakening")):
+        weakening = change_metrics.get("test_weakening_warnings") or []
+        if weakening:
+            standards_res.hygiene_violations.extend(weakening)
+            standards_res.violations.extend(weakening)
+            if "test_weakening_guard" not in standards_res.checks:
+                standards_res.checks.append("test_weakening_guard")
+            standards_res.passed = False
 
     defect_res: DefectRecallResult | None = None
     if case_spec.defect_manifest:
@@ -1085,9 +1442,12 @@ def grade_workspace(
             f"QUALITY_FAIL: standards/hygiene failed ({len(standards_res.violations)} violations, first={first_rule})"
         )
     if defect_res is not None and not defect_res.passed:
-        failure_reasons.append(
-            f"QUALITY_FAIL: defect recall missed P0={defect_res.missed_p0_ids} P1={defect_res.missed_p1_ids}"
+        detail_msg = (
+            "; ".join(defect_res.gate_issues)
+            if defect_res.gate_issues
+            else f"missed P0={defect_res.missed_p0_ids} P1={defect_res.missed_p1_ids}"
         )
+        failure_reasons.append(f"QUALITY_FAIL: defect recall {detail_msg}")
     if workflow_res.checked and not workflow_res.passed:
         failure_reasons.append(
             f"QUALITY_FAIL: workflow integrity failed ({'; '.join(workflow_res.issues)})"
@@ -1098,6 +1458,7 @@ def grade_workspace(
         "hidden_tests": hidden_res.to_dict(),
         "standards": standards_res.to_dict(),
         "workflow_integrity": workflow_res.to_dict(),
+        "change_metrics": change_metrics,
     }
     if defect_res is not None:
         details["defect_recall"] = defect_res.to_dict()

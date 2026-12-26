@@ -161,6 +161,8 @@ class TestBenchmarkCLI(unittest.TestCase):
                 "analyze",
                 "--local",
                 "--recent", "5",
+                "--exclude-benchmarks",
+                "--no-group-children",
                 "--brain-dir", str(brain_dir),
                 "--split-by", "usage",
                 "--format", "markdown",

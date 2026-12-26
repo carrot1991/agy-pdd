@@ -92,6 +92,14 @@ _PHASE_PREFIX_MAP: tuple[tuple[str, str], ...] = (
 _CHILD_SESSION_RE = re.compile(
     r"""["']?conversation_?[Ii]d["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._-]{0,127})["']?"""
 )
+_WORKFLOW_AGENT_SESSION_RE = re.compile(
+    r"\[agent:[^\]]+\][^\r\n]{0,200}?\(([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\)"
+)
+_BENCHMARK_PROMPT_RE = re.compile(r"请执行\s+agy-pdd\s+基准测试任务")
+_BENCHMARK_CASE_ID_RE = re.compile(
+    r"\b(?:S|M|L|X|D)-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)+\b"
+)
+_REVIEW_MODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$")
 _IGNORED_SESSION_TOKENS = frozenset(
     {"null", "none", "true", "false", "undefined", "conversationid", "conversation_id"}
 )
@@ -349,6 +357,7 @@ class LocalScanReport:
 
     scanned_count: int = 0
     matched_count: int = 0
+    excluded_benchmark_count: int = 0
     pdd_sessions: list[LocalSessionSummary] = field(default_factory=list)
     non_pdd_sessions: list[LocalSessionSummary] = field(default_factory=list)
     pdd_aggregate: RunAnalysisResult = field(
@@ -365,6 +374,7 @@ class LocalScanReport:
         return {
             "scanned_count": self.scanned_count,
             "matched_count": self.matched_count,
+            "excluded_benchmark_count": self.excluded_benchmark_count,
             "pdd_sessions": [
                 s._to_dict_with(home_str, username_patterns, standard_models)
                 for s in self.pdd_sessions
@@ -804,6 +814,32 @@ def _calc_cache_hit_rate(input_tokens: int, cache_read_tokens: int) -> float:
 # ---------------------------------------------------------------------------
 
 
+def _extract_ids_from_text(
+    text: str, current_id: str, out: list[str], seen: set[str]
+) -> None:
+    if "conversationId" in text or "conversation_id" in text:
+        for match in _CHILD_SESSION_RE.finditer(text):
+            cand = match.group(1).strip()
+            if (
+                cand != current_id
+                and cand.lower() not in _IGNORED_SESSION_TOKENS
+                and _is_valid_session_id(cand)
+                and cand not in seen
+            ):
+                seen.add(cand)
+                out.append(cand)
+    if "[agent:" in text:
+        for match in _WORKFLOW_AGENT_SESSION_RE.finditer(text):
+            cand = match.group(1).strip()
+            if (
+                cand != current_id
+                and _is_valid_session_id(cand)
+                and cand not in seen
+            ):
+                seen.add(cand)
+                out.append(cand)
+
+
 def _extract_ids_from_obj(obj: Any, current_id: str, out: list[str], seen: set[str]) -> None:
     if isinstance(obj, dict):
         for key, val in obj.items():
@@ -822,17 +858,46 @@ def _extract_ids_from_obj(obj: Any, current_id: str, out: list[str], seen: set[s
     elif isinstance(obj, list):
         for item in obj:
             _extract_ids_from_obj(item, current_id, out, seen)
-    elif isinstance(obj, str) and ("conversationId" in obj or "conversation_id" in obj):
-        for match in _CHILD_SESSION_RE.finditer(obj):
-            cand = match.group(1).strip()
-            if (
-                cand != current_id
-                and cand.lower() not in _IGNORED_SESSION_TOKENS
-                and _is_valid_session_id(cand)
-                and cand not in seen
-            ):
-                seen.add(cand)
-                out.append(cand)
+    elif isinstance(obj, str):
+        _extract_ids_from_text(obj, current_id, out, seen)
+
+
+def _scan_full_transcript_supplement(
+    tx_path: Path,
+    current_id: str,
+    *,
+    meta: dict[str, Any] | None = None,
+    child_out: list[str] | None = None,
+    child_seen: set[str] | None = None,
+) -> None:
+    """Stream sibling ``transcript_full.jsonl`` to recover truncated child IDs and summary metadata."""
+    full_path = tx_path.with_name("transcript_full.jsonl")
+    is_file, _ = _safe_path_is_file(full_path)
+    if not is_file:
+        return
+    try:
+        with full_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                has_child_hint = (
+                    "[agent:" in raw
+                    or "conversationId" in raw
+                    or "conversation_id" in raw
+                )
+                has_meta_hint = meta is not None and (
+                    "FINAL_SUMMARY:" in raw
+                    or "基准测试任务" in raw
+                    or "ledgerflow" in raw
+                )
+                if not has_child_hint and not has_meta_hint:
+                    continue
+                if child_out is not None and child_seen is not None and has_child_hint:
+                    _extract_ids_from_text(raw, current_id, child_out, child_seen)
+                if has_meta_hint and meta is not None:
+                    # Unescape JSON-encoded newlines lightly so regex matches multiline payloads.
+                    decoded = raw.replace("\\n", "\n").replace("\\r", "\r")
+                    _scan_blob_for_meta(decoded, meta)
+    except OSError:
+        return
 
 
 def _extract_child_session_ids_from_transcript(tx_path: Path, current_id: str) -> list[str]:
@@ -841,22 +906,38 @@ def _extract_child_session_ids_from_transcript(tx_path: Path, current_id: str) -
         return []
     found: list[str] = []
     seen: set[str] = set()
+    saw_truncated = False
     try:
         with tx_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 raw = line.strip()
                 if not raw:
                     continue
-                if "conversationId" not in raw and "conversation_id" not in raw:
+                if '"truncated_fields"' in raw:
+                    saw_truncated = True
+                if (
+                    "conversationId" not in raw
+                    and "conversation_id" not in raw
+                    and "[agent:" not in raw
+                ):
                     continue
                 try:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
                 if isinstance(event, dict):
+                    if event.get("truncated_fields"):
+                        saw_truncated = True
                     _extract_ids_from_obj(event, current_id, found, seen)
     except OSError:
         return []
+    if saw_truncated:
+        _scan_full_transcript_supplement(
+            tx_path,
+            current_id,
+            child_out=found,
+            child_seen=seen,
+        )
     return found
 
 
@@ -972,40 +1053,50 @@ def _extract_event_model(event: Mapping[str, Any]) -> str:
     return ""
 
 
-def _scan_text_fields_for_meta(event: Mapping[str, Any], meta: dict[str, Any]) -> None:
-    texts: list[str] = []
-    for key in _TEXT_SCAN_KEYS:
-        val = event.get(key)
-        if isinstance(val, str) and val:
-            texts.append(val)
-    tool_calls = event.get("tool_calls")
-    if isinstance(tool_calls, list):
-        for tc in tool_calls:
-            if isinstance(tc, Mapping):
-                name = tc.get("name") or tc.get("tool_name")
-                if isinstance(name, str) and name:
-                    texts.append(name)
-
-    if not texts:
+def _scan_blob_for_meta(blob: str, meta: dict[str, Any]) -> None:
+    if not blob:
         return
-    blob = "\n".join(texts)
 
     if not meta["is_agy_pdd"] and _PDD_MARKER_RE.search(blob):
         meta["is_agy_pdd"] = True
 
+    if not meta["is_benchmark"]:
+        if _BENCHMARK_PROMPT_RE.search(blob):
+            meta["is_benchmark"] = True
+        else:
+            if "ledgerflow" in blob:
+                meta["_saw_ledgerflow"] = True
+            if _BENCHMARK_CASE_ID_RE.search(blob):
+                meta["_saw_bench_case_id"] = True
+
     if _TTL_EXPIRED_RE.search(blob):
         meta["ttl_expirations"] += len(_TTL_EXPIRED_RE.findall(blob))
 
-    fs_match = _FINAL_SUMMARY_RE.search(blob)
-    if fs_match:
-        meta["is_agy_pdd"] = True
+    for fs_match in _FINAL_SUMMARY_RE.finditer(blob):
         summary_line = fs_match.group(1)
+        # Skip raw source-code f-string templates (e.g., "tier={tier}, profile={profile}").
+        if "{tier}" in summary_line or "{profile}" in summary_line or "{task_id}" in summary_line:
+            continue
+        meta["is_agy_pdd"] = True
         kv = {m.group(1): m.group(2) for m in _SUMMARY_KV_RE.finditer(summary_line)}
-        for field_key in ("tier", "profile", "review_mode", "verdict"):
-            if kv.get(field_key):
-                meta[field_key] = kv[field_key]
+        tier_val = kv.get("tier")
+        if tier_val and tier_val.upper() in _CONTROLLED_TIERS:
+            meta["tier"] = tier_val.upper()
+        prof_val = kv.get("profile")
+        if prof_val and prof_val.lower() in _CONTROLLED_PROFILES:
+            meta["profile"] = prof_val.lower()
+        rm_val = kv.get("review_mode")
+        if (
+            rm_val
+            and _REVIEW_MODE_RE.fullmatch(rm_val)
+            and rm_val.lower() not in {"none", "null", "unknown"}
+        ):
+            meta["review_mode"] = rm_val
+        verdict_val = kv.get("verdict")
+        if verdict_val and verdict_val.lower() in _CONTROLLED_VERDICTS:
+            meta["verdict"] = verdict_val
         ver = kv.get("plugin_version") or kv.get("version")
-        if ver:
+        if ver and _VERSION_ONLY_RE.fullmatch(ver):
             meta["version"] = ver
         if "work_reboots" in kv or "review_reboots" in kv:
             meta["reboots"] = _safe_int(kv.get("work_reboots")) + _safe_int(
@@ -1022,9 +1113,31 @@ def _scan_text_fields_for_meta(event: Mapping[str, Any], meta: dict[str, Any]) -
                 meta["version"] = ver_match.group(1)
 
 
+def _scan_text_fields_for_meta(event: Mapping[str, Any], meta: dict[str, Any]) -> None:
+    texts: list[str] = []
+    for key in _TEXT_SCAN_KEYS:
+        val = event.get(key)
+        if isinstance(val, str) and val:
+            texts.append(val)
+    tool_calls = event.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for tc in tool_calls:
+            if isinstance(tc, Mapping):
+                name = tc.get("name") or tc.get("tool_name")
+                if isinstance(name, str) and name:
+                    texts.append(name)
+
+    if not texts:
+        return
+    _scan_blob_for_meta("\n".join(texts), meta)
+
+
 def _new_meta() -> dict[str, Any]:
     return {
         "is_agy_pdd": False,
+        "is_benchmark": False,
+        "_saw_ledgerflow": False,
+        "_saw_bench_case_id": False,
         "version": None,
         "tier": None,
         "profile": None,
@@ -1036,19 +1149,29 @@ def _new_meta() -> dict[str, Any]:
     }
 
 
-def _read_transcript_events(
-    tx_path: Path,
-) -> tuple[list[dict[str, Any]], dict[str, Any], int, int, str | None]:
-    """Read a JSONL transcript safely.
+def _finalize_meta(meta: dict[str, Any]) -> None:
+    saw_lf = bool(meta.pop("_saw_ledgerflow", False))
+    saw_case = bool(meta.pop("_saw_bench_case_id", False))
+    if saw_lf and saw_case:
+        meta["is_benchmark"] = True
+    if not meta["is_agy_pdd"]:
+        meta["version"] = None
 
-    Returns ``(events, meta, non_empty_lines, bad_json_lines, skip_reason)``.
-    ``skip_reason`` is non-None only when the file cannot be read or contains
-    no parseable JSON lines.
-    """
+
+def _read_transcript_events_core(
+    tx_path: Path,
+    *,
+    session_id: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], int, int, str | None, list[str]]:
+    """Read a JSONL transcript safely, optionally collecting direct child session IDs."""
     events: list[dict[str, Any]] = []
     meta = _new_meta()
     non_empty_lines = 0
     bad_json_lines = 0
+    child_ids: list[str] = []
+    child_seen: set[str] = set()
+    saw_truncated = False
+    saw_workflow_or_subagent = False
 
     try:
         with tx_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -1065,7 +1188,19 @@ def _read_transcript_events(
                 if not isinstance(obj, dict):
                     bad_json_lines += 1
                     continue
+                if obj.get("truncated_fields"):
+                    saw_truncated = True
+                if not saw_workflow_or_subagent and (
+                    "run_workflow" in raw
+                    or "invoke_subagent" in raw
+                    or "[agent:" in raw
+                    or "conversationId" in raw
+                    or "conversation_id" in raw
+                ):
+                    saw_workflow_or_subagent = True
                 _scan_text_fields_for_meta(obj, meta)
+                if session_id is not None:
+                    _extract_ids_from_obj(obj, session_id, child_ids, child_seen)
                 # Strip raw text / tool payload fields immediately so they are never retained.
                 ev_type = str(obj.get("type") or "").strip().upper()
                 if ev_type not in ("PLANNER_RESPONSE", "CHECKPOINT"):
@@ -1084,15 +1219,39 @@ def _read_transcript_events(
                     }
                 )
     except OSError as exc:
-        return [], meta, non_empty_lines, bad_json_lines, f"io_error:{type(exc).__name__}"
+        _finalize_meta(meta)
+        return [], meta, non_empty_lines, bad_json_lines, f"io_error:{type(exc).__name__}", []
 
     if non_empty_lines > 0 and bad_json_lines == non_empty_lines:
-        return [], meta, non_empty_lines, bad_json_lines, "corrupt_jsonl"
+        _finalize_meta(meta)
+        return [], meta, non_empty_lines, bad_json_lines, "corrupt_jsonl", []
 
-    if not meta["is_agy_pdd"]:
-        meta["version"] = None
+    if saw_truncated and session_id is not None and (saw_workflow_or_subagent or meta["is_agy_pdd"]):
+        _scan_full_transcript_supplement(
+            tx_path,
+            session_id,
+            meta=meta,
+            child_out=child_ids,
+            child_seen=child_seen,
+        )
 
-    return events, meta, non_empty_lines, bad_json_lines, None
+    _finalize_meta(meta)
+    return events, meta, non_empty_lines, bad_json_lines, None, child_ids
+
+
+def _read_transcript_events(
+    tx_path: Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any], int, int, str | None]:
+    """Read a JSONL transcript safely.
+
+    Returns ``(events, meta, non_empty_lines, bad_json_lines, skip_reason)``.
+    ``skip_reason`` is non-None only when the file cannot be read or contains
+    no parseable JSON lines.
+    """
+    events, meta, non_empty_lines, bad_json_lines, skip_reason, _ = (
+        _read_transcript_events_core(tx_path)
+    )
+    return events, meta, non_empty_lines, bad_json_lines, skip_reason
 
 
 # ---------------------------------------------------------------------------
@@ -1928,6 +2087,80 @@ def _aggregate_session_summaries(
     )
 
 
+def _expand_local_subtree(
+    root_id: str,
+    children_map: Mapping[str, Sequence[str]],
+    parsed_ids: set[str],
+    *,
+    max_depth: int = 4,
+) -> list[str]:
+    ordered: list[str] = [root_id]
+    visited: set[str] = {root_id}
+    queue: deque[tuple[str, int]] = deque([(root_id, 0)])
+    while queue:
+        cid, depth = queue.popleft()
+        if depth >= max_depth:
+            continue
+        for child in children_map.get(cid, ()):
+            if child in parsed_ids and child not in visited:
+                visited.add(child)
+                ordered.append(child)
+                queue.append((child, depth + 1))
+    return ordered
+
+
+def _select_local_root_groups(
+    parsed_records: Mapping[str, dict[str, Any]],
+    *,
+    group_children: bool,
+    max_depth: int = 4,
+) -> list[tuple[str, list[str]]]:
+    if not group_children:
+        return [(sid, [sid]) for sid in parsed_records]
+
+    parsed_ids = set(parsed_records.keys())
+    children_map: dict[str, list[str]] = {}
+    known_children: set[str] = set()
+    for sid, rec in parsed_records.items():
+        valid_children = [
+            c for c in rec["child_ids"] if c in parsed_ids and c != sid
+        ]
+        children_map[sid] = valid_children
+        known_children.update(valid_children)
+
+    # Top-level roots are sessions not referenced as children by another parsed session.
+    roots = [sid for sid in parsed_records if sid not in known_children]
+    groups: list[tuple[str, list[str]]] = []
+    covered: set[str] = set()
+
+    for root_id in roots:
+        subtree = _expand_local_subtree(
+            root_id, children_map, parsed_ids, max_depth=max_depth
+        )
+        groups.append((root_id, subtree))
+        covered.update(subtree)
+
+    # Break pure cycles (every member has an in-edge) deterministically by earliest start time.
+    remaining = [sid for sid in parsed_records if sid not in covered]
+    if remaining:
+        remaining.sort(
+            key=lambda sid: (
+                parsed_records[sid]["mtime_dt"].timestamp(),
+                sid,
+            )
+        )
+        for sid in remaining:
+            if sid in covered:
+                continue
+            subtree = _expand_local_subtree(
+                sid, children_map, parsed_ids, max_depth=max_depth
+            )
+            groups.append((sid, subtree))
+            covered.update(subtree)
+
+    return groups
+
+
 def scan_local_transcripts(
     *,
     brain_dir: Path | str | None = None,
@@ -1936,6 +2169,8 @@ def scan_local_transcripts(
     until: str | datetime | None = None,
     pricing: dict[str, Any] | None = None,
     now: datetime | None = None,
+    group_children: bool = True,
+    exclude_benchmarks: bool = False,
 ) -> LocalScanReport:
     """Scan local Antigravity transcripts and group ``agy-pdd`` vs non-plugin sessions."""
     if recent is not None and recent < 0:
@@ -1949,8 +2184,7 @@ def scan_local_transcripts(
     brain_roots = resolve_brain_dirs(brain_dir)
     scanned_count = 0
     skipped_files: list[dict[str, str]] = []
-    candidates: list[tuple[datetime | None, LocalSessionSummary]] = []
-    entries: list[Path] = []
+    entries: list[tuple[Path, Path]] = []
     seen_session_names: set[str] = set()
 
     for brain_root in brain_roots:
@@ -1972,12 +2206,14 @@ def scan_local_transcripts(
         for entry in root_entries:
             if entry.name not in seen_session_names:
                 seen_session_names.add(entry.name)
-                entries.append(entry)
+                entries.append((brain_root, entry))
 
     if not entries:
         return LocalScanReport(skipped_files=skipped_files)
 
-    for entry in entries:
+    # Pass 1: parse each transcript once (preserving its own brain_root and direct child IDs).
+    parsed_records: dict[str, dict[str, Any]] = {}
+    for entry_root, entry in entries:
         entry_is_dir, entry_err = _safe_path_is_dir(entry)
         if entry_err is not None:
             skipped_files.append(
@@ -1992,7 +2228,7 @@ def scan_local_transcripts(
         session_id = entry.name
         if not _is_valid_session_id(session_id):
             continue
-        tx_path = _transcript_path(brain_root, session_id)
+        tx_path = _transcript_path(entry_root, session_id)
         try:
             if not tx_path.exists():
                 continue
@@ -2019,7 +2255,12 @@ def scan_local_transcripts(
             )
             continue
 
-        events, meta, _, bad_lines, skip_reason = _read_transcript_events(tx_path)
+        events, meta, _, bad_lines, skip_reason, child_ids = (
+            _read_transcript_events_core(
+                tx_path,
+                session_id=session_id if group_children else None,
+            )
+        )
         if skip_reason is not None:
             skipped_files.append(
                 {
@@ -2029,20 +2270,68 @@ def scan_local_transcripts(
             )
             continue
 
+        parsed_records[session_id] = {
+            "session_ref": sref,
+            "mtime_dt": mtime_dt,
+            "events": events,
+            "meta": meta,
+            "bad_lines": bad_lines,
+            "child_ids": child_ids,
+        }
+
+    # Pass 2: roll up parent->child subtrees (or keep flat when group_children=False).
+    candidates: list[tuple[datetime | None, LocalSessionSummary]] = []
+    excluded_benchmark_count = 0
+    root_groups = _select_local_root_groups(
+        parsed_records, group_children=group_children
+    )
+
+    for root_id, subtree_ids in root_groups:
+        root_rec = parsed_records[root_id]
+        events_by_session = {
+            sid: parsed_records[sid]["events"] for sid in subtree_ids
+        }
         session_warnings: list[str] = []
-        if bad_lines > 0:
-            session_warnings.append(f"ignored {bad_lines} malformed line(s) in {sref}")
+        merged_meta = dict(root_rec["meta"])
+        merged_meta["reboots"] = int(merged_meta.get("reboots", 0))
+        merged_meta["rounds"] = int(merged_meta.get("rounds", 0))
+        merged_meta["ttl_expirations"] = int(merged_meta.get("ttl_expirations", 0))
+
+        for idx, sid in enumerate(subtree_ids):
+            rec = parsed_records[sid]
+            if rec["bad_lines"] > 0:
+                session_warnings.append(
+                    f"ignored {rec['bad_lines']} malformed line(s) in {rec['session_ref']}"
+                )
+            if idx == 0:
+                continue
+            cmeta = rec["meta"]
+            if cmeta.get("is_agy_pdd"):
+                merged_meta["is_agy_pdd"] = True
+            if cmeta.get("is_benchmark"):
+                merged_meta["is_benchmark"] = True
+            for field_key in ("version", "tier", "profile", "review_mode", "verdict"):
+                if not merged_meta.get(field_key) and cmeta.get(field_key):
+                    merged_meta[field_key] = cmeta[field_key]
+            merged_meta["rounds"] = max(
+                int(merged_meta["rounds"]), int(cmeta.get("rounds", 0))
+            )
+            merged_meta["reboots"] += int(cmeta.get("reboots", 0))
+            merged_meta["ttl_expirations"] += int(cmeta.get("ttl_expirations", 0))
+
+        if not merged_meta["is_agy_pdd"]:
+            merged_meta["version"] = None
 
         by_model, active_sessions, timestamps = _aggregate_by_model_from_events(
-            {session_id: events}
+            events_by_session
         )
         if timestamps:
             start_dt = min(timestamps)
             end_dt = max(timestamps)
             duration_seconds = (end_dt - start_dt).total_seconds()
         else:
-            start_dt = mtime_dt
-            end_dt = mtime_dt
+            start_dt = root_rec["mtime_dt"]
+            end_dt = root_rec["mtime_dt"]
             duration_seconds = 0.0
 
         anchor_dt = end_dt or start_dt
@@ -2051,22 +2340,26 @@ def scan_local_transcripts(
         if until_dt is not None and anchor_dt is not None and anchor_dt > until_dt:
             continue
 
+        if exclude_benchmarks and merged_meta.get("is_benchmark"):
+            excluded_benchmark_count += 1
+            continue
+
         prefix_alignment = (
-            compute_prefix_alignment({session_id: events})
+            compute_prefix_alignment(events_by_session)
             if by_model
             else PrefixAlignmentMetrics()
         )
-        is_agy_pdd = bool(meta["is_agy_pdd"])
-        rounds = int(meta["rounds"])
-        verdict = meta["verdict"]
+        is_agy_pdd = bool(merged_meta["is_agy_pdd"])
+        rounds = int(merged_meta["rounds"])
+        verdict = merged_meta["verdict"]
         first_pass_approved = _derive_first_pass_approved(verdict, rounds)
 
         workflow_meta = {
             "is_agy_pdd": is_agy_pdd,
-            "version": meta["version"],
-            "tier": meta["tier"],
-            "profile": meta["profile"],
-            "review_mode": meta["review_mode"],
+            "version": merged_meta["version"],
+            "tier": merged_meta["tier"],
+            "profile": merged_meta["profile"],
+            "review_mode": merged_meta["review_mode"],
             "verdict": verdict,
         }
         analysis = _build_analysis_result(
@@ -2078,22 +2371,22 @@ def scan_local_transcripts(
             phase_timings=[],
             rounds=rounds,
             first_pass_approved=first_pass_approved,
-            reboots=int(meta["reboots"]),
-            ttl_expirations=int(meta["ttl_expirations"]),
+            reboots=int(merged_meta["reboots"]),
+            ttl_expirations=int(merged_meta["ttl_expirations"]),
             workflow_meta=workflow_meta,
             warnings=session_warnings,
             pricing=pricing_cfg,
         )
 
         summary = LocalSessionSummary(
-            session_ref=sref,
+            session_ref=root_rec["session_ref"],
             started_at=start_dt.isoformat() if start_dt is not None else None,
             ended_at=end_dt.isoformat() if end_dt is not None else None,
             is_agy_pdd=is_agy_pdd,
-            version=meta["version"],
-            tier=meta["tier"],
-            profile=meta["profile"],
-            review_mode=meta["review_mode"],
+            version=merged_meta["version"],
+            tier=merged_meta["tier"],
+            profile=merged_meta["profile"],
+            review_mode=merged_meta["review_mode"],
             verdict=verdict,
             analysis=analysis,
         )
@@ -2116,6 +2409,7 @@ def scan_local_transcripts(
     return LocalScanReport(
         scanned_count=scanned_count,
         matched_count=len(matched),
+        excluded_benchmark_count=excluded_benchmark_count,
         pdd_sessions=pdd_sessions,
         non_pdd_sessions=non_pdd_sessions,
         pdd_aggregate=_aggregate_session_summaries(pdd_sessions, pricing_cfg),

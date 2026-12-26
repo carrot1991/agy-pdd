@@ -632,6 +632,19 @@ class TestRenderAnalyzeMarkdown(unittest.TestCase):
         self.assertIn("agy-pdd@2.1.6", render_analyze_markdown(report, split_by="version"))
         self.assertIn("Tier M", render_analyze_markdown(report, split_by="tier"))
         self.assertIn("profile:balanced", render_analyze_markdown(report, split_by="usage"))
+        self.assertNotIn("已过滤基准跑批会话", render_analyze_markdown(report, split_by="usage"))
+
+        filtered_report = LocalScanReport(
+            scanned_count=5,
+            matched_count=2,
+            excluded_benchmark_count=3,
+            pdd_sessions=report.pdd_sessions,
+            non_pdd_sessions=report.non_pdd_sessions,
+            pdd_aggregate=report.pdd_aggregate,
+            non_pdd_aggregate=report.non_pdd_aggregate,
+        )
+        md_filtered = render_analyze_markdown(filtered_report, split_by="tier")
+        self.assertIn("已过滤基准跑批会话**：3", md_filtered)
 
 
 if __name__ == "__main__":

@@ -254,6 +254,16 @@ def _cmd_grade(args: argparse.Namespace) -> int:
             f"cache_hit={record.cache_hit_rate * 100:.1f}%, "
             f"source={record.metrics_source}"
         )
+        if record.grade:
+            dr = (record.grade.details or {}).get("defect_recall")
+            if isinstance(dr, dict) and dr.get("checked"):
+                bp = dr.get("blocking_precision")
+                bp_str = f"{bp * 100:.1f}%" if isinstance(bp, (int, float)) else "—"
+                print(
+                    f"Defect recall: P0={dr.get('p0_recall')} P1={dr.get('p1_recall')} | "
+                    f"LLM-only P0={dr.get('llm_p0_recall')} P1={dr.get('llm_p1_recall')} | "
+                    f"blocking_precision={bp_str} (extra_blocking={dr.get('blocking_extra_count', 0)})"
+                )
         if record.grade and record.grade.failure_reasons:
             print("Failure reasons:")
             for reason in record.grade.failure_reasons:
@@ -272,6 +282,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             recent=args.recent,
             since=args.since,
             until=args.until,
+            group_children=not args.no_group_children,
+            exclude_benchmarks=args.exclude_benchmarks,
         )
         if args.format == "json":
             print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
@@ -403,6 +415,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--until", default=None, help="结束时间（ISO 或相对窗口）")
     p_an.add_argument("--split-by", choices=["version", "tier", "usage"], default="version", help="分组维度")
     p_an.add_argument("--format", choices=["markdown", "json"], default="markdown", help="输出格式")
+    p_an.add_argument("--exclude-benchmarks", action="store_true", help="过滤基准跑批会话（ledgerflow 基准任务）")
+    p_an.add_argument("--no-group-children", action="store_true", help="关闭父子会话树归并，按单会话平铺统计")
     p_an.add_argument("--brain-dir", default=None, help="自定义 Antigravity brain 目录")
     p_an.add_argument("--conversation-id", default=None, help="单次分析指定会话 ID")
     p_an.add_argument("--state", default=None, help="单次分析指定 state.json 路径")

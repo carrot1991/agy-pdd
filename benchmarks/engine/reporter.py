@@ -1110,14 +1110,20 @@ def render_analyze_markdown(
         "",
         f"- **扫描会话总数**：{report.scanned_count}",
         f"- **匹配会话数**：{report.matched_count}（`agy-pdd`: {len(report.pdd_sessions)} / 非插件: {len(report.non_pdd_sessions)}）",
-        f"- **跳过异常文件**：{len(report.skipped_files)}",
-        f"- **分组维度**：`{mode}`",
-        "",
-        "## 1. 核心概览",
-        "",
-        "| 分组 | 会话数 | Calls | eff_in | cold_start_in | 缓存命中率 | 前缀对齐率 | Eq Tokens | 耗时 (s) | Reboots | R1 过审率 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
+    if report.excluded_benchmark_count > 0:
+        lines.append(f"- **已过滤基准跑批会话**：{report.excluded_benchmark_count}")
+    lines.extend(
+        [
+            f"- **跳过异常文件**：{len(report.skipped_files)}",
+            f"- **分组维度**：`{mode}`",
+            "",
+            "## 1. 核心概览",
+            "",
+            "| 分组 | 会话数 | Calls | eff_in | cold_start_in | 缓存命中率 | 前缀对齐率 | Eq Tokens | 耗时 (s) | Reboots | R1 过审率 |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
 
     groups: list[tuple[str, list[LocalSessionSummary]]] = []
     if mode == "version":

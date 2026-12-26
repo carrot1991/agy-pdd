@@ -8807,7 +8807,7 @@ def run_workflow_lean_mode_and_static_ast_tests() -> None:
     assert helper_ns["_should_use_inline_plan"]("lean", "S", "bugfix: 修复 `app.py` 幂等 key 空格裁剪", ["app.py"], "auto") == (True, "lean_tier_s_inline")
     assert helper_ns["_should_use_inline_plan"]("lean", "M", "优化 `app.py` 鉴权中间件防越权", ["app.py"], "force") == (True, "inline_plan_forced")
 
-    hr_diff = {"full_patch": "diff --git a/src/ledger.py b/src/ledger.py\n+++ b/src/ledger.py\n@@ -1,0 +1,2 @@\n+def batch():\n+    with lock_accounts(a, b): pass\n"}
+    hr_diff = {"full_patch": "diff --git a/src/ledger.py b/src/ledger.py\n+++ b/src/ledger.py\n@@ -1,0 +1,2 @@\n+def batch():\n+    with threading.Lock(): pass\n"}
     sql_lock_diff = {"full_patch": "diff --git a/src/repo.py b/src/repo.py\n+++ b/src/repo.py\n@@ -1,0 +1,2 @@\n+q = 'SELECT * FROM acc WHERE id=%s FOR UPDATE'\n"}
     clean_diff = {"full_patch": "diff --git a/src/util.py b/src/util.py\n+++ b/src/util.py\n@@ -1,0 +1,2 @@\n+def norm(s): return s.strip().lower()\n"}
     pass_gate = {"passed": True, "cmd_results": [{"command": "pytest", "passed": True}], "pending_full_commands": []}

@@ -1031,6 +1031,296 @@ class TranscriptAnalyzerTests(unittest.TestCase):
         ):
             self.assertTrue(hasattr(engine, sym), f"missing export: {sym}")
 
+    def test_scan_local_transcripts_multi_root_preserves_first_root(self) -> None:
+        now = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)
+        root_desktop = Path(self._tmp.name) / "desktop_brain"
+        root_cli = Path(self._tmp.name) / "cli_brain"
+        _write_transcript(
+            root_desktop,
+            "desk-sess-1",
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=20)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Neon (High)",
+                    3000,
+                    0,
+                    400,
+                    content="FINAL_SUMMARY: task_id=d-1, tier=M, profile=balanced, review_mode=single-session-two-turn, verdict=APPROVED",
+                )
+            ],
+        )
+        _write_transcript(
+            root_cli,
+            "cli-sess-1",
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Helium (Low)",
+                    1000,
+                    0,
+                    150,
+                    content="normal cli chat",
+                )
+            ],
+        )
+        with mock.patch(
+            "benchmarks.engine.transcript_analyzer.resolve_brain_dirs",
+            return_value=[root_desktop, root_cli],
+        ):
+            report = scan_local_transcripts(pricing=self.pricing, now=now)
+
+        self.assertEqual(report.scanned_count, 2)
+        self.assertEqual(report.matched_count, 2)
+        self.assertEqual(len(report.pdd_sessions), 1)
+        self.assertEqual(len(report.non_pdd_sessions), 1)
+        self.assertEqual(report.pdd_sessions[0].tier, "M")
+        self.assertEqual(report.pdd_sessions[0].profile, "balanced")
+
+    def test_scan_local_transcripts_groups_children_truncated_full_orphans_and_cycles(self) -> None:
+        now = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)
+        child_worker = "11111111-2222-3333-4444-555555555551"
+        child_reviewer = "11111111-2222-3333-4444-555555555552"
+        parent_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+        parent_tx = _write_transcript(
+            self.brain,
+            parent_id,
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Helium (Low)",
+                    1500,
+                    0,
+                    100,
+                    content=f"run_workflow started\n- [agent:pdd-lean-worker] Work Agent: done ({child_worker}): ok",
+                ),
+                {
+                    **_planner_event(
+                        2,
+                        (now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
+                        "Gemini Helium (Low)",
+                        200,
+                        1500,
+                        120,
+                        content="truncated workflow summary...",
+                    ),
+                    "truncated_fields": ["content"],
+                },
+            ],
+        )
+        # Sibling transcript_full.jsonl holds the truncated reviewer child ID and FINAL_SUMMARY.
+        full_path = parent_tx.with_name("transcript_full.jsonl")
+        full_path.write_text(
+            json.dumps(
+                {
+                    "type": "TOOL_RESULT",
+                    "content": (
+                        f"- [agent:pdd-lean-reviewer] Reviewer: done, turn 2 ({child_reviewer}): ok\n"
+                        "FINAL_SUMMARY: task_id=real-1, tier=M, profile=balanced, "
+                        "review_mode=dual-session-parallel, verdict=APPROVED, rounds=1, work_reboots=0, review_reboots=0"
+                    ),
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        _write_transcript(
+            self.brain,
+            child_worker,
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=9)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Helium (High)",
+                    8000,
+                    0,
+                    900,
+                )
+            ],
+        )
+        _write_transcript(
+            self.brain,
+            child_reviewer,
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=6)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Neon (High)",
+                    12000,
+                    0,
+                    1100,
+                )
+            ],
+        )
+        # Orphan session (no parent present) + 2-node mutual cycle
+        _write_transcript(
+            self.brain,
+            "orphan-session",
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=30)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Helium (High)",
+                    2000,
+                    0,
+                    200,
+                )
+            ],
+        )
+        cyc_a = "22222222-2222-3333-4444-555555555551"
+        cyc_b = "22222222-2222-3333-4444-555555555552"
+        _write_transcript(
+            self.brain,
+            cyc_a,
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=45)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Helium (Medium)",
+                    1000,
+                    0,
+                    100,
+                    content=f'{{"conversationId": "{cyc_b}"}}',
+                )
+            ],
+        )
+        _write_transcript(
+            self.brain,
+            cyc_b,
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=44)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Helium (Medium)",
+                    1000,
+                    0,
+                    100,
+                    content=f'{{"conversationId": "{cyc_a}"}}',
+                )
+            ],
+        )
+
+        grouped = scan_local_transcripts(
+            brain_dir=self.brain, pricing=self.pricing, now=now, group_children=True
+        )
+        self.assertEqual(grouped.scanned_count, 6)
+        self.assertEqual(len(grouped.pdd_sessions), 1)
+        pdd_top = grouped.pdd_sessions[0]
+        self.assertEqual(pdd_top.tier, "M")
+        self.assertEqual(pdd_top.profile, "balanced")
+        self.assertEqual(pdd_top.review_mode, "dual-session-parallel")
+        self.assertEqual(pdd_top.analysis.session_count, 3)
+        self.assertEqual(pdd_top.analysis.total_calls, 4)
+        self.assertIn("Gemini Neon (High)", pdd_top.analysis.by_model)
+        self.assertIn("Gemini Helium (High)", pdd_top.analysis.by_model)
+        # Orphan + 1 collapsed cycle root = 2 non-pdd roots
+        self.assertEqual(len(grouped.non_pdd_sessions), 2)
+
+        flat = scan_local_transcripts(
+            brain_dir=self.brain, pricing=self.pricing, now=now, group_children=False
+        )
+        self.assertEqual(flat.matched_count, 6)
+
+    def test_scan_local_transcripts_excludes_benchmarks_and_ignores_template_literals(self) -> None:
+        now = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)
+        # Benchmark run 1: standard runner prompt header
+        _write_transcript(
+            self.brain,
+            "bench-run-1",
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Helium (Low)",
+                    1200,
+                    0,
+                    150,
+                    content="请执行 agy-pdd 基准测试任务 `S-01-tier-s-bugfix`",
+                )
+            ],
+        )
+        # Benchmark run 2: ledgerflow + case id across events
+        _write_transcript(
+            self.brain,
+            "bench-run-2",
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=14)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Helium (High)",
+                    2000,
+                    0,
+                    200,
+                    content="working on ledgerflow repo",
+                ),
+                _planner_event(
+                    2,
+                    (now - timedelta(minutes=13)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Helium (High)",
+                    500,
+                    2000,
+                    100,
+                    content="case M-01-tier-m-light completed",
+                ),
+            ],
+        )
+        # Dev session reading agy_pdd_workflow.py template literal (must NOT parse {tier}/{profile})
+        _write_transcript(
+            self.brain,
+            "dev-template-read",
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=12)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Neon (High)",
+                    5000,
+                    0,
+                    400,
+                    content='FINAL_SUMMARY: task_id={task_id}, tier={tier}, profile={profile}, review_mode={review_mode}',
+                )
+            ],
+        )
+        # Real business PDD run
+        _write_transcript(
+            self.brain,
+            "real-biz-pdd",
+            [
+                _planner_event(
+                    1,
+                    (now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
+                    "Gemini Neon (High)",
+                    4000,
+                    0,
+                    500,
+                    content="FINAL_SUMMARY: task_id=biz-9, tier=M, profile=lean, review_mode=gate-only-skip-review, verdict=APPROVED",
+                )
+            ],
+        )
+
+        report = scan_local_transcripts(
+            brain_dir=self.brain,
+            pricing=self.pricing,
+            now=now,
+            exclude_benchmarks=True,
+        )
+        self.assertEqual(report.excluded_benchmark_count, 2)
+        self.assertEqual(report.matched_count, 2)
+        # dev-template-read mentions FINAL_SUMMARY: so it's grouped as pdd, but its {tier}/{profile} placeholders must stay None
+        self.assertEqual(len(report.pdd_sessions), 2)
+        real_biz = [s for s in report.pdd_sessions if s.tier == "M"]
+        tmpl_read = [s for s in report.pdd_sessions if s.tier is None]
+        self.assertEqual(len(real_biz), 1)
+        self.assertEqual(real_biz[0].profile, "lean")
+        self.assertEqual(len(tmpl_read), 1)
+        self.assertIsNone(tmpl_read[0].tier)
+        self.assertIsNone(tmpl_read[0].profile)
+        self.assertIsNone(tmpl_read[0].review_mode)
+        self.assertEqual(report.to_dict()["excluded_benchmark_count"], 2)
+
     def _assert_sanitized(
         self, payload: object, *, extra_forbidden: tuple[str, ...] = ()
     ) -> None:

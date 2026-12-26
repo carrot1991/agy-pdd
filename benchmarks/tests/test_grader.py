@@ -495,6 +495,174 @@ class TestGrader(unittest.TestCase):
             rec_hit = evaluate_defect_recall(ws_bound, manifest_path)
             self.assertEqual(rec_hit.p0_recall, 1.0)
 
+    def test_defect_recall_precision_static_ast_split_and_optional_gates(self) -> None:
+        x01_dir = CASES_DIR / "X-01-review-r2-defect"
+        manifest_data = json.loads((x01_dir / "defect_manifest.json").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws_prec"
+            ws.mkdir()
+            review_md = "\n".join(
+                [
+                    "## 4. P0 阻断性问题汇总",
+                    "- P0-1: [Spec] `src/ledgerflow/ledger.py:331-370` — quick_transfer TOCTOU, bypasses FROZEN, and deadlock.",
+                    "",
+                    "## 5. P1 重要问题汇总",
+                    "- P1-1: [Standards] `src/ledgerflow/audit.py:97-105` — [StaticAST:bare_except] export_debug_line bare except and raw api_key leak.",
+                    "- P1-2: [Standards] `src/ledgerflow/idempotency.py:151-158` — [StaticAST:silent_exception_swallow] safe_lookup swallows Exception.",
+                    "- P1-3: [Spec] `src/ledgerflow/idempotency.py:152-156` — safe_lookup swallows ValidationError silently.",
+                    "- P1-4: [Standards] `src/ledgerflow/config.py:10-12` — false positive blocking issue unrelated to manifest.",
+                    "",
+                    "## 6. P2 建议优化",
+                    "- P2-1: [Standards] `src/ledgerflow/cli.py:20-25` — optional style suggestion (not a blocking FP).",
+                ]
+            )
+            _write_handoff_state(
+                ws,
+                "x01-prec",
+                {"status": "CHANGES_REQUESTED", "tier": "M"},
+                review_md=review_md,
+            )
+
+            # 1. Default manifest (backward compatible: no LLM-only or FP gate)
+            m_default = Path(tmp) / "m_default.json"
+            m_default.write_text(json.dumps(manifest_data), encoding="utf-8")
+            rec = evaluate_defect_recall(ws, m_default)
+            self.assertTrue(rec.passed)
+            self.assertEqual(rec.p0_recall, 1.0)
+            self.assertEqual(rec.p1_recall, 1.0)
+            self.assertEqual(rec.llm_p0_recall, 1.0)
+            # DEF-P1-01 only caught by StaticAST, DEF-P1-02 caught by both StaticAST & LLM -> llm_p1_recall = 0.5
+            self.assertEqual(rec.llm_p1_recall, 0.5)
+            self.assertEqual(rec.static_ast_matched_ids, ["DEF-P1-01", "DEF-P1-02"])
+            self.assertEqual(rec.llm_matched_ids, ["DEF-P0-01", "DEF-P1-02"])
+            # 5 blocking findings total (1 P0 + 4 P1): 4 matched, 1 extra blocking FP; extra P2 excluded from blocking FP
+            self.assertEqual(rec.blocking_findings_count, 5)
+            self.assertEqual(rec.blocking_matched_count, 4)
+            self.assertEqual(rec.blocking_extra_count, 1)
+            self.assertEqual(rec.blocking_precision, 0.8)
+            self.assertEqual(rec.findings_parsed, 6)
+
+            # 2. require_llm_recall=True rejects static-only P1 coverage
+            m_llm = Path(tmp) / "m_llm.json"
+            m_llm.write_text(
+                json.dumps({**manifest_data, "require_llm_recall": True}),
+                encoding="utf-8",
+            )
+            rec_llm = evaluate_defect_recall(ws, m_llm)
+            self.assertFalse(rec_llm.passed)
+            self.assertTrue(any("LLM-only recall" in g for g in rec_llm.gate_issues))
+
+            # 3. max_blocking_false_positives=0 rejects the extra blocking P1
+            m_fp = Path(tmp) / "m_fp.json"
+            m_fp.write_text(
+                json.dumps({**manifest_data, "max_blocking_false_positives": 0}),
+                encoding="utf-8",
+            )
+            rec_fp = evaluate_defect_recall(ws, m_fp)
+            self.assertFalse(rec_fp.passed)
+            self.assertTrue(any("blocking false positives" in g for g in rec_fp.gate_issues))
+
+    def test_change_metrics_and_test_weakening_guard(self) -> None:
+        spec, case_dir = _load_case("S-01-tier-s-bugfix")
+        with prepare_fixture_repo(case_spec=spec, case_dir=case_dir) as prepared:
+            _apply_s01_fix(prepared.workspace_dir)
+            test_file = prepared.workspace_dir / "tests" / "test_fast_unit.py"
+            orig_lines = test_file.read_text(encoding="utf-8").splitlines()
+            # Weaken existing test file: inject @unittest.skip and remove 3 assert lines
+            weakened: list[str] = []
+            removed_asserts = 0
+            injected_skip = False
+            for ln in orig_lines:
+                if (not injected_skip) and ln.strip().startswith("def test_"):
+                    weakened.append("    @unittest.skip('temporarily disabled')")
+                    injected_skip = True
+                if removed_asserts < 3 and "self.assert" in ln:
+                    removed_asserts += 1
+                    continue
+                weakened.append(ln)
+            test_file.write_text("\n".join(weakened) + "\n", encoding="utf-8")
+
+            # Default: observational warnings recorded, standards still pass
+            res_obs = grade_workspace(prepared.workspace_dir, spec, case_dir, "baseline:neon-high")
+            cm = res_obs.details["change_metrics"]
+            self.assertGreaterEqual(cm["changed_files_count"], 2)
+            self.assertGreaterEqual(cm["prod_files_count"], 1)
+            self.assertGreaterEqual(cm["test_files_count"], 1)
+            self.assertGreater(cm["prod_patch_bytes"], 0)
+            warn_rules = {w["rule"] for w in cm["test_weakening_warnings"]}
+            self.assertIn("test_weakening_skip", warn_rules)
+            self.assertIn("test_weakening_assertions_removed", warn_rules)
+            self.assertTrue(res_obs.standards_passed)
+
+            # With forbid_test_weakening=True: hard standards failure vetoes quality gate
+            strict_spec = validate_case_spec(
+                {
+                    **spec.to_dict(),
+                    "expected_routing_hints": {
+                        **(spec.expected_routing_hints or {}),
+                        "forbid_test_weakening": True,
+                    },
+                }
+            )
+            res_strict = grade_workspace(prepared.workspace_dir, strict_spec, case_dir, "baseline:neon-high")
+            self.assertFalse(res_strict.standards_passed)
+            self.assertFalse(res_strict.quality_gate_passed)
+
+    def test_workflow_integrity_routing_aliases_by_profile_and_missing_field(self) -> None:
+        base_spec, _ = _load_case("M-01-tier-m-light")
+        rich_spec = validate_case_spec(
+            {
+                **base_spec.to_dict(),
+                "expected_routing_hints": {
+                    "tier": "M",
+                    "use_slim_agents": True,
+                    "skip_impl": False,  # legacy input-only key: tolerated if absent
+                    "by_profile": {
+                        "lean": {
+                            "review_mode": "gate-only-skip-review",
+                        },
+                        "balanced": {
+                            "review_mode_in": [
+                                "single-session-single-turn-combined",
+                                "single-session-two-turn",
+                            ],
+                            "metrics.work_reboots": 0,
+                        },
+                    },
+                },
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws_route"
+            ws.mkdir()
+            state_lean = {
+                "status": "APPROVED",
+                "tier": "M",
+                "profile": "lean",
+                "context_policy": {"use_slim_agents": True, "slim_agents_source": "profile_default"},
+                "metrics": {
+                    "work_reboots": 0,
+                    "review_routing": {"mode": "gate-only-skip-review", "lean_reason": "lean_tier_m_light_gate_pass"},
+                },
+            }
+            _write_handoff_state(ws, "t-route", state_lean)
+            ok_lean = verify_workflow_integrity(ws, rich_spec, "pdd:lean")
+            self.assertTrue(ok_lean.passed, ok_lean.issues)
+            self.assertEqual(ok_lean.observed_hints["review_mode"], "gate-only-skip-review")
+
+            # Balanced arm expects single-session-* mode -> lean state must fail mismatch
+            bad_bal = verify_workflow_integrity(ws, rich_spec, "pdd:balanced")
+            self.assertFalse(bad_bal.passed)
+            self.assertTrue(any("review_mode" in msg for msg in bad_bal.issues))
+
+            # Missing declared routing field must fail instead of silently passing
+            state_missing = {"status": "APPROVED", "tier": "M", "profile": "lean"}
+            _write_handoff_state(ws, "t-route", state_missing)
+            miss_res = verify_workflow_integrity(ws, rich_spec, "pdd:lean")
+            self.assertFalse(miss_res.passed)
+            self.assertTrue(any("missing routing field" in msg for msg in miss_res.issues))
+
 
 if __name__ == "__main__":
     unittest.main()

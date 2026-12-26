@@ -3683,7 +3683,7 @@ _DEBUG_OUTPUT_FUNC_RE = re.compile(r"(?:debug|export|format|log|dump|render|prin
 _LOG_CALL_ATTRS = {"debug", "info", "warning", "warn", "error", "critical", "exception", "log"}
 _CROSS_LANG_EMPTY_CATCH_RE = re.compile(r"\bcatch\s*\([^)]*\)\s*\{\s*\}")
 _HIGH_RISK_DIFF_RE = re.compile(
-    r"\b(?:threading|RLock|Lock|Semaphore|Condition|asyncio\.Lock|multiprocessing|os\.replace|eval|exec|subprocess|lock_account|lock_accounts|synchronized|ReentrantLock|sync\.Mutex|sync\.RWMutex|pickle\.loads?|yaml\.unsafe_load|dangerouslySetInnerHTML)\b|shell\s*=\s*True|(?i:\bSELECT\b[^\n]{0,80}\bFOR\s+UPDATE\b|\bALTER\s+TABLE\b|\bDROP\s+TABLE\b)"
+    r"\b(?:threading|RLock|Lock|Semaphore|Condition|asyncio\.Lock|multiprocessing|os\.replace|eval|exec|subprocess|synchronized|ReentrantLock|sync\.Mutex|sync\.RWMutex|pickle\.loads?|yaml\.unsafe_load|dangerouslySetInnerHTML)\b|shell\s*=\s*True|(?i:\bSELECT\b[^\n]{0,80}\bFOR\s+UPDATE\b|\bALTER\s+TABLE\b|\bDROP\s+TABLE\b)"
 )
 _HIGH_RISK_REQ_RE = re.compile(
     r"(?:并发|竞态|死锁|锁序|分布式锁|状态机|鉴权|权限体系|越权|清结算|数据库迁移|表结构迁移|安全漏洞|注入漏洞|加解密|密钥轮换|concurrency|deadlock|race condition|distributed lock|state machine|auth(?:entication|orization)?\s+(?:refactor|flow|system|middleware|rewrite|bypass)|rbac|oauth|jwt|sql injection|privilege escalation|xss|csrf|ssrf|schema migration)",
@@ -4025,7 +4025,7 @@ def _scan_diff_static_rules(ws: Path, diff_bundle: dict) -> list[dict]:
                                     f"{rel_path}:{ln}",
                                     f"except Exception 静默吞异常（{swallow}）",
                                     f"新增代码 `{rel_path}:{ln}` 捕获广义 `except Exception` 后静默执行 `{swallow}`，吞掉底层异常且未记录或重抛。",
-                                    "不要静默吞掉异常或掩盖领域校验/存储错误（如 ValidationError/StorageError）；仅可对局部缺失键（如 KeyError）做窄范围处理，其余异常应直接向上抛出。",
+                                    "不要静默吞掉广义异常；仅对明确可恢复的窄异常类型做局部处理，其余异常应记录或向上抛出。",
                                 )
 
                 if isinstance(node, ast.Call):

@@ -30,6 +30,23 @@ from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
+USER_DOC_FILES = (
+    "README.md",
+    "docs/architecture.md",
+    "docs/configuration.md",
+    "docs/benchmarks.md",
+    "docs/development.md",
+)
+
+
+def _read_user_docs_text() -> str:
+    parts: list[str] = []
+    for rel in USER_DOC_FILES:
+        fp = PLUGIN_ROOT / rel
+        if fp.exists():
+            parts.append(fp.read_text(encoding="utf-8"))
+    return "\n\n".join(parts)
+
 
 def parse_frontmatter(md_path: Path) -> dict[str, str]:
     text = md_path.read_text(encoding="utf-8")
@@ -407,9 +424,36 @@ def validate_structure() -> list[str]:
             "extra_constraints",
             "pdd-lean-launcher",
             "fallback_self",
+            "/agy-pdd-lean",
+            "/agy-pdd-economy",
+            "/agy-pdd-quality",
+            "严禁绕过编排闭环",
         ):
             if s_tok not in skill_src:
-                errors.append(f"skills/agy-pdd/SKILL.md missing overlap guard token: {s_tok}")
+                errors.append(f"skills/agy-pdd/SKILL.md missing required token: {s_tok}")
+
+    for prof in ("lean", "economy", "quality"):
+        shortcut_name = f"agy-pdd-{prof}"
+        shortcut_md = PLUGIN_ROOT / "skills" / shortcut_name / "SKILL.md"
+        if not shortcut_md.exists():
+            errors.append(f"Missing profile shortcut skill: skills/{shortcut_name}/SKILL.md")
+            continue
+        if shortcut_md.stat().st_size >= 6 * 1024:
+            errors.append(
+                f"skills/{shortcut_name}/SKILL.md must stay lightweight (<6KB, got {shortcut_md.stat().st_size} bytes)"
+            )
+        sc_src = shortcut_md.read_text(encoding="utf-8")
+        for req_tok in (
+            f'"profile": "{prof}"',
+            "scripts/agy_pdd_workflow.py",
+            "use_slim_agents",
+            "../agy-pdd/SKILL.md",
+            "严禁绕过闭环",
+        ):
+            if req_tok not in sc_src:
+                errors.append(f"skills/{shortcut_name}/SKILL.md missing required token: {req_tok}")
+        if prof == "lean" and ('"max_rounds": 3' in sc_src or "max_rounds=3" in sc_src):
+            errors.append("skills/agy-pdd-lean/SKILL.md must not hardcode max_rounds=3 (lean defaults to 2)")
 
     proto_md = PLUGIN_ROOT / "rules" / "handoff-protocol.md"
     if proto_md.exists():
@@ -424,6 +468,11 @@ def validate_structure() -> list[str]:
             errors.append(f"README.md missing synced release badge for v{version}")
         if f"### v{version}" not in readme_text:
             errors.append(f"README.md missing ### v{version} summary entry")
+        for sub_doc in USER_DOC_FILES[1:]:
+            if not (PLUGIN_ROOT / sub_doc).exists():
+                errors.append(f"Missing sub-documentation file: {sub_doc}")
+            elif sub_doc not in readme_text:
+                errors.append(f"README.md missing link to sub-documentation: {sub_doc}")
 
     changelog_md = PLUGIN_ROOT / "CHANGELOG.md"
     if not changelog_md.exists():
@@ -1090,7 +1139,25 @@ def run_workflow_bare_auto_skip_plan_tests() -> None:
         assert any("[Plan Reused]" in l for l in logs)
         assert any("verdict=APPROVED" in l for l in logs)
 
-        # 2. Now that state.json is APPROVED, bare Args={} must NOT auto-reuse finished workflow!
+        # 2. Explicit profile override on bare continuation (simulates /agy-pdd-economy bare invocation)
+        # Reset status back to READY_FOR_IMPL with balanced profile, then run with explicit profile="economy"
+        st_reset = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        st_reset["status"] = "READY_FOR_IMPL"
+        st_reset["profile"] = "balanced"
+        (tdir / "state.json").write_text(json.dumps(st_reset), encoding="utf-8")
+        roles.clear()
+        r_turn[0] = 0
+        _, logs_eco = _exec_workflow(
+            {"profile": "economy", "run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            FakeAgent,
+        )
+        st_after_eco = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
+        assert not any("Planner" in r for r in roles), f"Planner should be skipped on profile-overridden bare invocation: {roles}"
+        assert st_after_eco.get("profile") == "economy", f"Expected explicit profile override to 'economy', got {st_after_eco.get('profile')!r}"
+        assert any("profile=economy" in l for l in logs_eco), f"Expected profile=economy in logs: {logs_eco}"
+
+        # 3. Now that state.json is APPROVED, bare Args={} must NOT auto-reuse finished workflow!
         failed_as_expected = False
         try:
             _exec_workflow({"run_local_gate": False, "auto_commit": False, "auto_push": False, "auto_cleanup": False}, ws, FakeAgent)
@@ -3705,13 +3772,14 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
     agy_skill = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
     readme_text = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    docs_text = _read_user_docs_text()
 
     assert "file:start-end" in plan_skill and "符号签名" in plan_skill
     assert "file:start-end" in impl_skill and "严禁对 >800 行既有大文件无界逐段通读" in impl_skill and "TTL < 270s" in impl_skill
     assert "TTL" in rev_skill and "270s" in rev_skill and "可行动改进建议" in rev_skill
     assert "cache_ttl_seconds=270" in proto_md and "45k" in proto_md and "140k" in proto_md and "135k" in proto_md and "18000" in proto_md
     assert "p2_reviewer_model" in agy_skill and "45000" in agy_skill and "140000" in agy_skill and "135000" in agy_skill and "270s" in agy_skill
-    assert "p2_reviewer_model" in readme_text and "45000" in readme_text and "140000" in readme_text and "135000" in readme_text and "TTL<270s" in readme_text
+    assert "p2_reviewer_model" in docs_text and "45000" in docs_text and "140000" in docs_text and "135000" in docs_text and "TTL<270s" in docs_text
     cur_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
     assert f"badge/Release-v{cur_ver}" in readme_text and f"### v{cur_ver}" in readme_text
 
@@ -4527,7 +4595,7 @@ def run_workflow_p2_delivery_opt_tests() -> None:
     plan_rev_md = (PLUGIN_ROOT / "agents" / "planner-reviewer.md").read_text(encoding="utf-8")
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
     agy_skill = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
-    readme_text = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    docs_text = _read_user_docs_text()
 
     for label, txt in (
         ("agy_pdd_workflow.py", wf_src),
@@ -4541,7 +4609,7 @@ def run_workflow_p2_delivery_opt_tests() -> None:
     for label, txt in (
         ("skills/agy-pdd/SKILL.md", agy_skill),
         ("rules/handoff-protocol.md", proto_md),
-        ("README.md", readme_text),
+        ("README+docs", docs_text),
     ):
         assert "p2_single_turn_max_bytes" in txt and "single-session-single-turn-combined" in txt, label
     assert re.match(r"^\d+\.\d+\.\d+", json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"])
@@ -5049,11 +5117,11 @@ def run_workflow_v215_p0_p1_optimizations_tests() -> None:
     # 17i: Docs sync & plugin.json version untouched (2.1.4)
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
     agy_skill = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
-    readme_text = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    docs_text = _read_user_docs_text()
     for label, txt in (
         ("rules/handoff-protocol.md", proto_md),
         ("skills/agy-pdd/SKILL.md", agy_skill),
-        ("README.md", readme_text),
+        ("README+docs", docs_text),
     ):
         assert "135000" in txt and "30000" in txt and "18000" in txt, label
     assert "failed_verify_cmd_sigs" in proto_md and "failed_verify_cmd_sigs" in agy_skill
@@ -5325,12 +5393,12 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
     # 18c & 18g (AC-3, AC-7): Docs sync & version untouched
     skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
-    readme_md = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    docs_text = _read_user_docs_text()
     assert "B2 复用硬判定清单" in skill_md and "预计改动文件 `≤ 10` 个" in skill_md and "无需大规模全仓未知探索" in skill_md
     assert "> 150k" in skill_md and "/compact" in skill_md
     assert "AWAITING_P2_DECISION" in skill_md and "禁止再重复执行 `git status` / `git diff` / `git log`" in skill_md
     assert "PUSH_FAILED" in skill_md and "COMMIT_FAILED" in skill_md and "BLOCKED_SECRET_FILE" in skill_md
-    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README.md", readme_md)):
+    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README+docs", docs_text)):
         for tok in ("dual_session_min_files_prod_patch_bytes", "r1_single_turn_max_bytes", "r1_single_turn_max_prod_files", "p2_light_work_max_items"):
             assert tok in txt, (label, tok)
     assert re.match(r"^\d+\.\d+\.\d+", json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"])
@@ -5736,9 +5804,9 @@ def run_workflow_v217_prod_patch_tier_m_and_contract_tests() -> None:
 
     skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
-    readme_md = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    docs_text = _read_user_docs_text()
     assert "命中 B2 复用时" in skill_md and "≤ 1 轮" in skill_md and "AC-1, AC-2" in skill_md
-    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README.md", readme_md)):
+    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README+docs", docs_text)):
         for tok in ("dual_session_raw_patch_bytes", "r1_tier_m_single_turn_max_prod_bytes", "r1_tier_m_single_turn_max_payload_tokens", "p2_light_work_localized_max_items"):
             assert tok in txt, (label, tok)
     assert cp["p2_light_work_localized_max_items"] == 4, cp
@@ -6275,11 +6343,11 @@ def run_workflow_v218_cache_routing_dedup_secret_tests() -> None:
     # 20e (AC-7): Docs & MCP parity check
     skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
-    readme_md = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
-    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README.md", readme_md)):
+    docs_text = _read_user_docs_text()
+    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README+docs", docs_text)):
         for tok in ("cache_ttl_tiered", "dual_session_raw_min_prod_patch_bytes", "turn_t0"):
             assert tok in txt, (label, tok)
-    for label, txt in (("SKILL.md", skill_md), ("README.md", readme_md)):
+    for label, txt in (("SKILL.md", skill_md), ("README+docs", docs_text)):
         for tok in ("45000", "120000", "15000"):
             assert tok in txt, (label, tok)
     for tok in ("45k", "120k", "15k"):

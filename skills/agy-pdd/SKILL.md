@@ -14,7 +14,7 @@ description: >-
 
 ## 分级模型路由与缓存/窗口约定
 
-工作流支持 `tier`（`auto` | `S` | `M` | `L`）与 `profile`（`balanced` 默认 | `economy` | `lean` 极省主力档 | `quality`）：
+工作流支持 `tier`（`auto` | `S` | `M` | `L`）与 `profile`（`balanced` 默认 | `economy` | `lean` 极省主力档 | `quality`）；除默认 `/agy-pdd`（`balanced`）外，也可直接使用快捷指令 `/agy-pdd-lean`、`/agy-pdd-economy`、`/agy-pdd-quality` 显式锁定对应档位：
 
 | 阶段 / 策略 | **Tier S（轻量改动）** | **Tier M（标准功能，默认）** | **Tier L（复杂/高危）** |
 |---|---|---|---|
@@ -33,6 +33,8 @@ description: >-
 > **通道模型路由与极简子 Agent**：通道 A（`run_workflow`）支持在 `type_name="self"` 与极简子 Agent（`pdd-lean-worker` / `pdd-lean-reviewer`，开启 `excludeDefaultComponents: true`、`inheritCustomizations: false`、`inheritMcp: false` 且省略 `model:` 字段，实测冷启动压缩 `-86% ~ -89%` 且精确服从 `model=` 参数）之间按任务动态路由，不可用时自动 0-Token 回退 `self` 并支持模型降级 `flash_lite`/`flash`/`pro`。
 
 ## 执行步骤
+
+> **铁律（严禁绕过编排闭环）**：用户通过 `/agy-pdd`（或 `/agy-pdd-*`）发起任务即要求走完整闭环（锁模实施 + 本地门禁 + 独立双轴评审 + 自动收尾），**严禁**主会话直接用 `write_file`/`edit_file`/`apply_edits` 替代 `run_workflow` 实施。遇「先评审/评估，没问题就实施验证」类复合指令时：主会话仅做轻量评估（不合理则中止回复）；**判定可实施后立即停止在主会话改文件**——满足下方 B2 条件则先 `init_workflow` + `save_plan_handoff` 落盘 `01-plan-handoff.md` 再调 `run_workflow(skip_plan=True)`，否则直接调 `run_workflow` 从头启动。
 
 ### 0. 判断起点（支持裸输入 `/agy-pdd` 自动跳过规划）
 - **起点 0（用户仅输入 `/agy-pdd`，未附带新需求文本）**——按以下优先级自动判定：

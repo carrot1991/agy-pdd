@@ -8,9 +8,31 @@
 
 ---
 
-## 各档位最新基线实测对比
+## 高辨别度质量探针集（`discriminative` · 权威对比基线）
 
-各档位最新脱敏基线快照存放于 [benchmarks/baselines/](../benchmarks/baselines/)（[无评审基线](../benchmarks/baselines/v2.1.6.md) / [balanced](../benchmarks/baselines/v2.2.2-balanced.md) / [economy](../benchmarks/baselines/v2.2.1-economy.md) / [lean](../benchmarks/baselines/v2.2.1-lean.md)），全部 100% 命中真实 `transcript.jsonl` 精确归因：
+为避免小仓天花板效应并真实检验各档位在**零静态命中纯语义盲审（`D-01`）**、**模糊根因排查（`D-02`）**与**73 文件 / ~93KB 生产补丁跨包架构迁移（`D-03`）**上的质量与消耗表现，官方新增了含 `baseline:neon-medium` 在内的 5 臂基线快照（[v2.2.2-discriminative.md](../benchmarks/baselines/v2.2.2-discriminative.md) / [JSON](../benchmarks/baselines/v2.2.2-discriminative.json)），全部 **13/13 PASS**、`0 reboots`、`100%` 命中真实 `transcript.jsonl` 精确归因：
+
+| 场景 | Tier | `baseline:neon-high` | `baseline:neon-medium` | **`balanced`**（默认均衡） | **`economy`**（省额平衡） | **`lean`**（极省主力） | 较 `neon-high` (`bal` / `eco` / `lean`) | 较 `neon-medium` (`bal` / `eco` / `lean`) |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| `D-01-semantic-defect-blind-review` | M | — | — | **PASS · 568.0k** (`204.6s`) | **PASS · 441.7k** (`199.5s`) | **PASS · 238.5k** (`161.3s`) | `eco -22.2%` / `lean -58.0%` *(较 bal)* | LLM 召回均 `100%` · BP `80%–100%` |
+| `D-02-ambiguous-rootcause-disguised-risk` | M | PASS · 650.9k (`154.0s`) | PASS · 488.5k (`99.6s`) | **PASS · 298.8k** (`123.8s`) | **PASS · 353.9k** (`111.0s`) | **PASS · 164.4k** (`72.1s`) | **`-54.1%`** / **`-45.6%`** / **`-74.7%`** | **`-38.8%`** / **`-27.6%`** / **`-66.3%`** |
+| `D-03-large-repo-contract-migration` | L | PASS · 2,384.4k (`578.3s`) | PASS · 1,982.8k (`494.6s`) | **PASS · 2,223.4k** (`569.3s`) | **PASS · 1,719.1k** (`472.3s`) | **PASS · 1,611.7k** (`512.5s`) | **`-6.8%`** / **`-27.9%`** / **`-32.4%`** | `+12.1%` / **`-13.3%`** / **`-18.7%`** |
+| **正向 2 题合计（`D-02 + D-03`）** | — | **2/2 · 3,035.3k** (`732s`) | **2/2 · 2,471.2k** (`594s`) | **2/2 · 2,522.2k** (`693s`) | **2/2 · 2,073.0k** (`583s`) | **2/2 · 1,776.2k** (`585s`) | **`-16.9%`** / **`-31.7%`** / **`-41.5%`** | `+2.1%` / **`-16.1%`** / **`-28.1%`** |
+| **全量 3 题合计（`D-01..D-03`）** | — | — | — | **3/3 · 3,090.2k** (`898s` · `0 rbt`) | **3/3 · 2,514.6k** (`783s` · `0 rbt`) | **3/3 · 2,014.7k** (`746s` · `0 rbt`) | **`eco -18.6%`** / **`lean -34.8%`** *(较 bal)* | 耗时 `eco -12.8%` / `lean -16.9%` |
+
+### 高辨别度探针集关键结论与 3 组权重敏感性校验
+
+- **真实触发全链路高阶机制**：`D-03` 73 文件大仓（>60 文件阈值，改动 25–33 文件 / ~87–98KB 生产补丁）完整触发并行 `Helium Low` Scout、`dual-session-parallel` 双独立并行评审、`lean` 高危大补丁 `Neon High` 熔断升级以及 `balanced` R1→R2 缺陷拦截修复闭环；`D-01` 在 0 条 StaticAST 命中条件下，三档 LLM 均实现 **100% 独立 P0/P1 阻断召回**（阻断 Precision `80%–100%`，误报 `0–1` 条）。
+- **三档单调成本梯度且 3 组权重方向 100% 一致**：
+  - 全量 3 题：`balanced` (`3,090.2k`) → `economy` (`2,514.6k`, **`-18.6%`**；三组权重 `-18.6% / -21.2% / -19.1%`) → `lean` (`2,014.7k`, **`-34.8%`**；三组权重 `-34.8% / -29.3% / -38.5%`)；
+  - 对比无评审顶配基线 `baseline:neon-high`（`D-02 + D-03`）：`balanced` **`-16.9%`**（`-16.9% / -14.9% / -24.1%`）、`economy` **`-31.7%`**（`-31.7% / -32.7% / -38.1%`）、`lean` **`-41.5%`**（`-41.5% / -36.7% / -48.6%`），三档方向 **100% 一致**；
+  - 对比无评审中配基线 `baseline:neon-medium`（`D-02 + D-03`）：`economy` **`-16.1%`**（`-16.1% / -21.7% / -22.3%`）且总耗时更快、`lean` **`-28.1%`**（`-28.1% / -26.3% / -35.5%`）且总耗时更快；`balanced` 在携带并行 Scout + 双并行评审 + R2 返工下仅 `+2.1%`（在 `conservative_cache` `-1.0%` 与 `high_output_premium` `-4.6%` 下反而更省）。
+
+---
+
+## 核心回归集（`core` · 6 题基线实测对比）
+
+核心 6 题脱敏基线快照存放于 [benchmarks/baselines/](../benchmarks/baselines/)（[无评审基线](../benchmarks/baselines/v2.1.6.md) / [balanced](../benchmarks/baselines/v2.2.2-balanced.md) / [economy](../benchmarks/baselines/v2.2.1-economy.md) / [lean](../benchmarks/baselines/v2.2.1-lean.md)），全部 100% 命中真实 `transcript.jsonl` 精确归因：
 
 | 场景 | Tier | `baseline:neon-high`（无评审基线） | **`balanced`**（默认均衡档） | **`economy`**（省额平衡档） | **`lean`**（极省主力档） | `balanced` 较基线 | `economy` 较基线 | `lean` 较基线 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -48,11 +70,15 @@ python3 scripts/benchmark.py run --suite core --arms pdd:balanced:override=use_s
 python3 scripts/benchmark.py compare --before benchmarks/baselines/v2.2.2-balanced.json --after benchmarks/baselines/v2.2.1-economy.json --before-arm pdd:balanced:override=use_slim_agents=true --after-arm pdd:economy
 python3 scripts/benchmark.py compare --before benchmarks/baselines/v2.2.2-balanced.json --after benchmarks/baselines/v2.2.1-lean.json --before-arm pdd:balanced:override=use_slim_agents=true --after-arm pdd:lean
 
-# 跑高辨别度质量探针集（D-01/D-02/D-03）与本地真实外仓集（local-real）
-python3 scripts/benchmark.py run --suite discriminative --arms pdd:lean,pdd:balanced,pdd:quality --workers 3
+# 跑高辨别度质量探针集（D-01/D-02/D-03，5 臂 3 并发）与本地真实外仓集（local-real）
+python3 scripts/benchmark.py run --suite discriminative \
+  --arms "baseline:neon-high,baseline:neon-medium,pdd:lean,pdd:economy,pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low" \
+  --repeats 1 --workers 3
+python3 scripts/benchmark.py compare --before benchmarks/baselines/v2.2.2-discriminative.json --after benchmarks/baselines/v2.2.2-discriminative.json \
+  --before-arm baseline:neon-medium --after-arm pdd:economy
 python3 scripts/benchmark.py validate-cases --cases-dir benchmarks/local_cases --suite local-real --verify-target
-python3 scripts/benchmark.py run --cases-dir benchmarks/local_cases --suite local-real --arms pdd:lean,pdd:balanced,pdd:quality --workers 3
+python3 scripts/benchmark.py run --cases-dir benchmarks/local_cases --suite local-real --arms baseline:neon-high,baseline:neon-medium,pdd:lean,pdd:economy,pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low --workers 3
 
-# 离线分析本机近期 Antigravity 历史会话（0 Token，只读脱敏）
-python3 scripts/benchmark.py analyze --local --recent 10
+# 离线分析本机近期 Antigravity 历史会话（0 Token，只读脱敏，排除基准跑批）
+python3 scripts/benchmark.py analyze --local --recent 20 --exclude-benchmarks
 ```

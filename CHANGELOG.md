@@ -9,6 +9,27 @@
 
 ## [Unreleased]
 
+## [v2.2.3] - 2026-12-26
+
+### 新增
+- **档位快捷入口技能与防绕过闭环约束**：新增 `/agy-pdd-lean`、`/agy-pdd-economy`、`/agy-pdd-quality` 三个轻量自包含快捷 Skill（显式锁定对应 `profile` 并在新建/续跑时透传覆盖）；在主入口及快捷 Skill 中补充「严禁主会话绕过编排闭环直接改代码」硬约束；将主 README 的架构、配置、基准与发版手册拆分至 `docs/{architecture,configuration,benchmarks,development}.md`。
+- **高辨别度质量探针集（`D-01` / `D-02` / `D-03`）与多语言真实外仓重放引擎**：
+  - 扩展 `schema.py` / `repo_adapter.py` / `grader.py` / `runner.py`，支持提交前 `base_patch` 与 `preset_overlay_dir` 注入、单用例级外部仓 `repo_source`（含只读 `symlink_paths` 与 `env` 透传）及零污染多语言 `patch_and_command` 隐藏验收（JUnit / Go test / pytest / TAP 解析与冲突测试路径自动复位）；
+  - 新增 `benchmarks/engine/local_cases.py` 与 CLI 子命令 `extract-local-case` / `validate-cases`（含带 `base_patch` 内置靶场的无补丁干净态必过反向校验），并将私有外仓目录 `benchmarks/local_cases/` 纳入 `.gitignore` 且提供脱敏模板 `benchmarks/local_cases.example/`；
+  - 新增 `D-01`（0 StaticAST 命中纯语义盲审，强制 `require_llm_recall` 与阻断误报上限）、`D-02`（干净 `HEAD` 内置跨模块联锁 Bug 与无高危关键词伪装）与 `D-03`（73 文件扩容大仓多租户隔离与双阶段资金预占架构迁移）。
+- **多维质量评分器升级**：`benchmarks/engine/grader.py` 新增缺陷评审全量/阻断级 Precision、StaticAST 与 LLM 独立召回拆分、改动侵入度与单测反弱化观测，并强化 `verify_workflow_integrity` 的别名/点号路径/`_in`/`by_profile` 路由契约校验。
+
+### 修复
+- **根治工作流“传话筒契约衰减”盲区（P0）**：在 `scripts/agy_pdd_workflow.py` 新增有界原始用户需求摘录 `_build_original_requirement_excerpt`（默认 `requirement_passthrough_max_chars=6000`，超长 PRD 自动保留后文签名/常量/契约行），静态注入 Plan Critic、Work Agent（含并行子工与冷重启前缀）及 Phase 4 双轴评审前缀（保持 Standards/Spec 字节对齐），并在 Planner 中禁止用 `(...)` 省略用户显式给出的公开签名、参数名与返回类型；修复后 73 文件大仓架构迁移 `D-03` 三档从 `0/3` 跃升至 `3/3 PASS`。
+- **修复离线轨迹分析器桌面端会话丢失与父子归并问题**：修复 `benchmarks/engine/transcript_analyzer.py` 多根目录 `brain_root` 覆盖导致桌面端会话静默丢弃的 Bug，实现父子会话 DAG 归并、元数据枚举白名单去噪，并新增 `--exclude-benchmarks` / `--no-group-children` 支持。
+- **清理工作流靶场硬编码并修复评分器与 `D-02` 校准问题**：移除 `agy_pdd_workflow.py` 中针对 `ledgerflow` 的专有硬编码；修复 `grader.py` 将预埋 `P1` 阻断缺陷升级标为 `P0` 时误判为「漏报 + 阻断误报」的双倍扣分（新增 `severity_escalated_ids` 透明观测，降级与 P2 误升仍严格拦截）；修正 `D-02` 隐藏测试 `quota_max_amount` 参数冲突。
+
+### 基准与工程化
+- **固化 `v2.2.2-discriminative` 官方 5 臂脱敏基线快照并刷新 README / `docs/benchmarks.md`**：
+  - [v2.2.2-discriminative.md](benchmarks/baselines/v2.2.2-discriminative.md)（[JSON](benchmarks/baselines/v2.2.2-discriminative.json)）涵盖 `baseline:neon-high`、`baseline:neon-medium`、`pdd:balanced-slim`、`pdd:economy`、`pdd:lean`，全量 **13/13 PASS**、`0 reboots`、`D-01` LLM 独立阻断召回 `100%`（BP `80%–100%`）；
+  - 正向 2 题（`D-02 + D-03`）较无评审 `baseline:neon-high` 降耗：`balanced` **`-16.9%`**、`economy` **`-31.7%`**、`lean` **`-41.5%`**（3 组权重方向 100% 一致）；较无评审 `baseline:neon-medium`：`economy` **`-16.1%`**、`lean` **`-28.1%`** 且端到端耗时更快；全量 3 题三档呈现清晰单调梯度（`balanced 3,090.2k` → `economy 2,514.6k (-18.6%)` → `lean 2,014.7k (-34.8%)`）。
+- **回归测试扩展至 32 组 E2E + 96 项基准单测**：`scripts/validate_plugin.py` 与 `benchmarks/tests/` 全量覆盖上述全部修复与 9 题公开套件防腐自检。
+
 ## [v2.2.2] - 2026-12-26
 
 ### 优化
@@ -187,7 +208,8 @@
 ### 新增
 - 重构为 Cache-First、Tier-Routed（S/M/L）、0-Token 本地门禁与 0-Token Python Gatekeeper 双轴评审闭环架构。
 
-[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.2.2...main
+[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.2.3...main
+[v2.2.3]: https://github.com/carrot1991/agy-pdd/compare/v2.2.2...v2.2.3
 [v2.2.2]: https://github.com/carrot1991/agy-pdd/compare/v2.2.1...v2.2.2
 [v2.2.1]: https://github.com/carrot1991/agy-pdd/compare/v2.2.0...v2.2.1
 [v2.2.0]: https://github.com/carrot1991/agy-pdd/compare/v2.1.6...v2.2.0

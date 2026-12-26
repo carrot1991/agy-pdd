@@ -5,7 +5,7 @@
   <p><em>Cache-First · Tier-Routed (S/M/L) · 0-Token Quality Gate · Independent Dual-Axis Code Review</em></p>
   <!-- plugin-badges:start -->
   <p>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.2.2-2563eb" height="20" alt="Release v2.2.2" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.2.3-2563eb" height="20" alt="Release v2.2.3" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
     <a href="scripts/agy_pdd_workflow.py"><img src="https://img.shields.io/badge/Python-3.10%2B%20Zero%20Deps-3776ab" height="20" alt="Python 3.10+ Zero Deps" /></a>
     <a href="docs/benchmarks.md"><img src="https://img.shields.io/badge/Benchmark-Up%20to%20--59.3%25%20Tokens-16a34a" height="20" alt="Benchmark Up to -59.3% Tokens" /></a>
@@ -41,16 +41,32 @@
 
 ## 实测效果
 
-基于内置的 6 题隔离靶场 `ledgerflow`（隐藏测试一票否决 + 100% 真实 `transcript.jsonl` 归因），三档全量 **18/18 PASS**、`X-01` 预埋 P0/P1 缺陷召回率 **100%**、**0 次上下文熔断**：
+所有基准均采用**隐藏测试 + 硬规范一票否决门禁**与 **100% 真实 `transcript.jsonl` 精确归因**，覆盖两套公开测试集（共 9 题，全部 **0 次上下文熔断**）：
 
-| 档位 / 对照 | 定位与适用场景 | 质量门禁 | 正向 4 题总消耗（较基线） | 正向 4 题总耗时 | 全量 6 题总消耗 |
+### 1. 高辨别度质量探针集（`discriminative` · 含 73 文件大仓架构迁移与零静检盲审）
+
+覆盖零 StaticAST 命中纯语义盲审（`D-01`）、无高危关键词模糊根因排查（`D-02`）及 73 文件 / ~93KB 生产补丁多租户+预占架构迁移（`D-03`），实测 **13/13 PASS**（[快照明细](benchmarks/baselines/v2.2.2-discriminative.md)）：
+
+| 档位 / 对照 | 质量门禁 | 正向 2 题消耗（`D-02+D-03`） | 较 `neon-high` | 较 `neon-medium` | 全量 3 题消耗（`D-01..D-03`） | 全量 3 题耗时 |
+|---|---:|---:|---:|---:|---:|---:|
+| `baseline:neon-high` | 2/2 PASS | `3,035.3k` (`732s`) | 基准 | +22.8% | — | — |
+| `baseline:neon-medium` | 2/2 PASS | `2,471.2k` (`594s`) | `-18.6%` | 基准 | — | — |
+| **`balanced`**（默认） | **3/3 PASS** | **`2,522.2k`** (`693s`) | **`-16.9%`** | `+2.1%` *(高输出 `-4.6%`)* | **`3,090.2k`** | `898s` |
+| **`economy`**（省额） | **3/3 PASS** | **`2,073.0k`** (`583s`) | **`-31.7%`** | **`-16.1%`** | **`2,514.6k`** (`-18.6%`) | `783s` (`-12.8%`) |
+| **`lean`**（极省） | **3/3 PASS** | **`1,776.2k`** (`585s`) | **`-41.5%`** | **`-28.1%`** | **`2,014.7k`** (`-34.8%`) | `746s` (`-16.9%`) |
+
+### 2. 核心回归集（`core` · 6 题 S/M/L/专项闭环）
+
+三档全量 **18/18 PASS**、`X-01` 预埋 P0/P1 缺陷召回率 **100%**：
+
+| 档位 / 对照 | 定位与适用场景 | 质量门禁 | 正向 4 题总消耗（较 `neon-high`） | 正向 4 题总耗时 | 全量 6 题总消耗 |
 |---|---|---:|---:|---:|---:|
 | `baseline:neon-high` | 无评审裸跑顶配对照基线 | 4/4 PASS | `3,242.6k` | `794s` | — |
 | **`balanced`**（默认） | 日常主力开发，质量与成本兼得 | **6/6 PASS** | **`2,202.2k` (`-32.1%`)** | **`785s` (`-1.1%`)** | **`2,648.4k`** (`954s`) |
 | **`economy`** | 常规迭代，优先节省高档模型额度 | **6/6 PASS** | **`2,041.2k` (`-37.1%`)** | **`703s` (`-11.4%`)** | **`2,477.1k`** (`866s`) |
 | **`lean`** | 轻量修复/高频开发，极致性价比 | **6/6 PASS** | **`1,320.8k` (`-59.3%`)** | **`498s` (`-37.3%`)** | **`1,644.9k`** (`626s`) |
 
-> 即使在 `balanced` 默认档完整保留 `Neon High` 独立双轴评审的前提下，正向 4 题单题成本依然**全部低于无评审裸跑基线**，且 3 组计价权重敏感性测试方向 100% 一致。
+> 即使在 73 文件大仓架构迁移触发并行 Scout + 双独立并行评审 + R2 拦截返工的情况下，`balanced` 仍比无评审 `neon-high` 省 **`-16.9%`**，`economy` / `lean` 甚至比无评审 `neon-medium` 分别省 **`-16.1%`** / **`-28.1%`** 且端到端耗时更快，3 组计价权重敏感性方向 100% 一致。
 >
 > 👉 查看完整分题实测数据、3 组权重敏感性分析与本地复现命令：**[基准测试与效果量化](docs/benchmarks.md)** ｜ **[基准框架手册](benchmarks/README.md)**
 
@@ -128,7 +144,7 @@ Phase 6 (极省自动收尾) ◀── Phase 4-5 (独立双轴评审 & 修复) �
 | **[架构与模型路由](docs/architecture.md)** | 核心理念、6 阶段闭环全图、S/M/L 分级模型路由矩阵、双通道机制与插件组件一览 |
 | **[参数配置与进阶用法](docs/configuration.md)** | 全量 `Args` 参数参考、典型配置示例、断点续跑、极简子 Agent 与 P2 顺手修复闭环 |
 | **[基准测试与效果量化](docs/benchmarks.md)** | 各档位分题实测对比表、3 组权重敏感性分析、脱敏快照索引与本地复现命令 |
-| **[基准测试框架手册](benchmarks/README.md)** | 6 题隔离靶场 `ledgerflow`、一票否决质量门禁与 7 个 `benchmark.py` CLI 子命令 |
+| **[基准测试框架手册](benchmarks/README.md)** | 9 题公开场景（`core` + `discriminative`）、多语言外仓重放、一票否决门禁与 9 个 `benchmark.py` 子命令 |
 | **[本地校验与版本发布](docs/development.md)** | 结构与 32 组 E2E 回归校验、SemVer 发版流程与参与贡献指南 |
 | **[变更日志](CHANGELOG.md)** | 遵循 Keep a Changelog 规范的完整版本发布历史 |
 
@@ -136,11 +152,11 @@ Phase 6 (极省自动收尾) ◀── Phase 4-5 (独立双轴评审 & 修复) �
 
 ## 最新动态
 
-### v2.2.2
+### v2.2.3
 
-- **Tier M `balanced` 五项零降质降本提速**：放宽 Tier M 单 Turn 双轴合并与热会话 R2 单 Turn 合并复审；新增 0-Token 同仓被调契约预注入（AST + ABC 子类穿透）与带反弱化熔断的超大单测 Diff 摘要；跨层原子性契约左移至 Planner 与 Work R1；R2+ 改为逐文件真实源码增量 Diff，并支持两阶段余量小文件 `COMPLETE` 合并与非 `quality` 0-Token 报告渲染。
-- **基准实测全面反超无评审基线**：`balanced` 全量 6/6 PASS、`0 reboots`、`X-01` 缺陷召回率 `100%`，正向 4 题单题成本全部低于无评审裸跑基线（合计 `-32.1%`、总耗时 `-1.1%`）。
-- **基准引擎并发加速与校验扩容**：`scripts/benchmark.py run` 支持 `--workers` 多线程隔离并发回归，`scripts/validate_plugin.py` 覆盖 32 组全链路 E2E 与 80 项基准单测。
+- **根治规划→实施→评审“传话筒契约衰减”**：新增有界原始用户需求静态透传（`requirement_passthrough_max_chars=6000`，超长自动保留签名/常量/契约行），同步注入 Plan Critic、Work Agent 与双轴评审前缀（保持 Standards/Spec 字节对齐），并在 Planner 中禁止用 `(...)` 省略显式公开签名。实测 73 文件大仓迁移 `D-03` 三档由修复前 `0/3` 跃升至 **`3/3 PASS`**。
+- **档位快捷入口与防绕过闭环约束**：新增 `/agy-pdd-lean`、`/agy-pdd-economy`、`/agy-pdd-quality` 轻量快捷指令并强化主会话防绕过编排闭环硬约束，同时将架构、配置、基准与发版文档拆分至 `docs/`。
+- **高辨别度探针集（`D-01/D-02/D-03`）、多语言外仓重放与权威新基线**：新增 3 题高辨别度探针与 `extract-local-case` / `validate-cases` 多语言外仓重放引擎（支持 Java/Go/Python）；修复离线分析器父子会话 DAG 归并并升级多维评分器（Precision、LLM 独立召回、反弱化观测与 `P1→P0` 升格友好匹配）；固化 **`v2.2.2-discriminative`** 5 臂 13/13 全绿正式基线（新增 `baseline:neon-medium` 对照，`economy` / `lean` 较 `neon-medium` 分别省 `-16.1%` / `-28.1%` 且更快）。
 
 完整历史版本记录请查阅 **[CHANGELOG.md](CHANGELOG.md)**。
 

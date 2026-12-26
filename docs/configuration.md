@@ -64,6 +64,7 @@
 | | `p2_light_work_max_items` | `2` | 轻量 `p2_fix_mode` 续跑（选修 `<= 2` 项、非 `quality`、无显式覆盖）自动降档 `Helium Medium` 锁模（`<= 0` 关闭全部 P2 降档） |
 | | `p2_light_work_localized_max_items` | `4` | `3–4` 项单点微调 P2（精确行号、`<=30` 行跨度、生产文件 `<=3`、无重构/并发高危词）自动降档 `Helium Medium` 上限 |
 | | `recheck_standards_max_chars` | `4000` | 复审轻量化与 `p2_fix_mode` 冷启动前缀的紧凑规范摘要字符预算（低预算按文件配额裁剪，低优文档单行索引） |
+| | `requirement_passthrough_max_chars` | `6000` | 向 Plan Critic、Work Agent 与双轴评审前缀静态透传原始用户需求的字符预算（超长时自动保留后文显式签名/常量/契约行，防 Planner 缩写导致签名衰减，`<= 0` 关闭） |
 | **P2 与收尾** | `p2_fix_all` / `p2_fix_items` | `False` / `[]` | P2 顺手修复续跑闭环（支持 1-based 序号、`P2-N` 与文本匹配） |
 | | `p2_reviewer_model` | `""` | 可选覆盖 P2 复审 `p2_reviewer` 独立降档模型（默认按矩阵路由） |
 | | `p2_single_turn_max_bytes` | `30000` | `p2_fix_mode` 首轮真实增量 diff ≤30KB 或生产增量 ≤`p2_single_turn_prod_max_bytes` 时走 `single-session-single-turn-combined` 单 Turn 合并双轴复审，超限或 R+1 回退平滑切换 `single-session-two-turn` |

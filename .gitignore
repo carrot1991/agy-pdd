@@ -19,3 +19,4 @@ venv/
 
 # Benchmark raw runs and temporary fixtures
 benchmarks/runs/
+benchmarks/local_cases/

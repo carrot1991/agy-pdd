@@ -38,7 +38,7 @@ _META_BULLET_RE = re.compile(
     re.IGNORECASE,
 )
 _FILE_LOC_RE = re.compile(
-    r"""(?:^|[\s`(\['"*:：])([A-Za-z0-9_.\-/]+\.py)(?::(\d+)(?:-(\d+))?)?"""
+    r"""(?:^|[\s`(\['"*:：])([A-Za-z0-9_.\-/]+\.(?:py|java|go|ts|tsx|js|jsx|vue))(?::(\d+)(?:-(\d+))?)?"""
 )
 _STATIC_AST_TAG_RE = re.compile(r"\[StaticAST:[^\]]+\]", re.IGNORECASE)
 _TEST_FILE_RE = re.compile(
@@ -395,6 +395,354 @@ def run_hidden_tests(
             return_code=proc.returncode,
             timed_out=False,
             raw_stderr=(proc.stderr or "")[-2000:],
+        )
+
+
+_JUNIT_SUMMARY_RE = re.compile(
+    r"Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)"
+)
+_GO_PASS_RE = re.compile(r"^\s*---\s+PASS:\s+(\S+)", re.MULTILINE)
+_GO_FAIL_RE = re.compile(r"^\s*---\s+FAIL:\s+(\S+)", re.MULTILINE)
+_GO_SKIP_RE = re.compile(r"^\s*---\s+SKIP:\s+(\S+)", re.MULTILINE)
+_PYTEST_COUNT_RE = re.compile(r"\b(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed)\b")
+_NODE_TAP_TESTS_RE = re.compile(r"^#\s+tests\s+(\d+)", re.MULTILINE)
+_NODE_TAP_PASS_RE = re.compile(r"^#\s+pass\s+(\d+)", re.MULTILINE)
+_NODE_TAP_FAIL_RE = re.compile(r"^#\s+fail\s+(\d+)", re.MULTILINE)
+_NODE_TAP_SKIP_RE = re.compile(r"^#\s+skipped\s+(\d+)", re.MULTILINE)
+_DIFF_GIT_PATH_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$")
+
+
+def _expand_env_map(raw_env: Any) -> dict[str, str]:
+    if not isinstance(raw_env, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw_env.items():
+        if isinstance(k, str) and k.strip() and isinstance(v, str):
+            out[k.strip()] = os.path.expanduser(os.path.expandvars(v))
+    return out
+
+
+def _extract_patch_target_paths(patch_text: str) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for line in patch_text.splitlines():
+        m = _DIFF_GIT_PATH_RE.match(line.strip())
+        if not m:
+            continue
+        for raw_p in (m.group(1), m.group(2)):
+            cleaned = raw_p.strip().strip('"').replace("\\", "/")
+            if cleaned and cleaned != "/dev/null" and cleaned not in seen:
+                seen.add(cleaned)
+                paths.append(cleaned)
+    return paths
+
+
+def _parse_command_test_counts(
+    output: str,
+    *,
+    parser: str,
+    returncode: int,
+    command: str,
+) -> tuple[int, int, int, int, int, list[dict[str, str]]]:
+    """Parse (total, passed, failed, errors, skipped, failures) from multi-language test output."""
+    mode = (parser or "auto").strip().lower()
+    order = (
+        ("junit", "go_test", "pytest", "node_tap")
+        if mode == "auto"
+        else (mode,)
+    )
+    failures: list[dict[str, str]] = []
+
+    for candidate in order:
+        if candidate == "junit":
+            # Prefer Maven Surefire aggregate block under "Results:" to avoid double-counting
+            search_text = output
+            idx = output.rfind("Results:")
+            if idx != -1:
+                tail = output[idx:]
+                if _JUNIT_SUMMARY_RE.search(tail):
+                    search_text = tail
+            matches = list(_JUNIT_SUMMARY_RE.finditer(search_text))
+            if matches:
+                # If multiple Maven modules printed Results blocks, take the final match per block
+                last = matches[-1]
+                total = int(last.group(1))
+                failed = int(last.group(2))
+                errors = int(last.group(3))
+                skipped = int(last.group(4))
+                passed = max(0, total - failed - errors - skipped)
+                if failed > 0 or errors > 0 or returncode != 0:
+                    failures.append(
+                        {
+                            "test": command[:120],
+                            "kind": "failure" if failed else "error",
+                            "message": output.strip()[-800:],
+                        }
+                    )
+                return total, passed, failed, errors, skipped, failures
+
+        elif candidate == "go_test":
+            passes = _GO_PASS_RE.findall(output)
+            fails = _GO_FAIL_RE.findall(output)
+            skips = _GO_SKIP_RE.findall(output)
+            if passes or fails or skips:
+                total = len(passes) + len(fails) + len(skips)
+                for fn in fails[:20]:
+                    failures.append({"test": fn, "kind": "failure", "message": f"go test failed: {fn}"})
+                if returncode != 0 and not fails:
+                    failures.append(
+                        {
+                            "test": command[:120],
+                            "kind": "error",
+                            "message": output.strip()[-800:],
+                        }
+                    )
+                return total, len(passes), len(fails), (1 if returncode != 0 and not fails else 0), len(skips), failures
+
+        elif candidate == "pytest":
+            counts: dict[str, int] = {}
+            for line in reversed(output.splitlines()):
+                if "===" in line and ("passed" in line or "failed" in line or "error" in line):
+                    for num_s, label in _PYTEST_COUNT_RE.findall(line):
+                        key = "error" if label.startswith("error") else label
+                        counts[key] = counts.get(key, 0) + int(num_s)
+                    if counts:
+                        break
+            if counts:
+                passed = counts.get("passed", 0)
+                failed = counts.get("failed", 0)
+                errors = counts.get("error", 0)
+                skipped = counts.get("skipped", 0)
+                total = passed + failed + errors + skipped
+                if failed or errors or returncode != 0:
+                    failures.append(
+                        {
+                            "test": command[:120],
+                            "kind": "failure" if failed else "error",
+                            "message": output.strip()[-800:],
+                        }
+                    )
+                return total, passed, failed, errors, skipped, failures
+
+        elif candidate == "node_tap":
+            m_tot = _NODE_TAP_TESTS_RE.findall(output)
+            m_pass = _NODE_TAP_PASS_RE.findall(output)
+            m_fail = _NODE_TAP_FAIL_RE.findall(output)
+            m_skip = _NODE_TAP_SKIP_RE.findall(output)
+            if m_tot:
+                total = sum(int(x) for x in m_tot)
+                passed = sum(int(x) for x in m_pass)
+                failed = sum(int(x) for x in m_fail)
+                skipped = sum(int(x) for x in m_skip)
+                if failed or returncode != 0:
+                    failures.append(
+                        {
+                            "test": command[:120],
+                            "kind": "failure",
+                            "message": output.strip()[-800:],
+                        }
+                    )
+                return total, passed, failed, 0, skipped, failures
+
+    # Fallback: exit_code mode
+    if returncode == 0:
+        return 1, 1, 0, 0, 0, []
+    return (
+        1,
+        0,
+        1,
+        0,
+        0,
+        [
+            {
+                "test": command[:120],
+                "kind": "failure",
+                "message": (output.strip() or f"command exited with rc={returncode}")[-800:],
+            }
+        ],
+    )
+
+
+def run_patch_and_command_hidden_tests(
+    workspace_dir: Path | str,
+    case_spec: CaseSpec,
+    case_dir: Path | str,
+    *,
+    timeout_seconds: int = 180,
+) -> HiddenTestSummary:
+    """Run multi-language hidden verification in a zero-pollution temporary workspace copy."""
+    ws = Path(workspace_dir).resolve()
+    cdir = Path(case_dir).resolve()
+    if not ws.is_dir():
+        raise GraderError(f"workspace_dir does not exist: {ws}")
+
+    hv = case_spec.hidden_verification or {}
+    commands = [str(c) for c in (hv.get("commands") or []) if str(c).strip()]
+    if not commands:
+        raise GraderError(
+            f"case {case_spec.case_id}: hidden_verification.commands must be non-empty"
+        )
+    parser = str(hv.get("parser") or "auto")
+    test_patch_rel = hv.get("test_patch")
+    test_files_dir_rel = hv.get("test_files_dir")
+
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="agy_pdd_cmd_grade_") as tmp_dir:
+        grade_ws = Path(tmp_dir) / "repo"
+        shutil.copytree(
+            ws,
+            grade_ws,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".handoff"),
+        )
+
+        # 1. Apply ground-truth hidden test patch (skip if already applied; else reset colliding paths to root)
+        if test_patch_rel:
+            patch_path = (cdir / str(test_patch_rel)).resolve()
+            if not patch_path.is_file():
+                raise GraderError(f"hidden test_patch not found: {patch_path}")
+            rev_check = _run_git(grade_ws, ["apply", "--reverse", "--check", str(patch_path)])
+            if rev_check.returncode != 0:
+                patch_text = patch_path.read_text(encoding="utf-8")
+                target_paths = _extract_patch_target_paths(patch_text)
+                if _is_git_repo(grade_ws) and target_paths:
+                    roots_proc = _run_git(grade_ws, ["rev-list", "--max-parents=0", "HEAD"])
+                    root_sha = (
+                        [r.strip() for r in roots_proc.stdout.splitlines() if r.strip()][-1]
+                        if roots_proc.returncode == 0 and roots_proc.stdout.strip()
+                        else "HEAD"
+                    )
+                    for rel in target_paths:
+                        ls_proc = _run_git(grade_ws, ["ls-tree", "-r", "--name-only", root_sha, "--", rel])
+                        if ls_proc.returncode == 0 and ls_proc.stdout.strip():
+                            _run_git(grade_ws, ["checkout", root_sha, "--", rel])
+                        else:
+                            colliding = grade_ws / rel
+                            if colliding.is_file() or colliding.is_symlink():
+                                colliding.unlink()
+                rev_after_reset = _run_git(grade_ws, ["apply", "--reverse", "--check", str(patch_path)])
+                if rev_after_reset.returncode != 0:
+                    apply_proc = _run_git(grade_ws, ["apply", "--whitespace=nowarn", str(patch_path)])
+                    if apply_proc.returncode != 0:
+                        elapsed = time.monotonic() - start
+                        return HiddenTestSummary(
+                            passed=False,
+                            total=0,
+                            passed_count=0,
+                            failed_count=0,
+                            error_count=1,
+                            skipped_count=0,
+                            failures=[
+                                {
+                                    "test": "<hidden_test_patch>",
+                                    "kind": "error",
+                                    "message": f"failed to apply hidden test_patch: {(apply_proc.stderr or apply_proc.stdout).strip()[-600:]}",
+                                }
+                            ],
+                            duration_seconds=round(elapsed, 4),
+                            return_code=apply_proc.returncode,
+                            timed_out=False,
+                            raw_stderr=(apply_proc.stderr or "")[-2000:],
+                        )
+
+        # 2. Optional test_files_dir overlay
+        if test_files_dir_rel:
+            tdir = (cdir / str(test_files_dir_rel)).resolve()
+            if not tdir.is_dir():
+                raise GraderError(f"hidden test_files_dir not found: {tdir}")
+            for root, dirs, files in os.walk(tdir):
+                dirs[:] = [d for d in dirs if d != "__pycache__"]
+                rel_root = Path(root).relative_to(tdir)
+                dst_dir = grade_ws / rel_root
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                for fname in files:
+                    if fname.endswith(".pyc"):
+                        continue
+                    shutil.copy2(Path(root) / fname, dst_dir / fname)
+
+        # 3. Build merged environment (os.environ -> repo_source.env -> hidden_verification.env)
+        env = dict(os.environ)
+        env.update(_expand_env_map((case_spec.repo_source or {}).get("env")))
+        env.update(_expand_env_map(hv.get("env")))
+
+        total = 0
+        passed_count = 0
+        failed_count = 0
+        error_count = 0
+        skipped_count = 0
+        all_failures: list[dict[str, str]] = []
+        last_rc = 0
+        stderr_chunks: list[str] = []
+        all_ok = True
+
+        for cmd in commands:
+            remaining = max(5.0, float(timeout_seconds) - (time.monotonic() - start))
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=str(grade_ws),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                )
+            except subprocess.TimeoutExpired as exc:
+                elapsed = time.monotonic() - start
+                stderr_tail = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+                return HiddenTestSummary(
+                    passed=False,
+                    total=total,
+                    passed_count=passed_count,
+                    failed_count=failed_count,
+                    error_count=error_count + 1,
+                    skipped_count=skipped_count,
+                    failures=[
+                        *all_failures,
+                        {
+                            "test": cmd[:120],
+                            "kind": "timeout",
+                            "message": f"timed out after {timeout_seconds}s",
+                        },
+                    ],
+                    duration_seconds=round(elapsed, 4),
+                    return_code=-1,
+                    timed_out=True,
+                    raw_stderr=stderr_tail[-2000:],
+                )
+
+            last_rc = proc.returncode
+            combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            if proc.stderr:
+                stderr_chunks.append(proc.stderr[-1000:])
+            c_tot, c_pass, c_fail, c_err, c_skip, c_failures = _parse_command_test_counts(
+                combined,
+                parser=parser,
+                returncode=proc.returncode,
+                command=cmd,
+            )
+            total += c_tot
+            passed_count += c_pass
+            failed_count += c_fail
+            error_count += c_err
+            skipped_count += c_skip
+            all_failures.extend(c_failures)
+            if proc.returncode != 0 or c_fail > 0 or c_err > 0:
+                all_ok = False
+
+        elapsed = time.monotonic() - start
+        return HiddenTestSummary(
+            passed=all_ok and total > 0,
+            total=total,
+            passed_count=passed_count,
+            failed_count=failed_count,
+            error_count=error_count,
+            skipped_count=skipped_count,
+            failures=all_failures,
+            duration_seconds=round(elapsed, 4),
+            return_code=last_rc,
+            timed_out=False,
+            raw_stderr="\n".join(stderr_chunks)[-2000:],
         )
 
 
@@ -805,6 +1153,45 @@ def run_standards_and_hygiene(
                         "rule": "standards_script_timeout",
                         "file": case_spec.standards_check_script,
                         "message": f"standards check script timed out after {timeout_seconds}s",
+                    }
+                )
+
+    hv = case_spec.hidden_verification or {}
+    std_cmds = [str(c) for c in (hv.get("standards_commands") or []) if str(c).strip()]
+    if std_cmds:
+        cmd_env = dict(os.environ)
+        cmd_env.update(_expand_env_map((case_spec.repo_source or {}).get("env")))
+        cmd_env.update(_expand_env_map(hv.get("env")))
+        checks.append("standards_commands")
+        for idx, cmd in enumerate(std_cmds, start=1):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=str(ws),
+                    env=cmd_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                script_passed = False
+                violations.append(
+                    {
+                        "rule": "standards_command_timeout",
+                        "file": f"standards_commands[{idx}]",
+                        "message": f"standards command timed out after {timeout_seconds}s: {cmd[:120]}",
+                    }
+                )
+                continue
+            if proc.returncode != 0:
+                script_passed = False
+                detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-400:]
+                violations.append(
+                    {
+                        "rule": "standards_command_failed",
+                        "file": f"standards_commands[{idx}]",
+                        "message": detail or f"command exited with rc={proc.returncode}: {cmd[:120]}",
                     }
                 )
 
@@ -1391,16 +1778,29 @@ def grade_workspace(
     cdir = Path(case_dir).resolve()
     arm_spec = _resolve_arm(arm)
 
+    hv = case_spec.hidden_verification or {}
+    hv_mode = str(hv.get("mode") or "python_unittest").strip().lower()
+    default_hidden_timeout = int(hv.get("timeout_seconds") or max(30, min(180, int(case_spec.timeout_seconds))))
     hidden_timeout = (
         int(timeout_seconds)
         if timeout_seconds is not None
-        else max(30, min(120, int(case_spec.timeout_seconds)))
+        else default_hidden_timeout
     )
-    hidden_res = run_hidden_tests(
-        ws,
-        cdir / case_spec.hidden_tests_dir,
-        timeout_seconds=hidden_timeout,
-    )
+    if hv_mode == "patch_and_command":
+        hidden_res = run_patch_and_command_hidden_tests(
+            ws,
+            case_spec,
+            cdir,
+            timeout_seconds=hidden_timeout,
+        )
+    else:
+        if not case_spec.hidden_tests_dir:
+            raise GraderError(f"case {case_spec.case_id}: missing hidden_tests_dir")
+        hidden_res = run_hidden_tests(
+            ws,
+            cdir / case_spec.hidden_tests_dir,
+            timeout_seconds=hidden_timeout,
+        )
     standards_res = run_standards_and_hygiene(ws, case_spec, cdir)
     change_metrics = _collect_change_hygiene_metrics(ws, case_spec)
 

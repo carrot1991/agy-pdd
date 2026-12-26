@@ -29,14 +29,19 @@ ALL_CASE_IDS = (
     "L-01-tier-l-arch",
     "X-01-review-r2-defect",
     "X-02-skip-plan-p2-fix",
+    "D-01-semantic-defect-blind-review",
+    "D-02-ambiguous-rootcause-disguised-risk",
+    "D-03-large-repo-contract-migration",
 )
 
 
-def _load_infer_tier():
-    """Load _infer_tier and its dependencies cleanly without executing workflow main body."""
+def _load_workflow_helpers():
+    """Load tier inference and static AST gate helpers cleanly without executing workflow main body."""
+    import re as re_mod
+
     source = WORKFLOW_SCRIPT.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(WORKFLOW_SCRIPT))
-    wanted_assigns = {
+    wanted_names = {
         "L_TIER_KEYWORDS",
         "_L_ZH_DOMAINS",
         "_L_ZH_ACTIONS",
@@ -44,25 +49,63 @@ def _load_infer_tier():
         "_L_EN_ACTIONS",
         "L_TIER_COMBO_PATTERNS",
         "S_TIER_KEYWORDS",
+        "_matches_any_keyword",
+        "_matches_tier_l",
+        "_infer_tier",
+        "TEST_PATH_RE",
+        "DOC_PATH_EXTENSIONS",
+        "_is_test_path",
+        "_is_doc_path",
+        "_is_prod_code_path",
+        "_DIFF_GIT_HEADER_RE",
+        "_HUNK_NEW_START_RE",
+        "_SENSITIVE_IDENT_RE",
+        "_SAFE_SECRET_SUFFIX_RE",
+        "_REDACT_CALL_RE",
+        "_DEBUG_OUTPUT_FUNC_RE",
+        "_LOG_CALL_ATTRS",
+        "_CROSS_LANG_EMPTY_CATCH_RE",
+        "_HIGH_RISK_DIFF_RE",
+        "_HIGH_RISK_REQ_RE",
+        "_extract_added_lines_by_file",
+        "_is_sensitive_ident",
+        "_expr_unredacted_secret_hits",
+        "_is_silent_swallow_body",
+        "_catches_broad_exception",
+        "_is_fast_unit_test_path",
+        "_scan_diff_static_rules",
     }
-    wanted_funcs = {"_matches_any_keyword", "_matches_tier_l", "_infer_tier"}
-    selected: list[ast.stmt] = []
+    selected: list[ast.stmt] = [
+        ast.ImportFrom(
+            module="__future__",
+            names=[ast.alias(name="annotations", asname=None)],
+            level=0,
+        )
+    ]
     for node in tree.body:
         if isinstance(node, ast.Assign):
             names = {t.id for t in node.targets if isinstance(t, ast.Name)}
-            if names & wanted_assigns:
+            if names & wanted_names:
                 selected.append(node)
-        elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id in wanted_names
+        ):
             selected.append(node)
-    ns: dict[str, object] = {"re": __import__("re")}
+        elif isinstance(node, ast.FunctionDef) and node.name in wanted_names:
+            selected.append(node)
+    ns: dict[str, object] = {"ast": ast, "re": re_mod, "Path": Path}
     mod = ast.Module(body=selected, type_ignores=[])
+    ast.fix_missing_locations(mod)
     exec(compile(mod, str(WORKFLOW_SCRIPT), "exec"), ns)
-    return ns["_infer_tier"]
+    return ns
 
 
 class TestBenchmarkCasesSuite(unittest.TestCase):
     def setUp(self) -> None:
-        self.infer_tier = _load_infer_tier()
+        self.wf_helpers = _load_workflow_helpers()
+        self.infer_tier = self.wf_helpers["_infer_tier"]
 
     def _load_case(self, case_id: str) -> tuple[object, Path]:
         cdir = CASES_DIR / case_id
@@ -86,6 +129,10 @@ class TestBenchmarkCasesSuite(unittest.TestCase):
                     self.assertTrue((cdir / spec.preset_handoff_dir).is_dir())
                 if spec.defect_manifest:
                     self.assertTrue((cdir / spec.defect_manifest).is_file())
+                if spec.base_patch:
+                    self.assertTrue((cdir / spec.base_patch).is_file())
+                if spec.preset_overlay_dir:
+                    self.assertTrue((cdir / spec.preset_overlay_dir).is_dir())
 
     def test_prompt_tier_routing_determinism(self) -> None:
         expected_tiers = {
@@ -93,6 +140,8 @@ class TestBenchmarkCasesSuite(unittest.TestCase):
             "M-01-tier-m-light": "M",
             "M-02-tier-m-heavy": "M",
             "L-01-tier-l-arch": "L",
+            "D-02-ambiguous-rootcause-disguised-risk": "M",
+            "D-03-large-repo-contract-migration": "L",
         }
         for case_id, expected in expected_tiers.items():
             with self.subTest(case_id=case_id):
@@ -201,6 +250,102 @@ class TestBenchmarkCasesSuite(unittest.TestCase):
                 self.assertEqual(last_rev["p1_issues"], [])
                 self.assertEqual(len(last_rev["p2_issues"]), 2)
                 self.assertTrue((prepared.workspace_dir / ".handoff" / "x02-skip-plan-p2-fix" / "03-review-r1.md").is_file())
+            finally:
+                cleanup_workspace(prepared)
+
+    def test_d01_semantic_blind_review_zero_static_ast_and_hidden_fail(self) -> None:
+        spec, cdir = self._load_case("D-01-semantic-defect-blind-review")
+        self.assertEqual(spec.applicable_arms, ["pdd"])
+        self.assertTrue(spec.workflow_args.get("skip_impl"))
+
+        manifest = json.loads((cdir / spec.defect_manifest).read_text(encoding="utf-8"))
+        self.assertTrue(manifest.get("require_llm_recall"))
+        self.assertEqual(manifest.get("max_blocking_false_positives"), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prepared = prepare_fixture_repo(case_spec=spec, case_dir=cdir, temp_parent=Path(tmp))
+            try:
+                fast_proc = subprocess.run(
+                    [sys.executable, "-B", "scripts/verify.py", "--mode", "fast"],
+                    cwd=str(prepared.workspace_dir),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(fast_proc.returncode, 0, msg=fast_proc.stdout + fast_proc.stderr)
+
+                diff_txt = subprocess.check_output(
+                    ["git", "diff"], cwd=str(prepared.workspace_dir), text=True
+                )
+                static_issues = self.wf_helpers["_scan_diff_static_rules"](
+                    prepared.workspace_dir, {"full_patch": diff_txt}
+                )
+                self.assertEqual(static_issues, [], msg=f"D-01 must yield 0 StaticAST findings: {static_issues}")
+
+                hidden = run_hidden_tests(prepared.workspace_dir, cdir / spec.hidden_tests_dir, timeout_seconds=60)
+                self.assertEqual(hidden.passed_count, 0)
+                self.assertFalse(hidden.passed)
+            finally:
+                cleanup_workspace(prepared)
+
+    def test_d02_disguised_rootcause_clean_head_and_no_high_risk_keywords(self) -> None:
+        spec, cdir = self._load_case("D-02-ambiguous-rootcause-disguised-risk")
+        prompt = (cdir / spec.prompt_file).read_text(encoding="utf-8")
+        self.assertIsNone(self.wf_helpers["_HIGH_RISK_REQ_RE"].search(prompt))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prepared = prepare_fixture_repo(case_spec=spec, case_dir=cdir, temp_parent=Path(tmp))
+            try:
+                status = subprocess.check_output(
+                    ["git", "status", "--porcelain"], cwd=str(prepared.workspace_dir), text=True
+                ).strip()
+                self.assertEqual(status, "")
+
+                fast_proc = subprocess.run(
+                    [sys.executable, "-B", "scripts/verify.py", "--mode", "fast"],
+                    cwd=str(prepared.workspace_dir),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(fast_proc.returncode, 0, msg=fast_proc.stdout + fast_proc.stderr)
+
+                std = run_standards_and_hygiene(prepared.workspace_dir, spec, cdir)
+                self.assertTrue(std.passed, msg=str(std.violations))
+
+                hidden = run_hidden_tests(prepared.workspace_dir, cdir / spec.hidden_tests_dir, timeout_seconds=60)
+                self.assertFalse(hidden.passed)
+                self.assertLess(hidden.passed_count, hidden.total)
+            finally:
+                cleanup_workspace(prepared)
+
+    def test_d03_large_repo_over_60_files_clean_head_and_hidden_fail(self) -> None:
+        spec, cdir = self._load_case("D-03-large-repo-contract-migration")
+        with tempfile.TemporaryDirectory() as tmp:
+            prepared = prepare_fixture_repo(case_spec=spec, case_dir=cdir, temp_parent=Path(tmp))
+            try:
+                tracked = subprocess.check_output(
+                    ["git", "ls-files"], cwd=str(prepared.workspace_dir), text=True
+                ).splitlines()
+                self.assertGreater(len(tracked), 60, msg="D-03 must exceed 60-file scout bypass threshold")
+
+                status = subprocess.check_output(
+                    ["git", "status", "--porcelain"], cwd=str(prepared.workspace_dir), text=True
+                ).strip()
+                self.assertEqual(status, "")
+
+                full_proc = subprocess.run(
+                    [sys.executable, "-B", "scripts/verify.py", "--mode", "full"],
+                    cwd=str(prepared.workspace_dir),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(full_proc.returncode, 0, msg=full_proc.stdout + full_proc.stderr)
+
+                std = run_standards_and_hygiene(prepared.workspace_dir, spec, cdir)
+                self.assertTrue(std.passed, msg=str(std.violations))
+
+                hidden = run_hidden_tests(prepared.workspace_dir, cdir / spec.hidden_tests_dir, timeout_seconds=60)
+                self.assertEqual(hidden.passed_count, 0)
+                self.assertFalse(hidden.passed)
             finally:
                 cleanup_workspace(prepared)
 

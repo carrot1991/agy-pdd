@@ -24,6 +24,19 @@ VALID_CASE_KINDS: tuple[str, ...] = (
 )
 VALID_ARM_KINDS: tuple[str, ...] = ("pdd", "baseline")
 VALID_PDD_PROFILES: tuple[str, ...] = ("balanced", "economy", "lean", "quality")
+VALID_REPO_MODES: tuple[str, ...] = ("fixture", "external")
+VALID_HIDDEN_VERIFICATION_MODES: tuple[str, ...] = (
+    "python_unittest",
+    "patch_and_command",
+)
+VALID_HIDDEN_TEST_PARSERS: tuple[str, ...] = (
+    "auto",
+    "junit",
+    "go_test",
+    "pytest",
+    "node_tap",
+    "exit_code",
+)
 
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/\-^~]+$")
 _INT_RE = re.compile(r"^-?\d+$")
@@ -200,7 +213,7 @@ class CaseSpec:
     kind: str
     suite_tags: list[str]
     prompt_file: str
-    hidden_tests_dir: str
+    hidden_tests_dir: str | None = None
     standards_check_script: str | None = None
     timeout_seconds: int = 600
     preset_dirty_files: dict[str, str] = field(default_factory=dict)
@@ -210,6 +223,10 @@ class CaseSpec:
     expected_routing_hints: dict[str, Any] = field(default_factory=dict)
     workflow_args: dict[str, Any] = field(default_factory=dict)
     applicable_arms: list[str] = field(default_factory=list)
+    base_patch: str | None = None
+    preset_overlay_dir: str | None = None
+    repo_source: dict[str, Any] = field(default_factory=dict)
+    hidden_verification: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -630,6 +647,113 @@ def _is_valid_git_ref(ref: str) -> bool:
     return bool(_GIT_REF_RE.match(ref))
 
 
+def _validate_str_map(value: Any, key: str) -> dict[str, str]:
+    raw = _validate_dict(value, key)
+    result: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            raise SchemaValidationError(f"field '{key}' keys must be non-empty strings")
+        if not isinstance(v, str):
+            raise SchemaValidationError(f"field '{key}[{k!r}]' must be a string")
+        result[k.strip()] = v
+    return result
+
+
+def _validate_repo_source(value: Any) -> dict[str, Any]:
+    raw = _validate_dict(value, "repo_source")
+    if not raw:
+        return {}
+    default_mode = "external" if raw.get("repo_path") else "fixture"
+    mode = str(raw.get("mode") or default_mode).strip().lower()
+    if mode not in VALID_REPO_MODES:
+        raise SchemaValidationError(
+            f"CaseSpec.repo_source: invalid mode {mode!r}, expected one of {VALID_REPO_MODES}"
+        )
+    out: dict[str, Any] = {"mode": mode}
+    if mode == "external":
+        repo_path = _require_non_empty_str(raw, "repo_path", context="CaseSpec.repo_source")
+        base_commit = _require_non_empty_str(raw, "base_commit", context="CaseSpec.repo_source")
+        if not _is_valid_git_ref(base_commit):
+            raise SchemaValidationError(
+                f"CaseSpec.repo_source: invalid base_commit git ref {base_commit!r}"
+            )
+        out["repo_path"] = repo_path
+        out["base_commit"] = base_commit
+        if raw.get("target_commit") is not None:
+            target_commit = _require_non_empty_str(
+                raw, "target_commit", context="CaseSpec.repo_source"
+            )
+            if not _is_valid_git_ref(target_commit):
+                raise SchemaValidationError(
+                    f"CaseSpec.repo_source: invalid target_commit git ref {target_commit!r}"
+                )
+            out["target_commit"] = target_commit
+        if "symlink_paths" in raw and raw["symlink_paths"] is not None:
+            raw_links = _validate_str_list(raw["symlink_paths"], "repo_source.symlink_paths")
+            cleaned_links: list[str] = []
+            for item in raw_links:
+                safe = _validate_safe_rel_path(item, "repo_source.symlink_paths")
+                assert safe is not None
+                if PurePosixPath(safe).parts and PurePosixPath(safe).parts[0] == ".git":
+                    raise SchemaValidationError(
+                        f"CaseSpec.repo_source.symlink_paths must not reference .git: {item!r}"
+                    )
+                cleaned_links.append(safe)
+            out["symlink_paths"] = cleaned_links
+    if "env" in raw and raw["env"] is not None:
+        out["env"] = _validate_str_map(raw["env"], "repo_source.env")
+    return out
+
+
+def _validate_hidden_verification(value: Any) -> dict[str, Any]:
+    raw = _validate_dict(value, "hidden_verification")
+    if not raw:
+        return {}
+    mode = str(raw.get("mode") or "python_unittest").strip().lower()
+    if mode not in VALID_HIDDEN_VERIFICATION_MODES:
+        raise SchemaValidationError(
+            f"CaseSpec.hidden_verification: invalid mode {mode!r}, "
+            f"expected one of {VALID_HIDDEN_VERIFICATION_MODES}"
+        )
+    out: dict[str, Any] = {"mode": mode}
+    if mode == "patch_and_command":
+        commands = _validate_str_list(
+            raw.get("commands"), "hidden_verification.commands", non_empty=True
+        )
+        out["commands"] = commands
+        test_patch = _validate_safe_rel_path(
+            raw.get("test_patch"), "hidden_verification.test_patch", allow_none=True
+        )
+        test_files_dir = _validate_safe_rel_path(
+            raw.get("test_files_dir"), "hidden_verification.test_files_dir", allow_none=True
+        )
+        if test_patch is not None:
+            out["test_patch"] = test_patch
+        if test_files_dir is not None:
+            out["test_files_dir"] = test_files_dir
+        parser = str(raw.get("parser") or "auto").strip().lower()
+        if parser not in VALID_HIDDEN_TEST_PARSERS:
+            raise SchemaValidationError(
+                f"CaseSpec.hidden_verification: invalid parser {parser!r}, "
+                f"expected one of {VALID_HIDDEN_TEST_PARSERS}"
+            )
+        out["parser"] = parser
+        if raw.get("timeout_seconds") is not None:
+            t_val = raw["timeout_seconds"]
+            if not isinstance(t_val, int) or isinstance(t_val, bool) or t_val <= 0:
+                raise SchemaValidationError(
+                    "CaseSpec.hidden_verification: 'timeout_seconds' must be a positive integer"
+                )
+            out["timeout_seconds"] = t_val
+        if "env" in raw and raw["env"] is not None:
+            out["env"] = _validate_str_map(raw["env"], "hidden_verification.env")
+        if "standards_commands" in raw and raw["standards_commands"] is not None:
+            out["standards_commands"] = _validate_str_list(
+                raw["standards_commands"], "hidden_verification.standards_commands"
+            )
+    return out
+
+
 def validate_case_spec(data: dict[str, Any]) -> CaseSpec:
     """Validate a raw case specification mapping and return a ``CaseSpec``."""
     if not isinstance(data, dict):
@@ -653,8 +777,12 @@ def validate_case_spec(data: dict[str, Any]) -> CaseSpec:
         )
     suite_tags = _validate_str_list(data.get("suite_tags"), "suite_tags", non_empty=True)
     prompt_file = _validate_safe_rel_path(data.get("prompt_file"), "prompt_file")
+    hidden_verification = _validate_hidden_verification(data.get("hidden_verification"))
+    hv_mode = str(hidden_verification.get("mode") or "python_unittest")
     hidden_tests_dir = _validate_safe_rel_path(
-        data.get("hidden_tests_dir"), "hidden_tests_dir"
+        data.get("hidden_tests_dir"),
+        "hidden_tests_dir",
+        allow_none=(hv_mode == "patch_and_command"),
     )
     standards_check_script = _validate_safe_rel_path(
         data.get("standards_check_script"),
@@ -692,6 +820,13 @@ def validate_case_spec(data: dict[str, Any]) -> CaseSpec:
     defect_manifest = _validate_safe_rel_path(
         data.get("defect_manifest"), "defect_manifest", allow_none=True
     )
+    base_patch = _validate_safe_rel_path(
+        data.get("base_patch"), "base_patch", allow_none=True
+    )
+    preset_overlay_dir = _validate_safe_rel_path(
+        data.get("preset_overlay_dir"), "preset_overlay_dir", allow_none=True
+    )
+    repo_source = _validate_repo_source(data.get("repo_source"))
 
     expected_routing_hints = _validate_dict(
         data.get("expected_routing_hints"), "expected_routing_hints"
@@ -701,7 +836,7 @@ def validate_case_spec(data: dict[str, Any]) -> CaseSpec:
         data.get("applicable_arms", []), "applicable_arms"
     )
 
-    assert prompt_file is not None and hidden_tests_dir is not None
+    assert prompt_file is not None
     return CaseSpec(
         case_id=case_id,
         title=title,
@@ -719,6 +854,10 @@ def validate_case_spec(data: dict[str, Any]) -> CaseSpec:
         expected_routing_hints=expected_routing_hints,
         workflow_args=workflow_args,
         applicable_arms=applicable_arms,
+        base_patch=base_patch,
+        preset_overlay_dir=preset_overlay_dir,
+        repo_source=repo_source,
+        hidden_verification=hidden_verification,
     )
 
 

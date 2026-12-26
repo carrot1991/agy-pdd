@@ -34,6 +34,7 @@ from benchmarks.engine.repo_adapter import (
     cleanup_workspace,
     export_workflow_script,
     prepare_workspace,
+    resolve_repo_source_path,
 )
 from benchmarks.engine.schema import (
     ArmSpec,
@@ -102,6 +103,7 @@ class PreparedCaseRun:
     cli_args: list[str]
     timeout_seconds: int
     manifest_path: Path
+    env_overrides: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +128,7 @@ class PreparedCaseRun:
             "cli_args": list(self.cli_args),
             "timeout_seconds": self.timeout_seconds,
             "manifest_path": str(self.manifest_path),
+            "env_overrides": dict(self.env_overrides),
         }
 
     @classmethod
@@ -161,6 +164,11 @@ class PreparedCaseRun:
             cli_args=[str(x) for x in (data.get("cli_args") or [])],
             timeout_seconds=int(data.get("timeout_seconds", case_spec.timeout_seconds)),
             manifest_path=Path(str(data["manifest_path"])),
+            env_overrides={
+                str(k): str(v)
+                for k, v in (data.get("env_overrides") or {}).items()
+                if isinstance(k, str) and isinstance(v, str)
+            },
         )
 
 
@@ -640,12 +648,32 @@ def prepare_case_run(
                 if not script_path.is_file():
                     script_path = DEFAULT_WORKFLOW_SCRIPT
 
+        eff_repo_mode = repo_mode
+        eff_ext_path = external_repo_path
+        eff_base_commit = base_commit
+        eff_symlinks: list[str] | None = None
+        env_overrides: dict[str, str] = {}
+        case_repo_src = case_spec.repo_source if isinstance(case_spec.repo_source, dict) else {}
+        if case_repo_src:
+            raw_env = case_repo_src.get("env")
+            if isinstance(raw_env, dict):
+                for ek, ev in raw_env.items():
+                    if isinstance(ek, str) and ek.strip() and isinstance(ev, str):
+                        env_overrides[ek.strip()] = os.path.expanduser(os.path.expandvars(ev))
+            if eff_repo_mode == "fixture" and eff_ext_path is None and case_repo_src.get("mode") == "external":
+                eff_repo_mode = "external"
+                eff_ext_path = resolve_repo_source_path(str(case_repo_src["repo_path"]))
+                eff_base_commit = str(case_repo_src["base_commit"])
+                if isinstance(case_repo_src.get("symlink_paths"), list):
+                    eff_symlinks = [str(x) for x in case_repo_src["symlink_paths"]]
+
         workspace = prepare_workspace(
-            mode=repo_mode,
-            external_repo_path=external_repo_path,
-            base_commit=base_commit,
+            mode=eff_repo_mode,
+            external_repo_path=eff_ext_path,
+            base_commit=eff_base_commit,
             case_spec=case_spec,
             case_dir=cdir,
+            symlink_paths=eff_symlinks,
         )
 
         if arm_spec.kind == "pdd":
@@ -692,6 +720,7 @@ def prepare_case_run(
             cli_args=cli_args,
             timeout_seconds=eff_timeout,
             manifest_path=manifest_path,
+            env_overrides=env_overrides,
         )
         _write_json(manifest_path, prepared.to_dict())
         return prepared
@@ -832,10 +861,15 @@ def execute_case_run(
     cmd = [agy_bin, *prepared.cli_args]
     start_mono = time.monotonic()
 
+    proc_env = dict(os.environ)
+    if prepared.env_overrides:
+        proc_env.update(prepared.env_overrides)
+
     try:
         proc = subprocess.Popen(
             cmd,
             cwd=str(prepared.workspace_dir),
+            env=proc_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

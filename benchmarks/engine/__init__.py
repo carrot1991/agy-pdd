@@ -11,8 +11,13 @@ from benchmarks.engine.grader import (
     evaluate_defect_recall,
     grade_workspace,
     run_hidden_tests,
+    run_patch_and_command_hidden_tests,
     run_standards_and_hygiene,
     verify_workflow_integrity,
+)
+from benchmarks.engine.local_cases import (
+    extract_local_case,
+    validate_case_bidirectional,
 )
 from benchmarks.engine.repo_adapter import (
     DEFAULT_FIXTURE_REPO_DIR,
@@ -24,6 +29,7 @@ from benchmarks.engine.repo_adapter import (
     prepare_external_repo,
     prepare_fixture_repo,
     prepare_workspace,
+    resolve_repo_source_path,
 )
 from benchmarks.engine.reporter import (
     DEFAULT_BASELINES_DIR,
@@ -72,7 +78,10 @@ from benchmarks.engine.schema import (
     SchemaValidationError,
     VALID_ARM_KINDS,
     VALID_CASE_KINDS,
+    VALID_HIDDEN_TEST_PARSERS,
+    VALID_HIDDEN_VERIFICATION_MODES,
     VALID_PDD_PROFILES,
+    VALID_REPO_MODES,
     VALID_TIERS,
     load_pricing_config,
     parse_arm_spec,
@@ -131,7 +140,10 @@ __all__ = [
     "StandardsCheckResult",
     "VALID_ARM_KINDS",
     "VALID_CASE_KINDS",
+    "VALID_HIDDEN_TEST_PARSERS",
+    "VALID_HIDDEN_VERIFICATION_MODES",
     "VALID_PDD_PROFILES",
+    "VALID_REPO_MODES",
     "VALID_TIERS",
     "WorkflowIntegrityResult",
     "analyze_run",
@@ -149,6 +161,7 @@ __all__ = [
     "evaluate_defect_recall",
     "execute_case_run",
     "export_workflow_script",
+    "extract_local_case",
     "grade_case_run",
     "grade_workspace",
     "is_arm_applicable",
@@ -165,13 +178,16 @@ __all__ = [
     "resolve_baseline_cli_model",
     "resolve_brain_dir",
     "resolve_model_family",
+    "resolve_repo_source_path",
     "run_benchmark",
     "run_hidden_tests",
+    "run_patch_and_command_hidden_tests",
     "run_standards_and_hygiene",
     "sanitize_payload",
     "sanitize_text",
     "scan_local_transcripts",
     "summarize_numeric",
+    "validate_case_bidirectional",
     "validate_case_spec",
     "verify_workflow_integrity",
 ]

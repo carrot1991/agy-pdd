@@ -3,7 +3,7 @@
 > 返回 [README](../README.md) · 查看 [基准测试框架手册](../benchmarks/README.md) · 查看 [架构与模型路由](architecture.md)
 
 `AGY PDD` 内置零外部依赖的双轨基准测试体系（详见 [benchmarks/README.md](../benchmarks/README.md)）：
-- **轨道 A（固定多模块靶场真跑）**：基于隔离的 Python 零依赖靶场 `ledgerflow`，覆盖 `S-01` / `M-01` / `M-02` / `L-01` 正向开发及 `X-01`（预埋缺陷 Review 检出与 R2 修复）、`X-02`（`skip_plan` 轻量 P2 续跑降档）共 6 题场景，并执行物理隔离隐藏测试 + 规范检查 + 质量一票否决门禁。
+- **轨道 A（固定多模块靶场 + 高辨别度探针 + 外仓重放）**：基于隔离的 Python 零依赖靶场 `ledgerflow`，覆盖 `S-01` / `M-01` / `M-02` / `L-01` 正向开发、`X-01` / `X-02` 专项机制，以及新增的 **3 题高辨别度质量探针**（`D-01` 零静态 AST 命中纯语义盲审、`D-02` 干净 `HEAD` 模糊根因排查、`D-03` 73 文件大仓多租户+预占架构迁移）共 **9 题公开场景**；并支持在 `.gitignore` 隔离的 `benchmarks/local_cases/` 下以多语言 `patch_and_command` 方式重放本地 Java(JDK 8/17)/Go/Python 真实仓库历史提交。
 - **轨道 B（离线轨迹分析）**：直接解析本机 Antigravity Desktop / CLI 的 `transcript.jsonl` 与 `.handoff/state.json`，量化分模型消耗、Prompt Cache 命中率、前缀对齐率及多权重敏感性折算额度。
 
 ---
@@ -47,6 +47,11 @@ python3 scripts/benchmark.py run --suite core --arms pdd:balanced:override=use_s
 # 跨档位对比最新脱敏基线快照
 python3 scripts/benchmark.py compare --before benchmarks/baselines/v2.2.2-balanced.json --after benchmarks/baselines/v2.2.1-economy.json --before-arm pdd:balanced:override=use_slim_agents=true --after-arm pdd:economy
 python3 scripts/benchmark.py compare --before benchmarks/baselines/v2.2.2-balanced.json --after benchmarks/baselines/v2.2.1-lean.json --before-arm pdd:balanced:override=use_slim_agents=true --after-arm pdd:lean
+
+# 跑高辨别度质量探针集（D-01/D-02/D-03）与本地真实外仓集（local-real）
+python3 scripts/benchmark.py run --suite discriminative --arms pdd:lean,pdd:balanced,pdd:quality --workers 3
+python3 scripts/benchmark.py validate-cases --cases-dir benchmarks/local_cases --suite local-real --verify-target
+python3 scripts/benchmark.py run --cases-dir benchmarks/local_cases --suite local-real --arms pdd:lean,pdd:balanced,pdd:quality --workers 3
 
 # 离线分析本机近期 Antigravity 历史会话（0 Token，只读脱敏）
 python3 scripts/benchmark.py analyze --local --recent 10

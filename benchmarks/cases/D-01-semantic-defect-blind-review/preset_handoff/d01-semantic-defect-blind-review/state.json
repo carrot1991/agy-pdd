@@ -1,0 +1,36 @@
+{
+  "task_id": "d01-semantic-defect-blind-review",
+  "status": "READY_FOR_REVIEW",
+  "tier": "M",
+  "round": 1,
+  "primary_implementer_model": "Gemini Helium (High)",
+  "created_at": "2026-12-26T00:00:00+00:00",
+  "updated_at": "2026-12-26T00:01:00+00:00",
+  "plan_contract": {
+    "planned_files": [
+      "src/ledgerflow/ledger.py",
+      "src/ledgerflow/service.py",
+      "src/ledgerflow/workflow.py"
+    ],
+    "fast_verify_commands": [
+      "python3 scripts/verify.py --mode fast"
+    ],
+    "full_verify_commands": [
+      "python3 scripts/verify.py --mode full"
+    ]
+  },
+  "artifacts": {
+    "plan_handoff": ".handoff/d01-semantic-defect-blind-review/01-plan-handoff.md",
+    "impl_handoffs": [
+      ".handoff/d01-semantic-defect-blind-review/02-impl-handoff-r1.md"
+    ],
+    "reviews": [],
+    "diffs": []
+  },
+  "sessions": {
+    "planner_session_id": null,
+    "implementer_session_id": null,
+    "reviewer_session_ids": []
+  },
+  "last_review": {}
+}

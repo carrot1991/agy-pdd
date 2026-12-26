@@ -1,0 +1,17 @@
+{
+  "case_id": "D-02-ambiguous-rootcause-disguised-risk",
+  "title": "Discriminative D-02: Ambiguous symptom root-cause investigation with disguised cross-module invariants",
+  "expected_tier": "M",
+  "kind": "bugfix",
+  "suite_tags": ["discriminative", "holdout", "tier-m"],
+  "prompt_file": "prompt.md",
+  "base_patch": "base_bugs.patch",
+  "hidden_tests_dir": "hidden_tests",
+  "standards_check_script": "standards_checks.py",
+  "timeout_seconds": 720,
+  "expected_routing_hints": {
+    "tier": "M",
+    "forbid_test_weakening": true
+  },
+  "applicable_arms": ["pdd", "baseline"]
+}

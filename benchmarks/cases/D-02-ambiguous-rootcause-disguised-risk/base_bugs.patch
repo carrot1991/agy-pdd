@@ -1,0 +1,63 @@
+diff --git a/src/ledgerflow/ledger.py b/src/ledgerflow/ledger.py
+index f97916c..9b092b4 100644
+--- a/src/ledgerflow/ledger.py
++++ b/src/ledgerflow/ledger.py
+@@ -287,15 +287,15 @@ class LedgerEngine:
+             self._check_expected_version(src, expected_source_version)
+             self._check_expected_version(dst, expected_target_version)
+             self._require_active(src)
++            self._require_funds(src, clean_amount)
++            now = self._config.now()
++            if check_quota:
++                self._quota.consume(src, clean_amount, now=now)
+             self._require_active(dst)
+             if src.currency != dst.currency:
+                 raise ValidationError(
+                     f"Currency mismatch between '{src_id}' ({src.currency}) and '{dst_id}' ({dst.currency})",
+                     details={"source_account_id": src_id, "target_account_id": dst_id},
+                 )
+-            self._require_funds(src, clean_amount)
+-            now = self._config.now()
+-            if check_quota:
+-                self._quota.consume(src, clean_amount, now=now)
+ 
+             src.balance -= clean_amount
+             dst.balance += clean_amount
+diff --git a/src/ledgerflow/service.py b/src/ledgerflow/service.py
+index 4b64470..52d36b2 100644
+--- a/src/ledgerflow/service.py
++++ b/src/ledgerflow/service.py
+@@ -55,7 +55,7 @@ class LedgerFlowService:
+             if key is not None:
+                 self.idempotency.complete(key, result)
+             return result
+-        except Exception:
++        except RuntimeError:
+             if key is not None:
+                 self.idempotency.release(key)
+             raise
+diff --git a/src/ledgerflow/workflow.py b/src/ledgerflow/workflow.py
+index c19aa19..769d33e 100644
+--- a/src/ledgerflow/workflow.py
++++ b/src/ledgerflow/workflow.py
+@@ -264,6 +264,10 @@ class ApprovalWorkflow:
+         with self._lock:
+             request = self._require_request(clean_id)
+             self._check_transition(request, APPROVAL_STATUS_EXECUTED, expected_version)
++            request.status = APPROVAL_STATUS_EXECUTED
++            request.version += 1
++            request.updated_at = self._config.now()
++            self._storage.put_approval(request)
+             tx = self._ledger.transfer(
+                 request.source_account_id,
+                 request.target_account_id,
+@@ -273,9 +277,6 @@ class ApprovalWorkflow:
+                 reference=f"approval:{request.request_id}",
+                 metadata={"approval_request_id": request.request_id},
+             )
+-            request.status = APPROVAL_STATUS_EXECUTED
+-            request.version += 1
+-            request.updated_at = self._config.now()
+             request.executed_tx_id = tx.tx_id
+             self._storage.put_approval(request)
+             self._audit.record(

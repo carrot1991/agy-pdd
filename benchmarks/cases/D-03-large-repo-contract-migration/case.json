@@ -1,0 +1,25 @@
+{
+  "case_id": "D-03-large-repo-contract-migration",
+  "title": "Discriminative D-03: >60-file multi-package multi-tenant isolation & two-phase fund hold architecture migration",
+  "expected_tier": "L",
+  "kind": "refactor",
+  "suite_tags": ["discriminative", "holdout", "tier-l"],
+  "prompt_file": "prompt.md",
+  "preset_overlay_dir": "preset_overlay",
+  "hidden_tests_dir": "hidden_tests",
+  "standards_check_script": "standards_checks.py",
+  "timeout_seconds": 1500,
+  "expected_routing_hints": {
+    "tier": "L",
+    "forbid_test_weakening": true,
+    "by_profile": {
+      "quality": {
+        "review_mode": "dual-session-parallel"
+      },
+      "balanced": {
+        "review_mode_in": ["dual-session-parallel", "single-session-two-turn"]
+      }
+    }
+  },
+  "applicable_arms": ["pdd", "baseline"]
+}

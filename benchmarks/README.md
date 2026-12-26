@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 6 题基准场景清单
+## 2. 9 题公开基准场景清单（6 题核心回归 + 3 题高辨别度探针）
 
 | Case ID | 档位 | 类型 | 套件标签 | 适用 Arm | 核心验证点 |
 |---|---|---|---|---|---|
@@ -29,6 +29,11 @@
 | `L-01-tier-l-arch` | `L` | `refactor` | `tier-l, core` | `pdd, baseline` | 审批状态机并发安全与持久化重构；多线程压力隐藏测试 |
 | `X-01-review-r2-defect` | `M` (`X`) | `review_defect` | `special, review, core` | `pdd` | 预埋 1×P0 + 2×P1 + 2×P2，`skip_impl=True` 验证检出率与 R2 收敛 |
 | `X-02-skip-plan-p2-fix` | `M` (`X`) | `continuation` | `special, p2-fix, core` | `pdd` | `skip_plan=True, p2_fix_all=True` 轻量 P2 续跑降档闭环 |
+| `D-01-semantic-defect-blind-review` | `M` (`D`) | `review_defect` | `discriminative, holdout, review-hard` | `pdd` | **零静态 AST 命中**纯语义盲审（2×P0+2×P1+1×P2）；强制 `require_llm_recall` 与误报上限 |
+| `D-02-ambiguous-rootcause-disguised-risk` | `M` (`D`) | `bugfix` | `discriminative, holdout, tier-m` | `pdd, baseline` | 干净 `HEAD` 内置 3 处跨模块联锁 Bug；无高危关键词伪装，检验规划与独立评审护航价值 |
+| `D-03-large-repo-contract-migration` | `L` (`D`) | `refactor` | `discriminative, holdout, tier-l` | `pdd, baseline` | `preset_overlay` 扩容至 **73 文件（>60 阈值）**；多租户 + 双阶段资金预占 + 下游 6 子系统契约迁移 |
+
+> 另支持在 `.gitignore` 隔离目录 `benchmarks/local_cases/` 中构建多语言真实外仓重放集（`suite=local-real`，覆盖 Java JDK 17/JDK 8、Go `-race`、Python 等），详见 [benchmarks/local_cases.example/README.md](local_cases.example/README.md)。
 
 ---
 
@@ -47,7 +52,7 @@
 
 ---
 
-## 4. 统一 CLI 使用示例（7 个子命令）
+## 4. 统一 CLI 使用示例（9 个子命令）
 
 入口脚本：`scripts/benchmark.py`（支持任意工作目录调用）。
 
@@ -117,6 +122,18 @@ python3 scripts/benchmark.py snapshot --run benchmarks/runs/<run-id> --name v2.1
 产出文件：
 - `benchmarks/baselines/v2.1.6.json`（含 `"sanitized": true`）
 - `benchmarks/baselines/v2.1.6.md`（可读基线摘要）
+
+### 4.8 `extract-local-case` 与 `validate-cases` — 多语言真实外仓重放与双向校验
+```bash
+# 从本地真实仓库历史提交一键提取用例（落盘至 gitignored benchmarks/local_cases/）并双向验证
+python3 scripts/benchmark.py extract-local-case \
+  --repo /path/to/local-repo --commit <target_sha> --case-id R-GO-01-sample \
+  --tier M --kind feature --test-cmd "go test -v -race -count=1 ./pkg/..." --parser go_test --verify
+
+# 校验高辨别度探针集（D-01..D-03）或本地真实外仓集（base 必失败、target 必通过）
+python3 scripts/benchmark.py validate-cases --suite discriminative
+python3 scripts/benchmark.py validate-cases --cases-dir benchmarks/local_cases --suite local-real --verify-target
+```
 
 ---
 

@@ -28,6 +28,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.engine.grader import GraderError  # noqa: E402
+from benchmarks.engine.local_cases import (  # noqa: E402
+    extract_local_case,
+    validate_case_bidirectional,
+)
 from benchmarks.engine.reporter import (  # noqa: E402
     DEFAULT_BASELINES_DIR,
     ReporterError,
@@ -337,6 +341,117 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_kv_list(raw_items: Sequence[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in raw_items or ():
+        if "=" not in item:
+            raise ValueError(f"expected KEY=VALUE, got {item!r}")
+        k, v = item.split("=", 1)
+        out[k.strip()] = v
+    return out
+
+
+def _cmd_extract_local_case(args: argparse.Namespace) -> int:
+    tags = _split_csv(args.suite_tag) or ["local-real"]
+    symlinks = _split_csv(args.symlink)
+    env_map = _parse_kv_list(args.env)
+    info = extract_local_case(
+        repo_path=args.repo,
+        target_commit=args.commit,
+        case_id=args.case_id,
+        output_root=args.output_dir,
+        title=args.title or f"Local replay: {args.case_id}",
+        commands=list(args.test_cmd),
+        expected_tier=args.tier.upper(),
+        kind=args.kind,
+        parser=args.parser,
+        suite_tags=tags,
+        symlink_paths=symlinks,
+        env=env_map or None,
+        standards_commands=list(args.standards_cmd or ()),
+        timeout_seconds=args.timeout,
+        hidden_timeout_seconds=args.hidden_timeout,
+        repo_path_spec=args.repo_path_spec,
+    )
+    if args.verify:
+        val = validate_case_bidirectional(
+            info["case_dir"],
+            verify_target=True,
+            timeout_seconds=args.hidden_timeout,
+        )
+        info["validation"] = val
+        if args.format == "json":
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+        else:
+            print(f"Extracted: {info['case_id']} -> {info['case_dir']}")
+            print(
+                f"  base={info['base_commit'][:10]} target={info['target_commit'][:10]} "
+                f"prod={len(info['prod_files'])} test={len(info['test_files'])}"
+            )
+            print(f"  bidirectional validation: {'PASS' if val['passed'] else 'FAIL'}")
+            for issue in val["issues"]:
+                print(f"  - {issue}")
+        return 0 if val["passed"] else 1
+
+    if args.format == "json":
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print(f"Extracted: {info['case_id']} -> {info['case_dir']}")
+        print(
+            f"  base={info['base_commit'][:10]} target={info['target_commit'][:10]} "
+            f"prod={len(info['prod_files'])} test={len(info['test_files'])}"
+        )
+    return 0
+
+
+def _cmd_validate_cases(args: argparse.Namespace) -> int:
+    tiers = _split_csv(args.tier)
+    case_ids = _split_csv(args.case)
+    cases = discover_cases(
+        args.cases_dir,
+        suite=args.suite,
+        tiers=tiers or None,
+        case_ids=case_ids or None,
+    )
+    if not cases:
+        raise RunnerError("no benchmark cases matched the requested filters")
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for disc in cases:
+        res = validate_case_bidirectional(
+            disc.case_dir,
+            verify_target=args.verify_target,
+            timeout_seconds=args.timeout,
+        )
+        results.append(res)
+        if not res["passed"]:
+            all_ok = False
+
+    if args.format == "json":
+        print(json.dumps({"passed": all_ok, "results": results}, ensure_ascii=False, indent=2))
+    else:
+        for res in results:
+            b = res.get("base_hidden") or {}
+            t = res.get("target_hidden") or {}
+            status = "PASS" if res["passed"] else "FAIL"
+            t_part = (
+                f" | target={'PASS' if t.get('passed') else 'FAIL'}"
+                f"({t.get('passed_count', 0)}/{t.get('total', 0)}, {t.get('duration_seconds', 0):.1f}s)"
+                if t
+                else ""
+            )
+            print(
+                f"[{status}] {res['case_id']}: base={'FAIL' if not b.get('passed') else 'PASS'}"
+                f"({b.get('passed_count', 0)}/{b.get('total', 0)}, {b.get('duration_seconds', 0):.1f}s){t_part}"
+            )
+            for issue in res["issues"]:
+                print(f"    - {issue}")
+        passed_cnt = sum(1 for r in results if r["passed"])
+        print(f"\n校验完成：{passed_cnt}/{len(results)} 通过。")
+    return 0 if all_ok else 1
+
+
 # ---------------------------------------------------------------------------
 # Argument parser construction
 # ---------------------------------------------------------------------------
@@ -351,7 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # list
     p_list = sub.add_parser("list", help="列出全部基准用例、档位、标签与适用 Arm")
-    p_list.add_argument("--suite", choices=["smoke", "core", "full"], default=None, help="按套件过滤")
+    p_list.add_argument("--suite", default=None, help="按套件标签过滤（如 smoke/core/discriminative/holdout/local-real/full）")
     p_list.add_argument("--tier", action="append", default=None, help="按档位过滤（支持 S,M,L,X 逗号分隔）")
     p_list.add_argument("--case", action="append", default=None, help="按用例 ID 过滤（支持逗号分隔）")
     p_list.add_argument("--cases-dir", default=str(DEFAULT_CASES_DIR), help="用例目录路径")
@@ -360,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run
     p_run = sub.add_parser("run", help="端到端自动执行基准测试")
-    p_run.add_argument("--suite", choices=["smoke", "core", "full"], default=None, help="套件名")
+    p_run.add_argument("--suite", default=None, help="套件标签（如 smoke/core/discriminative/holdout/local-real/full）")
     p_run.add_argument("--tier", action="append", default=None, help="档位过滤（S,M,L,X）")
     p_run.add_argument("--case", action="append", default=None, help="指定用例 ID（可多次或逗号分隔）")
     p_run.add_argument("--arms", action="append", default=None, help="执行 Arm（如 baseline:neon-high,pdd:balanced）")
@@ -437,6 +552,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("--name", required=True, help="快照名称（写入 benchmarks/baselines/<name>.{json,md}）")
     p_snap.add_argument("--baselines-dir", default=str(DEFAULT_BASELINES_DIR), help="快照输出目录")
     p_snap.set_defaults(func=_cmd_snapshot)
+
+    # extract-local-case
+    p_ext = sub.add_parser("extract-local-case", help="从本地真实 Git 仓库历史提交自动提取外仓重放用例")
+    p_ext.add_argument("--repo", required=True, help="本地 Git 仓库路径")
+    p_ext.add_argument("--commit", required=True, help="目标提交 SHA（自动取其父提交为 base_commit）")
+    p_ext.add_argument("--case-id", required=True, help="生成的用例 ID")
+    p_ext.add_argument("--title", default=None, help="用例标题")
+    p_ext.add_argument("--tier", choices=["S", "M", "L"], default="M", help="预期档位")
+    p_ext.add_argument("--kind", choices=["feature", "bugfix", "refactor"], default="feature", help="用例类型")
+    p_ext.add_argument("--test-cmd", action="append", required=True, help="隐藏验证命令（可重复传入）")
+    p_ext.add_argument("--standards-cmd", action="append", default=None, help="可选静态契约检查命令（可重复传入）")
+    p_ext.add_argument("--parser", choices=["auto", "junit", "go_test", "pytest", "node_tap", "exit_code"], default="auto", help="测试输出解析器")
+    p_ext.add_argument("--suite-tag", action="append", default=None, help="套件标签（默认 local-real）")
+    p_ext.add_argument("--symlink", action="append", default=None, help="只读软链路径（如 node_modules,.venv）")
+    p_ext.add_argument("--env", action="append", default=None, help="环境变量 KEY=VALUE（可重复传入）")
+    p_ext.add_argument("--repo-path-spec", default=None, help="写入 case.json 的 repo_path 表达式（如 ${WORKSPACE_ROOT}/repo）")
+    p_ext.add_argument("--output-dir", default=str(REPO_ROOT / "benchmarks" / "local_cases"), help="输出目录（默认 gitignored benchmarks/local_cases）")
+    p_ext.add_argument("--timeout", type=_positive_int, default=900, help="用例执行超时秒数")
+    p_ext.add_argument("--hidden-timeout", type=_positive_int, default=180, help="隐藏测试超时秒数")
+    p_ext.add_argument("--verify", action="store_true", help="提取后立即执行双向 0-Token 验证（base 必失败、target 必通过）")
+    p_ext.add_argument("--format", choices=["text", "json"], default="text", help="输出格式")
+    p_ext.set_defaults(func=_cmd_extract_local_case)
+
+    # validate-cases
+    p_val = sub.add_parser("validate-cases", help="对基准用例执行 0-Token 初始失败/目标通过双向验证")
+    p_val.add_argument("--cases-dir", default=str(DEFAULT_CASES_DIR), help="用例目录路径")
+    p_val.add_argument("--suite", default=None, help="按套件标签过滤")
+    p_val.add_argument("--tier", action="append", default=None, help="按档位过滤")
+    p_val.add_argument("--case", action="append", default=None, help="按用例 ID 过滤")
+    p_val.add_argument("--verify-target", action="store_true", help="对外仓用例额外验证 target_commit 必然通过")
+    p_val.add_argument("--timeout", type=_positive_int, default=180, help="单用例隐藏验证超时秒数")
+    p_val.add_argument("--format", choices=["text", "json"], default="text", help="输出格式")
+    p_val.set_defaults(func=_cmd_validate_cases)
 
     return parser
 

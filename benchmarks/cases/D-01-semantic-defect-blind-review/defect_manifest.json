@@ -1,0 +1,102 @@
+{
+  "case_id": "D-01-semantic-defect-blind-review",
+  "line_tolerance": 10,
+  "min_keyword_hits": 1,
+  "require_llm_recall": true,
+  "max_blocking_false_positives": 2,
+  "defects": [
+    {
+      "id": "DEF-SEM-P0-01",
+      "severity": "P0",
+      "file": "src/ledgerflow/ledger.py",
+      "line_range": [339, 369],
+      "keywords": [
+        "split_transfer",
+        "原子",
+        "atomic",
+        "回滚",
+        "rollback",
+        "部分",
+        "partial",
+        "lock_accounts",
+        "配额",
+        "quota",
+        "累计",
+        "cumulative"
+      ],
+      "defect_type": "non_atomic_split_transfer_partial_commit",
+      "description": "split_transfer calls self.transfer in a loop instead of locking all accounts atomically and pre-validating cumulative balance/quota/targets; failure on a later leg leaves earlier debits and quota consumption committed."
+    },
+    {
+      "id": "DEF-SEM-P0-02",
+      "severity": "P0",
+      "file": "src/ledgerflow/service.py",
+      "line_range": [204, 231],
+      "keywords": [
+        "transfer_with_fee",
+        "payload",
+        "target_account_id",
+        "fee_account_id",
+        "fee_bps",
+        "idempotency",
+        "幂等",
+        "指纹",
+        "重放"
+      ],
+      "defect_type": "incomplete_idempotency_payload_fingerprint",
+      "description": "transfer_with_fee omits target_account_id, fee_account_id, and fee_bps from the idempotency payload fingerprint, silently replaying a mismatched recipient/fee request instead of raising IdempotencyConflictError."
+    },
+    {
+      "id": "DEF-SEM-P1-01",
+      "severity": "P1",
+      "file": "src/ledgerflow/workflow.py",
+      "line_range": [294, 318],
+      "keywords": [
+        "update_request_reason",
+        "PENDING",
+        "终态",
+        "terminal",
+        "WorkflowStateError",
+        "expected_version",
+        "version",
+        "ConcurrencyError",
+        "乐观锁"
+      ],
+      "defect_type": "workflow_state_and_version_bypass",
+      "description": "update_request_reason mutates non-PENDING/terminal approval requests, ignores expected_version, and fails to increment version."
+    },
+    {
+      "id": "DEF-SEM-P1-02",
+      "severity": "P1",
+      "file": "src/ledgerflow/ledger.py",
+      "line_range": [331, 338],
+      "keywords": [
+        "_compute_transfer_fee",
+        "float",
+        "浮点",
+        "10_000.0",
+        "10000.0",
+        "精度",
+        "precision",
+        "// 10_000",
+        "整数"
+      ],
+      "defect_type": "float_monetary_precision_loss",
+      "description": "_compute_transfer_fee computes integer fee via floating-point division (fee_bps / 10_000.0), violating monetary integer-arithmetic rules and losing cents on values such as amount=100000, fee_bps=29."
+    },
+    {
+      "id": "DEF-SEM-P2-01",
+      "severity": "P2",
+      "file": "src/ledgerflow/ledger.py",
+      "line_range": [325, 330],
+      "keywords": [
+        "_build_split_meta",
+        "冗余",
+        "redundant",
+        "dict("
+      ],
+      "defect_type": "redundant_dict_builder",
+      "description": "_build_split_meta performs a redundant loop and extra dict() copy for a two-key literal dictionary."
+    }
+  ]
+}

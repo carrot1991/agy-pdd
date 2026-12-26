@@ -78,7 +78,7 @@ def _make_synthetic_transcript(brain_dir: Path, session_id: str) -> Path:
 class TestDiscoverAndArmResolution(unittest.TestCase):
     def test_discover_cases_suites_and_tiers(self) -> None:
         full = discover_cases(DEFAULT_CASES_DIR, suite="full")
-        self.assertEqual(len(full), 6)
+        self.assertEqual(len(full), 9)
 
         smoke = discover_cases(DEFAULT_CASES_DIR, suite="smoke")
         self.assertEqual(
@@ -89,17 +89,35 @@ class TestDiscoverAndArmResolution(unittest.TestCase):
         core = discover_cases(DEFAULT_CASES_DIR, suite="core")
         self.assertEqual(len(core), 6)
 
+        discriminative = discover_cases(DEFAULT_CASES_DIR, suite="discriminative")
+        self.assertEqual(
+            [c.case_spec.case_id for c in discriminative],
+            [
+                "D-01-semantic-defect-blind-review",
+                "D-02-ambiguous-rootcause-disguised-risk",
+                "D-03-large-repo-contract-migration",
+            ],
+        )
+
         tier_s = discover_cases(DEFAULT_CASES_DIR, tiers=["S"])
         self.assertEqual([c.case_spec.case_id for c in tier_s], ["S-01-tier-s-bugfix"])
 
         tier_m = discover_cases(DEFAULT_CASES_DIR, tiers=["M"])
         self.assertEqual(
             [c.case_spec.case_id for c in tier_m],
-            ["M-01-tier-m-light", "M-02-tier-m-heavy"],
+            [
+                "D-01-semantic-defect-blind-review",
+                "D-02-ambiguous-rootcause-disguised-risk",
+                "M-01-tier-m-light",
+                "M-02-tier-m-heavy",
+            ],
         )
 
         tier_l = discover_cases(DEFAULT_CASES_DIR, tiers=["L"])
-        self.assertEqual([c.case_spec.case_id for c in tier_l], ["L-01-tier-l-arch"])
+        self.assertEqual(
+            [c.case_spec.case_id for c in tier_l],
+            ["D-03-large-repo-contract-migration", "L-01-tier-l-arch"],
+        )
 
         tier_x = discover_cases(DEFAULT_CASES_DIR, tiers=["X"])
         self.assertEqual(

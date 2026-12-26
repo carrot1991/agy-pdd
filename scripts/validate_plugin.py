@@ -8259,7 +8259,12 @@ def run_benchmark_integrity_tests() -> None:
         "X-01-review-r2-defect",
         "X-02-skip-plan-p2-fix",
     )
-    expected_cases = set(forward_cases) | set(special_cases)
+    discriminative_cases = (
+        "D-01-semantic-defect-blind-review",
+        "D-02-ambiguous-rootcause-disguised-risk",
+        "D-03-large-repo-contract-migration",
+    )
+    expected_cases = set(forward_cases) | set(special_cases) | set(discriminative_cases)
     discovered_dirs = {
         p.name: p
         for p in sorted(DEFAULT_CASES_DIR.iterdir())
@@ -8351,10 +8356,10 @@ def run_benchmark_integrity_tests() -> None:
         finally:
             cleanup_workspace(base_prepared)
 
-        # Check 4b: 2 special cases fail deterministically on preset fixture copies
-        for special_id in special_cases:
-            spec = specs[special_id]
-            cdir = discovered_dirs[special_id]
+        # Check 4b: special & discriminative cases fail deterministically on preset fixture copies
+        for preset_id in (*special_cases, *discriminative_cases):
+            spec = specs[preset_id]
+            cdir = discovered_dirs[preset_id]
             special_prepared = prepare_fixture_repo(
                 fixture_src=DEFAULT_FIXTURE_REPO_DIR,
                 case_spec=spec,
@@ -8368,10 +8373,10 @@ def run_benchmark_integrity_tests() -> None:
                     hidden_dir,
                     timeout_seconds=60,
                 )
-                assert not summary.timed_out, f"{special_id}: hidden tests timed out on preset fixture"
-                assert summary.total > 0, f"{special_id}: hidden tests discovered 0 tests"
+                assert not summary.timed_out, f"{preset_id}: hidden tests timed out on preset fixture"
+                assert summary.total > 0, f"{preset_id}: hidden tests discovered 0 tests"
                 assert not summary.passed, (
-                    f"{special_id}: hidden tests unexpectedly passed on preset fixture"
+                    f"{preset_id}: hidden tests unexpectedly passed on preset fixture"
                 )
             finally:
                 cleanup_workspace(special_prepared)
@@ -8383,6 +8388,8 @@ def run_benchmark_integrity_tests() -> None:
         "benchmarks.tests.test_runner",
         "benchmarks.tests.test_reporter",
         "benchmarks.tests.test_benchmark_cli",
+        "benchmarks.tests.test_wave1_extensions",
+        "benchmarks.tests.test_cases_suite",
     )
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
@@ -10367,7 +10374,7 @@ def main() -> None:
     print("25. Workflow E2E (git_baseline initial_dirty_hashes, HEAD-drift overlap inclusion, legacy fallback & MCP finalize): PASS")
 
     run_benchmark_integrity_tests()
-    print("26. Benchmark integrity (pricing & 6 cases contracts, fixture fast verify, preset patch checks, hidden tests & offline unit suite): PASS")
+    print("26. Benchmark integrity (pricing & 9 cases contracts incl. D-01/D-02/D-03, fixture fast verify, preset patch checks, hidden tests & offline unit suite): PASS")
 
     run_workflow_lean_mode_and_static_ast_tests()
     print("27. Workflow E2E (lean profile: 0-Token preflight/inline plan, Static AST Gate bounce & audit_collect, gate-only-skip-review & high-risk breakers): PASS")

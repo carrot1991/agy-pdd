@@ -1,0 +1,33 @@
+{
+  "case_id": "R-EXAMPLE-01-sample-replay",
+  "title": "Sanitized example: External repository replay case specification",
+  "expected_tier": "M",
+  "kind": "feature",
+  "suite_tags": ["local-real", "example"],
+  "prompt_file": "prompt.md",
+  "timeout_seconds": 900,
+  "repo_source": {
+    "mode": "external",
+    "repo_path": "${LOCAL_WORKSPACE_ROOT}/sample-service",
+    "base_commit": "0000000000000000000000000000000000000000",
+    "target_commit": "1111111111111111111111111111111111111111",
+    "symlink_paths": [".venv"],
+    "env": {
+      "SAMPLE_OFFLINE": "1"
+    }
+  },
+  "hidden_verification": {
+    "mode": "patch_and_command",
+    "test_patch": "hidden_test.patch",
+    "commands": [
+      ".venv/bin/python -m pytest -q tests/test_target.py"
+    ],
+    "parser": "pytest",
+    "timeout_seconds": 180
+  },
+  "expected_routing_hints": {
+    "tier": "M",
+    "forbid_test_weakening": true
+  },
+  "applicable_arms": ["pdd", "baseline"]
+}

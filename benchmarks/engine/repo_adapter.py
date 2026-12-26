@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from benchmarks.engine.schema import (
     CaseSpec,
@@ -51,6 +51,7 @@ class PreparedWorkspace:
     injected_dirty_files: list[str] = field(default_factory=list)
     injected_patch: str | None = None
     injected_handoff_dir: str | None = None
+    symlink_paths: list[str] = field(default_factory=list)
 
     def cleanup(self) -> None:
         cleanup_workspace(self)
@@ -230,7 +231,123 @@ def _copy_fixture_tree(src: Path, dst: Path) -> None:
         raise RepoAdapterError(f"failed to copy fixture repo from {src} to {dst}: {exc}") from exc
 
 
-def _init_git_repo_with_bare_remote(workspace_dir: Path, bare_remote_dir: Path) -> str:
+def resolve_repo_source_path(raw_path: str | Path) -> Path:
+    """Resolve an external repo path string with environment variable and ``~`` expansion."""
+    expanded = os.path.expanduser(os.path.expandvars(str(raw_path).strip()))
+    if not expanded:
+        raise RepoAdapterError("external repo path resolved to empty string")
+    return Path(expanded).resolve()
+
+
+def _copy_tree_overlay(src: Path, dst: Path) -> None:
+    """Recursively copy ``src`` into ``dst``, merging directories and overwriting files."""
+    dst_resolved = dst.resolve()
+    src_resolved = src.resolve()
+    for root, dirs, files in os.walk(src_resolved):
+        dirs[:] = [d for d in dirs if d not in _IGNORE_COPY_NAMES]
+        rel_root = Path(root).relative_to(src_resolved)
+        target_dir = (dst_resolved / rel_root).resolve()
+        try:
+            target_dir.relative_to(dst_resolved)
+        except ValueError as exc:
+            raise RepoAdapterError(f"overlay directory escapes workspace: {rel_root}") from exc
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            if fname in _IGNORE_COPY_NAMES or fname.endswith(".pyc"):
+                continue
+            src_file = Path(root) / fname
+            dst_file = target_dir / fname
+            shutil.copy2(src_file, dst_file)
+
+
+def _apply_pre_commit_presets(
+    workspace_dir: Path,
+    case_spec: CaseSpec | None,
+    case_dir: Path | None,
+) -> None:
+    """Apply ``preset_overlay_dir`` and ``base_patch`` before the initial HEAD commit."""
+    if case_spec is None:
+        return
+    if case_spec.preset_overlay_dir:
+        overlay_src = _resolve_case_asset(
+            case_spec.preset_overlay_dir,
+            case_dir=case_dir,
+            label="preset_overlay_dir",
+        )
+        if not overlay_src.is_dir():
+            raise RepoAdapterError(
+                f"preset_overlay_dir directory not found: {overlay_src}"
+            )
+        _copy_tree_overlay(overlay_src, workspace_dir)
+    if case_spec.base_patch:
+        patch_path = _resolve_case_asset(
+            case_spec.base_patch,
+            case_dir=case_dir,
+            label="base_patch",
+        )
+        if not patch_path.is_file():
+            raise RepoAdapterError(f"base_patch file not found: {patch_path}")
+        _run_git(workspace_dir, ["apply", "--whitespace=nowarn", str(patch_path)])
+
+
+def _setup_external_symlinks(
+    src_repo: Path,
+    workspace_dir: Path,
+    symlink_paths: Sequence[str] | None,
+) -> list[str]:
+    """Create read-only symlinks into ``src_repo`` and exclude them via ``.git/info/exclude``."""
+    if not symlink_paths:
+        return []
+    src_resolved = src_repo.resolve()
+    ws_resolved = workspace_dir.resolve()
+    exclude_path = ws_resolved / ".git" / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_excludes = (
+        exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
+    )
+    exclude_lines = [ln for ln in existing_excludes.splitlines()]
+    created: list[str] = []
+
+    for raw_rel in symlink_paths:
+        posix = _validate_safe_rel_posix(
+            raw_rel,
+            label="symlink_paths entry",
+            forbid_git=True,
+        )
+        src_target = (src_resolved / Path(*posix.parts)).resolve()
+        try:
+            src_target.relative_to(src_resolved)
+        except ValueError as exc:
+            raise RepoAdapterError(
+                f"symlink_paths source escapes external repo: {raw_rel!r}"
+            ) from exc
+        if not src_target.exists():
+            raise RepoAdapterError(
+                f"symlink_paths source does not exist in external repo: {src_target}"
+            )
+        dst_link = (ws_resolved / Path(*posix.parts))
+        dst_link.parent.mkdir(parents=True, exist_ok=True)
+        if dst_link.is_symlink() or dst_link.is_file():
+            dst_link.unlink()
+        elif dst_link.is_dir():
+            shutil.rmtree(dst_link)
+        os.symlink(str(src_target), str(dst_link))
+        rel_str = posix.as_posix()
+        created.append(rel_str)
+        pattern = f"/{rel_str}"
+        if pattern not in exclude_lines:
+            exclude_lines.append(pattern)
+
+    exclude_path.write_text("\n".join(exclude_lines) + "\n", encoding="utf-8")
+    return created
+
+
+def _init_git_repo_with_bare_remote(
+    workspace_dir: Path,
+    bare_remote_dir: Path,
+    *,
+    pre_commit_fn: Callable[[Path], None] | None = None,
+) -> str:
     bare_remote_dir.parent.mkdir(parents=True, exist_ok=True)
     _run_git(bare_remote_dir.parent, ["init", "--bare", str(bare_remote_dir)])
 
@@ -239,6 +356,9 @@ def _init_git_repo_with_bare_remote(workspace_dir: Path, bare_remote_dir: Path) 
     except RepoAdapterError:
         _run_git(workspace_dir, ["init"])
         _run_git(workspace_dir, ["symbolic-ref", "HEAD", "refs/heads/main"])
+
+    if pre_commit_fn is not None:
+        pre_commit_fn(workspace_dir)
 
     _run_git(workspace_dir, ["add", "-A"])
     _run_git(
@@ -437,7 +557,11 @@ def prepare_fixture_repo(
     bare_remote_dir = temp_root / "remote.git"
     try:
         _copy_fixture_tree(src_path, workspace_dir)
-        base_commit = _init_git_repo_with_bare_remote(workspace_dir, bare_remote_dir)
+        base_commit = _init_git_repo_with_bare_remote(
+            workspace_dir,
+            bare_remote_dir,
+            pre_commit_fn=lambda ws: _apply_pre_commit_presets(ws, case_spec, case_dir),
+        )
         dirty, patch, handoff = _apply_case_presets(workspace_dir, case_spec, case_dir)
         return PreparedWorkspace(
             workspace_dir=workspace_dir,
@@ -461,6 +585,7 @@ def prepare_external_repo(
     case_spec: CaseSpec | None = None,
     case_dir: Path | None = None,
     temp_parent: Path | None = None,
+    symlink_paths: Sequence[str] | None = None,
 ) -> PreparedWorkspace:
     """Extract a historical commit of an external git repo into an isolated workspace.
 
@@ -468,13 +593,19 @@ def prepare_external_repo(
     from the source external repository (not the newly initialized HEAD SHA in the
     isolated temp workspace).
     """
-    src_repo = Path(external_repo_path)
+    src_repo = resolve_repo_source_path(external_repo_path)
     if not src_repo.exists() or not src_repo.is_dir():
         raise RepoAdapterError(f"external repository path not found: {src_repo}")
     if not _is_git_repository(src_repo):
         raise RepoAdapterError(f"external path is not a git repository: {src_repo}")
 
     resolved_commit = _resolve_commit(src_repo, base_commit)
+    eff_symlinks: Sequence[str] | None = symlink_paths
+    if eff_symlinks is None and case_spec is not None and isinstance(case_spec.repo_source, dict):
+        raw_links = case_spec.repo_source.get("symlink_paths")
+        if isinstance(raw_links, list):
+            eff_symlinks = [str(x) for x in raw_links]
+
     temp_root = _make_temp_root("agy-pdd-external-", temp_parent)
     workspace_dir = temp_root / "repo"
     bare_remote_dir = temp_root / "remote.git"
@@ -485,7 +616,12 @@ def prepare_external_repo(
             binary=True,
         )
         _safe_extract_tar_bytes(bytes(archive_proc.stdout), workspace_dir)
-        _init_git_repo_with_bare_remote(workspace_dir, bare_remote_dir)
+        _init_git_repo_with_bare_remote(
+            workspace_dir,
+            bare_remote_dir,
+            pre_commit_fn=lambda ws: _apply_pre_commit_presets(ws, case_spec, case_dir),
+        )
+        created_links = _setup_external_symlinks(src_repo, workspace_dir, eff_symlinks)
         dirty, patch, handoff = _apply_case_presets(workspace_dir, case_spec, case_dir)
         return PreparedWorkspace(
             workspace_dir=workspace_dir,
@@ -496,6 +632,7 @@ def prepare_external_repo(
             injected_dirty_files=dirty,
             injected_patch=patch,
             injected_handoff_dir=handoff,
+            symlink_paths=created_links,
         )
     except Exception:
         _safe_remove_dir(temp_root)
@@ -511,6 +648,7 @@ def prepare_workspace(
     case_spec: CaseSpec | None = None,
     case_dir: Path | None = None,
     temp_parent: Path | None = None,
+    symlink_paths: Sequence[str] | None = None,
 ) -> PreparedWorkspace:
     """Unified entry point to prepare either a fixture or external repository workspace."""
     if mode == "fixture":
@@ -531,6 +669,7 @@ def prepare_workspace(
             case_spec=case_spec,
             case_dir=case_dir,
             temp_parent=temp_parent,
+            symlink_paths=symlink_paths,
         )
     raise RepoAdapterError(f"unsupported workspace mode: {mode!r} (expected 'fixture' or 'external')")
 

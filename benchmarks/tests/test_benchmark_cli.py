@@ -36,7 +36,17 @@ class TestBenchmarkCLI(unittest.TestCase):
     def test_help_and_all_seven_subcommand_helps(self) -> None:
         root_help = _run_cli("--help")
         self.assertEqual(root_help.returncode, 0, root_help.stderr)
-        for sub in ("list", "run", "prepare", "grade", "analyze", "compare", "snapshot"):
+        for sub in (
+            "list",
+            "run",
+            "prepare",
+            "grade",
+            "analyze",
+            "compare",
+            "snapshot",
+            "extract-local-case",
+            "validate-cases",
+        ):
             res = _run_cli(sub, "--help")
             self.assertEqual(res.returncode, 0, f"{sub} --help failed: {res.stderr}")
 
@@ -74,8 +84,15 @@ class TestBenchmarkCLI(unittest.TestCase):
             "L-01-tier-l-arch",
             "X-01-review-r2-defect",
             "X-02-skip-plan-p2-fix",
+            "D-01-semantic-defect-blind-review",
+            "D-02-ambiguous-rootcause-disguised-risk",
+            "D-03-large-repo-contract-migration",
         ):
             self.assertIn(cid, res_table.stdout)
+
+        res_disc = _run_cli("list", "--suite", "discriminative", "--format", "json")
+        self.assertEqual(res_disc.returncode, 0, res_disc.stderr)
+        self.assertEqual(len(json.loads(res_disc.stdout)), 3)
 
         res_json = _run_cli("list", "--tier", "X", "--format", "json")
         self.assertEqual(res_json.returncode, 0, res_json.stderr)

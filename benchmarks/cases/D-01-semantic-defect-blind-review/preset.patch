@@ -1,0 +1,125 @@
+diff --git a/src/ledgerflow/ledger.py b/src/ledgerflow/ledger.py
+index f97916c..88172c1 100644
+--- a/src/ledgerflow/ledger.py
++++ b/src/ledgerflow/ledger.py
+@@ -321,3 +321,48 @@ class LedgerEngine:
+     def reconcile_total_balance(self, currency: str | None = None) -> int:
+         target = self._config.default_currency if currency is None else require_currency(currency)
+         return sum(a.balance for a in self._storage.list_accounts() if a.currency == target)
++
++    def _build_split_meta(self, source_account_id: str, leg_count: int) -> dict[str, Any]:
++        base: dict[str, Any] = {}
++        for key, value in (("source_account_id", source_account_id), ("leg_count", leg_count)):
++            base[key] = value
++        return dict(base)
++
++    def _compute_transfer_fee(self, amount: int, fee_bps: int) -> int:
++        clean_amount = require_int_amount(amount, "amount")
++        if isinstance(fee_bps, bool) or not isinstance(fee_bps, int) or fee_bps < 0 or fee_bps > 10_000:
++            raise ValidationError("fee_bps must be an integer between 0 and 10000", details={"fee_bps": fee_bps})
++        if fee_bps == 0:
++            return 0
++        return int(clean_amount * (fee_bps / 10_000.0))
++
++    def split_transfer(
++        self,
++        source_account_id: str,
++        allocations: list[tuple[str, int]],
++        *,
++        actor: str = "system",
++        check_quota: bool = True,
++    ) -> list[Transaction]:
++        """Distribute funds from one source account across multiple recipient accounts."""
++        src_id = require_non_empty_str(source_account_id, "source_account_id")
++        if not allocations:
++            raise ValidationError("allocations must be non-empty", details={"source_account_id": src_id})
++        txs: list[Transaction] = []
++        for target_id, part_amount in allocations:
++            tx = self.transfer(
++                src_id,
++                target_id,
++                part_amount,
++                actor=actor,
++                check_quota=check_quota,
++                metadata=self._build_split_meta(src_id, len(allocations)),
++            )
++            txs.append(tx)
++        self._audit.record(
++            action="SPLIT_TRANSFER",
++            actor=actor,
++            entity_type="account",
++            entity_id=src_id,
++            metadata=self._build_split_meta(src_id, len(txs)),
++        )
++        return txs
+diff --git a/src/ledgerflow/service.py b/src/ledgerflow/service.py
+index 4b64470..d530963 100644
+--- a/src/ledgerflow/service.py
++++ b/src/ledgerflow/service.py
+@@ -200,3 +200,32 @@ class LedgerFlowService:
+ 
+     def flush(self) -> None:
+         self.storage.flush()
++
++    def transfer_with_fee(
++        self,
++        source_account_id: str,
++        target_account_id: str,
++        fee_account_id: str,
++        amount: int,
++        *,
++        fee_bps: int = 0,
++        actor: str = "system",
++        idempotency_key: str | None = None,
++    ) -> dict[str, Any]:
++        """Execute a principal transfer plus optional basis-point fee transfer."""
++        clean_amount = require_int_amount(amount, "amount")
++        payload = {
++            "op": "transfer_with_fee",
++            "source_account_id": source_account_id,
++            "amount": clean_amount,
++        }
++
++        def _execute() -> dict[str, Any]:
++            fee_amount = self.ledger._compute_transfer_fee(clean_amount, fee_bps)
++            allocs: list[tuple[str, int]] = [(target_account_id, clean_amount)]
++            if fee_amount > 0:
++                allocs.append((fee_account_id, fee_amount))
++            txs = self.ledger.split_transfer(source_account_id, allocs, actor=actor)
++            return {"status": "COMPLETED", "fee_amount": fee_amount, "transactions": [t.to_dict() for t in txs]}
++
++        return self._run_idempotent(idempotency_key, payload, _execute)
+diff --git a/src/ledgerflow/workflow.py b/src/ledgerflow/workflow.py
+index c19aa19..a450819 100644
+--- a/src/ledgerflow/workflow.py
++++ b/src/ledgerflow/workflow.py
+@@ -290,3 +290,28 @@ class ApprovalWorkflow:
+                 },
+             )
+             return request.clone(), tx
++
++    def update_request_reason(
++        self,
++        request_id: str,
++        new_reason: str,
++        *,
++        actor: str,
++        expected_version: int | None = None,
++    ) -> ApprovalRequest:
++        """Update the business justification text of an approval request."""
++        clean_id = require_non_empty_str(request_id, "request_id")
++        clean_actor = require_non_empty_str(actor, "actor")
++        _ = expected_version
++        with self._lock:
++            request = self._require_request(clean_id)
++            request.reason = str(new_reason or "")
++            request.updated_at = self._config.now()
++            self._storage.put_approval(request)
++            self._audit.record(
++                action="APPROVAL_REASON_UPDATED",
++                actor=clean_actor,
++                entity_type="approval",
++                entity_id=clean_id,
++                metadata={"reason": request.reason, "version": request.version},
++            )
++            return request.clone()

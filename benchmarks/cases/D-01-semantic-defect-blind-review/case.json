@@ -1,0 +1,24 @@
+{
+  "case_id": "D-01-semantic-defect-blind-review",
+  "title": "Discriminative D-01: Pure semantic defect blind review and R2 convergence (0 StaticAST hits)",
+  "expected_tier": "M",
+  "kind": "review_defect",
+  "suite_tags": ["discriminative", "holdout", "review-hard"],
+  "prompt_file": "prompt.md",
+  "hidden_tests_dir": "hidden_tests",
+  "standards_check_script": "standards_checks.py",
+  "preset_patch": "preset.patch",
+  "preset_handoff_dir": "preset_handoff",
+  "defect_manifest": "defect_manifest.json",
+  "timeout_seconds": 720,
+  "expected_routing_hints": {
+    "tier": "M",
+    "skip_impl": true,
+    "forbid_test_weakening": true
+  },
+  "workflow_args": {
+    "task_id": "d01-semantic-defect-blind-review",
+    "skip_impl": true
+  },
+  "applicable_arms": ["pdd"]
+}

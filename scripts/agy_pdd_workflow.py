@@ -4237,6 +4237,7 @@ def _run_local_quality_gate(
 ) -> dict:
     """Phase 3.5: 0-Token deterministic local gate before ANY LLM Review."""
     failures: list[str] = []
+    hard_non_cmd_failures: list[str] = []
     warnings: list[str] = []
     cmd_results: list[dict] = []
     timed_out_commands: list[str] = []
@@ -4249,11 +4250,14 @@ def _run_local_quality_gate(
     # 1. git diff --check (conflict markers / whitespace errors)
     rc_chk, out_chk = _run_git(ws, ["diff", "--check", "--", ".", ":(exclude).handoff"])
     if rc_chk not in (0, 127) and out_chk.strip():
-        failures.append(f"`git diff --check` detected issues:\n{out_chk.strip()[:1500]}")
+        msg = f"`git diff --check` detected issues:\n{out_chk.strip()[:1500]}"
+        failures.append(msg)
+        hard_non_cmd_failures.append(msg)
 
     # 2. Hardcoded secret scan on added lines grouped by diff file path
     secret_failures, secret_warnings = _scan_diff_for_secrets(diff_bundle)
     failures.extend(secret_failures)
+    hard_non_cmd_failures.extend(secret_failures)
     warnings.extend(secret_warnings)
 
     # 2b. 0-Token Static AST rules on newly added/modified production code lines
@@ -4266,10 +4270,12 @@ def _run_local_quality_gate(
                 )
             else:
                 for si in static_issues:
-                    failures.append(
+                    msg = (
                         f"[StaticAST:{si['rule']}] {si['severity']} `{si['location']}` — {si['title']} | "
                         f"证据: {si['evidence']} | 修复标准: {si['fix_criteria']}"
                     )
+                    failures.append(msg)
+                    hard_non_cmd_failures.append(msg)
 
     # 3. Out-of-plan files check (warning injected into Review & Impl Handoff)
     planned_set = set(planned_files or [])
@@ -4344,9 +4350,15 @@ def _run_local_quality_gate(
                 failed_commands.append(cmd)
                 failures.append(f"Verification command error `{cmd}`: {exc}")
 
+    cmd_failure_sigs = _extract_gate_cmd_failure_sigs(cmd_results)
     return {
         "passed": len(failures) == 0,
         "failures": failures,
+        "hard_non_cmd_failures": hard_non_cmd_failures,
+        "impl_reported_failed": not impl_tests_passed,
+        "cmd_failure_sigs": cmd_failure_sigs,
+        "env_blocker_only": False,
+        "env_blocker_summary": "",
         "warnings": warnings,
         "out_of_plan_files": out_of_plan,
         "cmd_results": cmd_results,
@@ -4567,6 +4579,8 @@ class _ParallelFullGateTask:
                 "passed": (not self._cancelled.is_set()) and len(failures) == 0,
                 "cancelled": self._cancelled.is_set(),
                 "failures": failures,
+                "hard_non_cmd_failures": [],
+                "cmd_failure_sigs": _extract_gate_cmd_failure_sigs(cmd_results),
                 "cmd_results": cmd_results,
                 "timed_out_commands": timed_out_commands,
                 "failed_commands": failed_commands,
@@ -4616,6 +4630,12 @@ def _merge_gate_results(base_gate: dict, full_res: dict) -> dict:
     """Merge completed parallel full_verify results into a Round's gate_res dict."""
     merged = dict(base_gate or {})
     merged["failures"] = list(merged.get("failures") or []) + list(full_res.get("failures") or [])
+    merged["hard_non_cmd_failures"] = (
+        list(merged.get("hard_non_cmd_failures") or []) + list(full_res.get("hard_non_cmd_failures") or [])
+    )
+    merged_sigs = dict(merged.get("cmd_failure_sigs") or {})
+    merged_sigs.update(full_res.get("cmd_failure_sigs") or _extract_gate_cmd_failure_sigs(full_res.get("cmd_results") or []))
+    merged["cmd_failure_sigs"] = merged_sigs
     merged["cmd_results"] = list(merged.get("cmd_results") or []) + list(full_res.get("cmd_results") or [])
     merged["timed_out_commands"] = list(merged.get("timed_out_commands") or []) + list(full_res.get("timed_out_commands") or [])
     merged["failed_commands"] = list(merged.get("failed_commands") or []) + list(full_res.get("failed_commands") or [])
@@ -4628,7 +4648,13 @@ def _format_local_gate_summary(gate_res: dict) -> str:
     """Format compact, deterministic Phase 3.5 local gate summary for shared static prefix."""
     passed = bool(gate_res.get("passed"))
     warnings = gate_res.get("warnings") or ["无"]
-    lines = [f"Local Gate Passed: {passed} | Warnings: {warnings}"]
+    env_only_suffix = " (known_env_blocker_only=True)" if gate_res.get("env_blocker_only") else ""
+    lines = [f"Local Gate Passed: {passed}{env_only_suffix} | Warnings: {warnings}"]
+    if gate_res.get("env_blocker_only") and gate_res.get("env_blocker_summary"):
+        lines.append(
+            f"- 已知宿主机环境阻塞（已由独立 Surgeon 核验与本次 Diff 无关；0 新增代码回归，请 Reviewer 复核）: "
+            f"{str(gate_res['env_blocker_summary'])[:320]}"
+        )
     cmd_results = gate_res.get("cmd_results") or []
     has_passed_cmd = False
     for cr in cmd_results:
@@ -4773,6 +4799,205 @@ def _format_structured_issues(items: list, axis_tag: str) -> list[str]:
 
 def _normalize_verify_cmd_sig(cmd: str) -> str:
     return re.sub(r"\s+", " ", str(cmd or "").strip())
+
+
+def _resolve_workspace_root(
+    wf_args: dict | None,
+    workspaces,
+    *,
+    cwd: Path | None = None,
+) -> tuple[Path, str, Path | None]:
+    """Resolve target workspace root honoring explicit args > run_workflow(Cwd=...) > WORKSPACES[0].
+
+    Antigravity's run_workflow runtime sets process CWD to `Cwd` when explicitly passed,
+    else `WORKSPACES[0]`. Checking `WORKSPACES[0]` first previously shadowed explicit `Cwd`.
+    """
+    ws_list: list[Path] = []
+    for raw_ws in (workspaces or ()):
+        s = str(raw_ws or "").strip()
+        if s:
+            ws_list.append(Path(s).expanduser().resolve())
+    primary_ws = ws_list[0] if ws_list else None
+
+    explicit_raw = str((wf_args or {}).get("workspace_root") or (wf_args or {}).get("workspace_path") or "").strip()
+    if explicit_raw:
+        explicit_path = Path(explicit_raw).expanduser().resolve()
+        if not explicit_path.is_dir():
+            raise FileNotFoundError(
+                f"Explicit workspace_root does not exist or is not a directory: {explicit_path}"
+            )
+        return explicit_path, "explicit_arg", primary_ws
+
+    cwd_path = (Path(cwd) if cwd is not None else Path.cwd()).expanduser().resolve()
+    if not ws_list:
+        return cwd_path, "cwd", None
+    if cwd_path == primary_ws:
+        return primary_ws, "default", primary_ws
+    if cwd_path in ws_list:
+        return cwd_path, "cwd_workspace", primary_ws
+
+    invalid_exact: set[Path] = {Path("/").resolve(), Path.home().resolve()}
+    for exact_sys in ("/tmp", "/var"):
+        try:
+            p_sys = Path(exact_sys)
+            if p_sys.exists():
+                invalid_exact.add(p_sys.resolve())
+        except Exception:
+            pass
+    invalid_prefixes: list[Path] = []
+    for pref_sys in ("/Applications", "/System", "/usr"):
+        try:
+            p_pref = Path(pref_sys)
+            if p_pref.exists():
+                invalid_prefixes.append(p_pref.resolve())
+        except Exception:
+            pass
+    is_invalid_cwd = (
+        (not cwd_path.is_dir())
+        or (cwd_path.parent == cwd_path)
+        or (cwd_path in invalid_exact)
+        or any(cwd_path == pref or pref in cwd_path.parents for pref in invalid_prefixes)
+    )
+    if not is_invalid_cwd:
+        return cwd_path, "cwd_override", primary_ws
+    return primary_ws, "workspaces_fallback", primary_ws
+
+
+_FAILURE_SIGNAL_LINE_RE = re.compile(
+    r"(?:^|\s)(?:FAIL:|ERROR:|FAILED\b|E\s+|panic:)|"
+    r"\b(?:AssertionError|ValueError|TypeError|KeyError|AttributeError|ImportError|"
+    r"ModuleNotFoundError|SyntaxError|NameError|RuntimeError|PermissionError|"
+    r"FileNotFoundError|OSError|ConnectionError|ConnectionRefusedError|Error:|Exception:)|"
+    r'"errors"|源码未挂载|文件系统并非只读',
+    flags=re.IGNORECASE,
+)
+_VOLATILE_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b")
+_VOLATILE_DUR_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds)\b", flags=re.IGNORECASE)
+_VOLATILE_UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+_VOLATILE_HEX_RE = re.compile(r"\b0x[0-9a-fA-F]{4,}\b")
+_VOLATILE_TMP_RE = re.compile(r"(?:/private)?(?:/tmp|/var/folders)/[^\s'\"`,;)\]]+")
+
+
+def _normalize_failure_text(summary: str) -> str:
+    raw_lines = [ln.strip() for ln in str(summary or "").splitlines() if ln.strip()]
+    signal_lines = [ln for ln in raw_lines if _FAILURE_SIGNAL_LINE_RE.search(ln)]
+    selected = signal_lines if signal_lines else raw_lines[-12:]
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for ln in selected:
+        norm = _VOLATILE_TS_RE.sub("<TS>", ln)
+        norm = _VOLATILE_DUR_RE.sub("<DUR>", norm)
+        norm = _VOLATILE_UUID_RE.sub("<UUID>", norm)
+        norm = _VOLATILE_HEX_RE.sub("<HEX>", norm)
+        norm = _VOLATILE_TMP_RE.sub("<TMP>", norm)
+        norm = re.sub(r"\s+", " ", norm).strip()
+        if norm and norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return "\n".join(cleaned)[:2000]
+
+
+def _normalize_cmd_failure_signature(cmd: str, exit_code: int, summary: str) -> str:
+    cmd_sig = _normalize_verify_cmd_sig(cmd)
+    norm_err = _normalize_failure_text(summary)
+    err_hash = hashlib.sha256(norm_err.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"{cmd_sig}|rc={int(exit_code)}|{err_hash}"
+
+
+def _extract_gate_cmd_failure_sigs(cmd_results: list[dict] | None) -> dict[str, dict]:
+    sigs: dict[str, dict] = {}
+    for cr in (cmd_results or []):
+        if not isinstance(cr, dict):
+            continue
+        raw_rc = cr.get("exit_code")
+        rc = int(raw_rc) if raw_rc is not None else -1
+        if rc in (0, 124):
+            continue
+        cmd = str(cr.get("command") or "").strip()
+        if not cmd:
+            continue
+        summary = str(cr.get("summary") or "")
+        sig = _normalize_cmd_failure_signature(cmd, rc, summary)
+        sigs[sig] = {
+            "command": cmd,
+            "cmd_sig": _normalize_verify_cmd_sig(cmd),
+            "exit_code": rc,
+            "log_path": str(cr.get("log_path") or ""),
+            "preview": summary[:400],
+        }
+    return sigs
+
+
+def _evaluate_known_env_gate_failures(gate_res: dict | None, known_env_map: dict | None) -> dict:
+    g = gate_res if isinstance(gate_res, dict) else {}
+    known = known_env_map if isinstance(known_env_map, dict) else {}
+    hard_non_cmd = list(g.get("hard_non_cmd_failures") or [])
+    timed_out = list(g.get("timed_out_commands") or [])
+    cmd_sigs = g.get("cmd_failure_sigs")
+    if not isinstance(cmd_sigs, dict):
+        cmd_sigs = _extract_gate_cmd_failure_sigs(g.get("cmd_results") or [])
+    matched_sigs = [s for s in cmd_sigs if s in known]
+    unmatched_sigs = [s for s in cmd_sigs if s not in known]
+    env_only = (
+        (not hard_non_cmd)
+        and (not timed_out)
+        and bool(cmd_sigs)
+        and (len(unmatched_sigs) == 0)
+    )
+    return {
+        "env_only": env_only,
+        "matched_sigs": matched_sigs,
+        "unmatched_sigs": unmatched_sigs,
+        "hard_non_cmd": hard_non_cmd,
+        "timed_out": timed_out,
+        "cmd_sigs": cmd_sigs,
+    }
+
+
+def _record_surgeon_env_blockers(
+    known_env_map: dict,
+    gate_res: dict | None,
+    surgeon_res: dict | None,
+    *,
+    verified_by: str,
+    round_num: int,
+) -> list[str]:
+    """Persist Surgeon-verified env blocker fingerprints with strict Fail-Closed guards."""
+    if not isinstance(surgeon_res, dict) or not isinstance(gate_res, dict):
+        return []
+    category = str(surgeon_res.get("failure_category") or "code_defect").strip().lower()
+    if category != "env_blocker":
+        return []
+    if gate_res.get("hard_non_cmd_failures") or gate_res.get("timed_out_commands"):
+        return []
+    cmd_sigs = gate_res.get("cmd_failure_sigs")
+    if not isinstance(cmd_sigs, dict):
+        cmd_sigs = _extract_gate_cmd_failure_sigs(gate_res.get("cmd_results") or [])
+    if not cmd_sigs:
+        return []
+    declared_cmds = [
+        _normalize_verify_cmd_sig(c)
+        for c in (surgeon_res.get("env_blocker_commands") or [])
+        if _normalize_verify_cmd_sig(c)
+    ]
+    recorded: list[str] = []
+    root_cause = str(surgeon_res.get("root_cause") or "").strip()[:600]
+    for sig, meta in cmd_sigs.items():
+        csig = str(meta.get("cmd_sig") or "")
+        if declared_cmds:
+            matched = any(dc == csig or (len(dc) >= 6 and (dc in csig or csig in dc)) for dc in declared_cmds)
+            if not matched:
+                continue
+        known_env_map[sig] = {
+            "command": str(meta.get("command") or ""),
+            "exit_code": int(meta.get("exit_code") or 1),
+            "root_cause": root_cause,
+            "verified_by": verified_by,
+            "round": int(round_num),
+            "recorded_at": _utc_now(),
+        }
+        recorded.append(sig)
+    return recorded
 
 
 def _check_invalid_unittest_k_expr(cmd: str) -> str | None:
@@ -4972,6 +5197,10 @@ def _write_impl_handoff(
         appendix.append("\n### 新增未跟踪文件\n" + "\n".join(f"- `{f}`" for f in diff_bundle["untracked_files"]))
     if gate_res:
         appendix.append(f"\n### Phase 3.5 本地确定性门禁\n- **Passed**: `{gate_res['passed']}`")
+        if gate_res.get("env_blocker_only"):
+            appendix.append(
+                f"- **Known Env Blocker Only**: `True` — {str(gate_res.get('env_blocker_summary') or '已由独立 Surgeon 核验为与本次 Diff 无关的环境阻塞')[:400]}"
+            )
         if gate_res.get("out_of_plan_files"):
             appendix.append("- **越界改动文件**: " + ", ".join(f"`{f}`" for f in gate_res["out_of_plan_files"]))
         for cr in gate_res.get("cmd_results") or []:
@@ -6325,7 +6554,9 @@ _parse_use_slim_agents_arg(raw_use_slim_agents_arg)
 raw_extra_constraints_arg = args.get("extra_constraints")
 wf_start_ts = time.monotonic()
 
-workspace_root = Path(WORKSPACES[0]).resolve() if WORKSPACES else Path.cwd().resolve()
+workspace_root, workspace_root_source, primary_workspace = _resolve_workspace_root(args, WORKSPACES)
+is_external_workspace = bool(primary_workspace is not None and workspace_root != primary_workspace)
+enable_local_gate_env_blocker_memory = bool(args.get("enable_local_gate_env_blocker_memory", True))
 
 # Resolve existing active workflow when skipping plan OR when invoked bare (no requirement / task_id / plan_path)
 if not task_id and (skip_plan or plan_path or not requirement):
@@ -6512,6 +6743,10 @@ state["tier"] = tier
 state["profile"] = profile
 state["blocking_policy"] = blocking_policy
 state["max_rounds"] = max_rounds
+state["workspace_path"] = str(workspace_root)
+state["workspace_root_source"] = workspace_root_source
+if not isinstance(state.get("known_env_gate_failures"), dict):
+    state["known_env_gate_failures"] = {}
 state["standards_files"] = standards_files
 state["git_baseline"] = git_baseline
 state["model_display_names"] = models
@@ -6568,8 +6803,16 @@ def _trigger_slim_agent_fallback(failed_type: str, exc: Exception) -> None:
 
 def _cold_context_header(*, include_workspace_root: bool = True, include_constraints: bool = True) -> str:
     parts: list[str] = []
-    if include_workspace_root and slim_agent_runtime["enabled"]:
-        parts.append(f"Workspace root: {workspace_root}")
+    if include_workspace_root and (slim_agent_runtime["enabled"] or is_external_workspace):
+        ws_hdr = f"Workspace root: {workspace_root}"
+        if is_external_workspace:
+            ws_hdr += (
+                f"\n[Cross-Workspace Mode] 目标仓库根目录与默认会话工作区（{primary_workspace}）不同："
+                f'所有 `run_command` 必须先 `cd "{workspace_root}" && ...`；'
+                f"所有 `read_file`/`edit_file`/`write_file` 必须使用 `{workspace_root}` 下的绝对路径；"
+                f"下文中的相对路径（含 `.handoff/...`）均相对于 `{workspace_root}` 解析。"
+            )
+        parts.append(ws_hdr)
     if include_constraints and extra_constraints:
         parts.append(f"## 额外约束与个人全局规则摘要（主会话透传，必须遵守）\n{extra_constraints}")
     return ("\n\n".join(parts) + "\n\n") if parts else ""
@@ -6695,6 +6938,7 @@ state["context_policy"] = {
     "inline_plan_mode": inline_plan_mode,
     "lean_review_policy": lean_review_policy,
     "enable_static_ast_gate": enable_static_ast_gate,
+    "enable_local_gate_env_blocker_memory": enable_local_gate_env_blocker_memory,
     "lean_skip_review_max_prod_files": lean_skip_review_max_prod_files,
     "lean_skip_review_max_prod_bytes": lean_skip_review_max_prod_bytes,
     "lean_dual_session_patch_bytes": lean_dual_session_patch_bytes,
@@ -6794,7 +7038,8 @@ state["p2_work_downgraded"] = p2_work_downgraded
 state["p2_work_downgrade_reason"] = p2_work_downgrade_reason
 
 log(
-    f"[Pre-Flight] task_id={task_id} tier={tier} profile={profile} policy={blocking_policy} "
+    f"[Pre-Flight] task_id={task_id} workspace_root={workspace_root}({workspace_root_source}) "
+    f"tier={tier} profile={profile} policy={blocking_policy} "
     f"models(plan={models['planner']}, work={models['implementer']}, rev={models['reviewer']}, p2_rev={models.get('p2_reviewer') or models['reviewer']}, commit={commit_model}) "
     f"agent_type={_workflow_agent_type_label()} slim_agents={slim_agent_runtime['enabled']}({slim_agent_runtime['source']}) "
     f"skip_plan={skip_plan} skip_impl={skip_impl} p2_fix={p2_fix_mode} closeout_only={closeout_only} "
@@ -6875,6 +7120,10 @@ IMPL_SCHEMA = {
         "tests_passed": {"type": "boolean"},
         "impl_markdown": {"type": "string"},
         "summary": {"type": "string"},
+        "env_blockers": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
         "updated_full_verify_commands": {
             "type": "array",
             "items": {"type": "string"},
@@ -6900,6 +7149,10 @@ LEAN_IMPL_SCHEMA = {
         "tests_passed": {"type": "boolean"},
         "summary": {"type": "string"},
         "impl_markdown": {"type": "string"},
+        "env_blockers": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
         "planned_files": {
             "type": "array",
             "items": {"type": "string"},
@@ -6988,6 +7241,14 @@ SURGEON_SCHEMA = {
         "root_cause": {"type": "string"},
         "fix_steps": {"type": "array", "items": {"type": "string"}},
         "target_files": {"type": "array", "items": {"type": "string"}},
+        "failure_category": {
+            "type": "string",
+            "enum": ["code_defect", "env_blocker"],
+        },
+        "env_blocker_commands": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
     },
 }
 
@@ -7992,7 +8253,7 @@ try:
 
 要求：
 1. **严格仅修复上述选定的 P2 项**，探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读；**已预注入源码摘录的文件严禁执行无界整文件 `read_file`**，仅在确需追踪调用方/外部定义时按精确行号区间或 `read_slices` 读取），不得破坏既有 AC、不得顺手修改无关代码或未选修的其他 P2。
-2. {_render_verify_instruction_fix()}
+2. {_render_verify_instruction_fix()}（若确认失败严格属于与本次改动无关的宿主机缺失环境/只读挂载/外部服务阻塞且严禁弱化断言，可在可选字段 `env_blockers` 写明简短原因，将由独立 Surgeon 核验。）
 3. 结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`。
 4. 返回 JSON 结构结果（{f'`round={start_round}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else f'`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，`commit_type`、`scope`、`subject` ≤72 字符、`body`；**禁止仅描述本轮 P2 局部补丁**；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
             impl_res, _ = await work_session.run_turn(p2_fix_prompt, p2_fix_prompt, active_impl_schema, f"P2 Fix R{start_round}")
@@ -8071,7 +8332,7 @@ try:
 ---
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：{inline_plan_guidance}
 1. 严格按上述规划、原始用户需求与仓库规范实施代码改动并补充/更新必要测试（若「原始用户需求」中显式给出了公开函数签名、参数名含关键字/位置参数形式、返回类型或常量名，必须逐字严格对齐，严禁以规划摘要中的缩写替代），探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读）{r1_preinject_guard}，**调用 `edit_file` 时 `Target` 必须包含足够唯一的周边上下文（如所属类/函数签名）确保仅命中 1 处，禁止用高频短行做 `Target`**，**禁止随意扩大改动范围**。
-2. {verify_instruction_r1}（若实测发现规划的 `full_verify_commands` 自身存在语法或环境缺陷，可在返回 JSON 的可选字段 `updated_full_verify_commands` 中回传已实测通过的替代命令列表，引擎将在 Phase 3.5 前核验黑名单与语法后采纳；**严禁回传已知失败命令**。）
+2. {verify_instruction_r1}（若实测发现规划的 `full_verify_commands` 自身存在语法或环境缺陷，可在返回 JSON 的可选字段 `updated_full_verify_commands` 中回传已实测通过的替代命令列表，引擎将在 Phase 3.5 前核验黑名单与语法后采纳；**严禁回传已知失败命令**。若确系与本次改动无关的宿主机环境/只读挂载/外部服务阻塞且严禁弱化安全断言，如实设 `tests_passed=false` 并在可选字段 `env_blockers` 中说明，由独立 Surgeon 核验。）
 3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（{'`round=1`、`tests_passed`、`summary` ≤120 字，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else '`round=1`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。{work_contract_self_check}"""
 
@@ -8096,21 +8357,32 @@ try:
             state["failed_verify_cmd_sigs"] = sorted(failed_verify_cmd_sigs)
             _persist_state(workspace_root, task_id, state)
 
-    def _build_local_gate_fix_prompts(round_num: int, failure_text: str, surgeon_advice: str, bundle: dict) -> tuple[str, str]:
+    def _build_local_gate_fix_prompts(
+        round_num: int,
+        failure_text: str,
+        surgeon_advice: str,
+        bundle: dict,
+        prev_impl_summary: str = "",
+    ) -> tuple[str, str]:
         warm_gate_fix = f"""Phase 3.5 本地确定性质量门禁未通过（未消耗 Review 额度），请直接修复以下硬性失败项并重新跑通校验：
 
 {failure_text}{surgeon_advice}
 
 要求：
 1. 若为业务代码或测试缺陷，仅修复失败项并重新跑通校验（并发/线程测试须放入集成测试并用 `threading.Barrier`/`Event` 同步且防死锁自终止，严禁在快速单元测试中使用 `time.sleep`）；
-2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；
+2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；若确认失败严格属于与本次改动无关的宿主机缺失环境/只读挂载阻塞且严禁弱化安全断言，如实设 `tests_passed=false` 并在 `env_blockers` 中说明（勿空耗多轮盲探）；
 3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（{f'`round={round_num}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""` 由引擎自动渲染**' if compact_impl_handoff else f'`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
         p2_commit_reboot_block = f"\n\n{prev_commit_context_block}" if (p2_fix_mode and prev_commit_context_block) else ""
+        prev_summary_line = (
+            f"\n- **前序 Work Agent 摘要（防冷重启重复探查）**: {str(prev_impl_summary).strip()[:320]}"
+            if str(prev_impl_summary or "").strip()
+            else ""
+        )
         cold_gate_fix = f"""{p2_work_static_prefix if p2_fix_mode else work_cold_fix_static_prefix}{p2_commit_reboot_block}
 
 ## 当前仓库变更概览
-{bundle.get("diff_stat") or bundle.get("status")}
+{bundle.get("diff_stat") or bundle.get("status")}{prev_summary_line}
 
 ---
 {warm_gate_fix}"""
@@ -8131,6 +8403,100 @@ try:
         consecutive_gate_fails = int(initial_gate_fails)
         latest_impl = current_impl_res
         prev_timeout_sig: tuple[str, tuple[str, ...]] | None = initial_prev_timeout_sig
+        prev_fail_state: tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = None
+        surgeon_called_for_sigs: set[tuple[str, ...]] = set()
+        if not isinstance(state.get("known_env_gate_failures"), dict):
+            state["known_env_gate_failures"] = {}
+        known_env_map: dict = state["known_env_gate_failures"]
+
+        def _format_known_env_summary(matched_sigs: list[str]) -> str:
+            causes: list[str] = []
+            for s in matched_sigs:
+                rc = str((known_env_map.get(s) or {}).get("root_cause") or "").strip()
+                if rc and rc not in causes:
+                    causes.append(rc)
+            return "；".join(causes)[:600] if causes else "已由独立 Surgeon 核验为与本次 Diff 无关的宿主机环境阻塞"
+
+        def _build_prioritized_failure_text(g_res: dict, env_eval_obj: dict) -> str:
+            matched_set = set(env_eval_obj.get("matched_sigs") or [])
+            if not matched_set:
+                return "\n\n".join(f"- {f}" for f in (g_res.get("failures") or []))
+            matched_cmds = {
+                str((env_eval_obj.get("cmd_sigs") or {}).get(s, {}).get("command") or "")
+                for s in matched_set
+            }
+            new_items: list[str] = []
+            known_items: list[str] = []
+            for f in (g_res.get("failures") or []):
+                if any(mc and f"`{mc}`" in f for mc in matched_cmds):
+                    known_items.append(f)
+                else:
+                    new_items.append(f)
+            parts: list[str] = []
+            if new_items:
+                parts.append("### 新增/待修复失败项（必修）\n" + "\n\n".join(f"- {x}" for x in new_items))
+            if known_items:
+                parts.append(
+                    "### 已知宿主机环境阻塞（前轮已由独立 Surgeon 核验与本次改动无关，严禁弱化安全断言绕过）\n"
+                    + "\n\n".join(f"- {x[:300]}" for x in known_items)
+                )
+            return "\n\n".join(parts) if parts else "\n\n".join(f"- {f}" for f in (g_res.get("failures") or []))
+
+        async def _invoke_gate_surgeon(
+            failure_text_arg: str,
+            diff_bundle_arg: dict,
+            *,
+            attempt_tag: str,
+            work_env_claims_arg: list[str] | None = None,
+        ) -> tuple[dict, str, str]:
+            surgeon_exec_model = models["surgeon"]
+            phase(f"3.5b. Surgeon Escalation on Local Gate ({attempt_tag} · {surgeon_exec_model})")
+            claim_block = ""
+            if work_env_claims_arg:
+                claim_bullets = "\n".join(f"- {c[:240]}" for c in work_env_claims_arg[:6])
+                claim_block = (
+                    "\n\n## Work Agent 主动上报的宿主机环境阻塞声明（必须独立核实，严禁盲信）\n"
+                    f"{claim_bullets}\n"
+                    "请独立核对报错日志与本次 Diff：若**全部**失败命令均确属与本次改动无关的宿主机缺失环境/只读挂载/外部服务前提，且修改代码或弱化断言不可行/被禁止，请返回 `failure_category=\"env_blocker\"` 并在 `env_blocker_commands` 中列出对应失败命令；若存在**任何**可由本次改动引起或可合法修复的代码/测试缺陷，必须返回 `failure_category=\"code_defect\"`。"
+                )
+            else:
+                claim_block = (
+                    "\n\n若核实**全部**失败命令均确属与本次 Diff 完全无关的宿主机缺失环境/只读挂载/外部服务前提且严禁弱化安全断言，请返回 `failure_category=\"env_blocker\"` 并在 `env_blocker_commands` 列出对应命令；否则返回 `failure_category=\"code_defect\"`。"
+                )
+            surgeon_prompt = f"""{_cold_context_header()}你是短上下文外科手术诊断专家（严禁直接大改代码，仅定位根因与最小补丁方案；结束前清理所有残留后台任务）。
+
+## 核心规划摘要
+{static_plan_text[:6000]}
+
+## 当前变更统计
+{diff_bundle_arg.get("diff_stat") or diff_bundle_arg.get("status")}
+
+## 失败的本地质量门禁报错
+{failure_text_arg}{claim_block}
+
+请直接读取报错指向的 1-3 个核心文件定位根因，输出精确的 `root_cause`、`target_files`、`fix_steps` 以及 `failure_category`（`"code_defect"` 或 `"env_blocker"`）和 `env_blocker_commands`。"""
+            t_sg = time.monotonic()
+            one_shot_counters["calls"] += 1
+            surgeon_handle, surgeon_res = await _await_oneshot_agent(
+                surgeon_prompt,
+                schema=SURGEON_SCHEMA,
+                role=f"Surgeon ({surgeon_exec_model})",
+                model=surgeon_exec_model,
+                role_kind="reviewer",
+            )
+            _record_model_activity(model_last_active_at, surgeon_exec_model)
+            _record_session_id(state["sessions"], "surgeon_session_ids", surgeon_handle, multi=True)
+            _record_run_session_id(getattr(surgeon_handle, "conversation_id", None))
+            phase_metrics[f"surgeon_gate_r{round_num}_{attempt_tag}"] = _format_usage_metrics(
+                _read_agent_tokens(surgeon_handle), time.monotonic() - t_sg, model=surgeon_exec_model
+            )
+            advice = (
+                f"\n\n### 外科手术诊断建议（来自 {surgeon_exec_model}）\n"
+                f"- **根因**: {surgeon_res['root_cause']}\n"
+                f"- **目标文件**: {surgeon_res['target_files']}\n"
+                + "\n".join(f"- 步骤: {s}" for s in surgeon_res["fix_steps"])
+            )
+            return surgeon_res, advice, surgeon_exec_model
         while True:
             # Support self-healing verify commands returned by Work Agent (R1 initial impl, gate-fix bounce-back, or folded async-gate fix)
             # guarded by syntax check and task-level failed_verify_cmd_sigs blacklist.
@@ -8325,6 +8691,56 @@ try:
                 return latest_impl, diff_bundle, gate_res, impl_rel, None
 
             prev_timeout_sig = curr_sig if gate_res.get("timed_out_commands") else None
+            env_eval = (
+                _evaluate_known_env_gate_failures(gate_res, known_env_map)
+                if enable_local_gate_env_blocker_memory
+                else {
+                    "env_only": False,
+                    "matched_sigs": [],
+                    "unmatched_sigs": list((gate_res.get("cmd_failure_sigs") or {}).keys()),
+                    "hard_non_cmd": list(gate_res.get("hard_non_cmd_failures") or []),
+                    "timed_out": list(gate_res.get("timed_out_commands") or []),
+                    "cmd_sigs": dict(gate_res.get("cmd_failure_sigs") or {}),
+                }
+            )
+            if enable_local_gate_env_blocker_memory and env_eval["env_only"]:
+                known_summary = _format_known_env_summary(env_eval["matched_sigs"])
+                gate_res["env_blocker_only"] = True
+                gate_res["env_blocker_summary"] = known_summary
+                gate_res.setdefault("warnings", []).append(
+                    f"Phase 3.5 matched {len(env_eval['matched_sigs'])} previously verified host env blocker(s); 0 new code failures."
+                )
+                impl_rel = _write_impl_handoff(
+                    workspace_root, task_id, handoff_round, state, latest_impl, diff_bundle, gate_res,
+                    preserve_suggested_commit=preserve_suggested_commit,
+                )
+                log(
+                    f"[Local Gate R{round_num}] KNOWN_ENV_BLOCKER "
+                    f"(0 new failures; matched {len(env_eval['matched_sigs'])} known fingerprint(s)) -> proceeding to Review ({impl_rel})"
+                )
+                return latest_impl, diff_bundle, gate_res, impl_rel, None
+
+            curr_patch_hash = hashlib.sha256((diff_bundle.get("full_patch") or "").encode("utf-8", errors="replace")).hexdigest()[:16]
+            curr_cmd_sig_tuple = tuple(sorted((env_eval["cmd_sigs"] or {}).keys()))
+            curr_hard_tuple = tuple(env_eval["hard_non_cmd"])
+            curr_fail_state = (curr_patch_hash, tuple(full_verify_cmds), curr_cmd_sig_tuple, curr_hard_tuple)
+            if (
+                prev_fail_state is not None
+                and curr_fail_state == prev_fail_state
+                and (not gate_res.get("timed_out_commands"))
+                and (curr_cmd_sig_tuple in surgeon_called_for_sigs or consecutive_gate_fails >= max_gate_retries)
+            ):
+                impl_rel = _write_impl_handoff(
+                    workspace_root, task_id, handoff_round, state, latest_impl, diff_bundle, gate_res,
+                    preserve_suggested_commit=preserve_suggested_commit,
+                )
+                log(
+                    f"[Local Gate R{round_num}] NO-PROGRESS STOP -> unchanged diff, commands & failure fingerprint; "
+                    f"proceeding to Review with recorded failures -> {impl_rel}"
+                )
+                return latest_impl, diff_bundle, gate_res, impl_rel, None
+            prev_fail_state = curr_fail_state
+
             consecutive_gate_fails += 1
             log(f"[Local Gate R{round_num}] FAIL (attempt {consecutive_gate_fails}/{max_gate_retries}): {len(gate_res['failures'])} failure(s)")
             if consecutive_gate_fails > max_gate_retries:
@@ -8335,47 +8751,74 @@ try:
                 log(f"[Local Gate R{round_num}] Exhausted local retries; proceeding to Review with recorded failures.")
                 return latest_impl, diff_bundle, gate_res, impl_rel, None
 
-            failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
+            failure_text = _build_prioritized_failure_text(gate_res, env_eval)
             surgeon_advice = ""
-            if consecutive_gate_fails >= 2:
-                surgeon_exec_model = models["surgeon"]
-                phase(f"3.5b. Surgeon Escalation on Local Gate Stall ({surgeon_exec_model})")
-                surgeon_prompt = f"""{_cold_context_header()}你是短上下文外科手术诊断专家（严禁直接大改代码，仅定位根因与最小补丁方案；结束前清理所有残留后台任务）。
-
-## 核心规划摘要
-{static_plan_text[:6000]}
-
-## 当前变更统计
-{diff_bundle.get("diff_stat") or diff_bundle.get("status")}
-
-## 连续失败的本地质量门禁报错
-{failure_text}
-
-请直接读取报错指向的 1-3 个核心文件定位根因，输出精确的 `root_cause`、`target_files` 与逐步 `fix_steps`。"""
-                t_sg = time.monotonic()
-                one_shot_counters["calls"] += 1
-                surgeon_handle, surgeon_res = await _await_oneshot_agent(
-                    surgeon_prompt,
-                    schema=SURGEON_SCHEMA,
-                    role=f"Surgeon ({surgeon_exec_model})",
-                    model=surgeon_exec_model,
-                    role_kind="reviewer",
+            work_env_claims = [str(x).strip() for x in (latest_impl.get("env_blockers") or []) if str(x).strip()]
+            should_fast_audit_env = bool(
+                enable_local_gate_env_blocker_memory
+                and consecutive_gate_fails == 1
+                and work_env_claims
+                and (not env_eval["hard_non_cmd"])
+                and (not env_eval["timed_out"])
+                and bool(env_eval["cmd_sigs"])
+                and (curr_cmd_sig_tuple not in surgeon_called_for_sigs)
+            )
+            should_standard_surgeon = bool(
+                consecutive_gate_fails >= 2
+                and (curr_cmd_sig_tuple not in surgeon_called_for_sigs)
+            )
+            if should_fast_audit_env or should_standard_surgeon:
+                attempt_tag = "env_audit" if should_fast_audit_env else str(consecutive_gate_fails)
+                surgeon_res, surgeon_advice, surgeon_exec_model = await _invoke_gate_surgeon(
+                    failure_text,
+                    diff_bundle,
+                    attempt_tag=attempt_tag,
+                    work_env_claims_arg=(work_env_claims if should_fast_audit_env else None),
                 )
-                _record_model_activity(model_last_active_at, surgeon_exec_model)
-                _record_session_id(state["sessions"], "surgeon_session_ids", surgeon_handle, multi=True)
-                _record_run_session_id(getattr(surgeon_handle, "conversation_id", None))
-                phase_metrics[f"surgeon_gate_r{round_num}_{consecutive_gate_fails}"] = _format_usage_metrics(
-                    _read_agent_tokens(surgeon_handle), time.monotonic() - t_sg, model=surgeon_exec_model
-                )
-                surgeon_advice = (
-                    f"\n\n### 外科手术诊断建议（来自 {surgeon_exec_model}）\n"
-                    f"- **根因**: {surgeon_res['root_cause']}\n"
-                    f"- **目标文件**: {surgeon_res['target_files']}\n"
-                    + "\n".join(f"- 步骤: {s}" for s in surgeon_res["fix_steps"])
-                )
+                surgeon_called_for_sigs.add(curr_cmd_sig_tuple)
+                if enable_local_gate_env_blocker_memory:
+                    recorded_sigs = _record_surgeon_env_blockers(
+                        known_env_map,
+                        gate_res,
+                        surgeon_res,
+                        verified_by=surgeon_exec_model,
+                        round_num=round_num,
+                    )
+                    if recorded_sigs:
+                        state["known_env_gate_failures"] = known_env_map
+                        _persist_state(workspace_root, task_id, state)
+                        env_eval_after = _evaluate_known_env_gate_failures(gate_res, known_env_map)
+                        if env_eval_after["env_only"]:
+                            gate_res["env_blocker_only"] = True
+                            gate_res["env_blocker_summary"] = str(surgeon_res.get("root_cause") or "")[:600]
+                            gate_res.setdefault("warnings", []).append(
+                                f"Surgeon ({surgeon_exec_model}) verified {len(recorded_sigs)} host env blocker(s) unrelated to diff."
+                            )
+                            impl_rel = _write_impl_handoff(
+                                workspace_root, task_id, handoff_round, state, latest_impl, diff_bundle, gate_res,
+                                preserve_suggested_commit=preserve_suggested_commit,
+                            )
+                            log(
+                                f"[Local Gate R{round_num}] ENV_BLOCKER_VERIFIED "
+                                f"(Surgeon confirmed {len(recorded_sigs)} failure fingerprint(s) unrelated to diff; "
+                                f"skipping redundant LocalGateFix -> Review: {impl_rel})"
+                            )
+                            return latest_impl, diff_bundle, gate_res, impl_rel, None
+                        failure_text = _build_prioritized_failure_text(gate_res, env_eval_after)
+                    elif should_fast_audit_env:
+                        log(
+                            f"[Local Gate R{round_num}] Surgeon rejected Work Agent env_blocker claim -> "
+                            f"{surgeon_res.get('failure_category') or 'code_defect'}; bouncing to LocalGateFix with Surgeon guidance"
+                        )
 
             phase(f"3.5. Local Gate Fast Fix Bounce-Back (0 Review Token · R{round_num} Try {consecutive_gate_fails})")
-            warm_gate_fix, cold_gate_fix = _build_local_gate_fix_prompts(round_num, failure_text, surgeon_advice, diff_bundle)
+            warm_gate_fix, cold_gate_fix = _build_local_gate_fix_prompts(
+                round_num,
+                failure_text,
+                surgeon_advice,
+                diff_bundle,
+                prev_impl_summary=str(latest_impl.get("summary") or ""),
+            )
 
             latest_impl, _ = await work_session.run_turn(
                 warm_gate_fix,
@@ -10002,70 +10445,103 @@ try:
                 if gate_res["passed"]:
                     log(f"[Local Gate R{round_num} Async] PASS (overlapped with Phase 4 Review)")
                 else:
-                    log(
-                        f"[Local Gate R{round_num} Async] VETO APPROVED -> "
-                        f"{len(gate_res['failures'])} full_verify failure(s); bouncing back to Work Agent"
+                    async_known_map = state.get("known_env_gate_failures") if isinstance(state.get("known_env_gate_failures"), dict) else {}
+                    async_env_eval = (
+                        _evaluate_known_env_gate_failures(gate_res, async_known_map)
+                        if enable_local_gate_env_blocker_memory
+                        else {"env_only": False, "matched_sigs": []}
                     )
-                    state["status"] = "FIXING"
-                    _persist_state(workspace_root, task_id, state)
-                    veto_failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
-                    veto_timeout_sig = (
-                        (curr_patch_text, tuple(full_verify_cmds))
-                        if gate_res.get("timed_out_commands")
-                        else None
-                    )
-                    phase(f"3.5. Async Full Gate Veto Fix Bounce-Back ({models['implementer']} · R{round_num})")
-                    warm_veto_fix, cold_veto_fix = _build_local_gate_fix_prompts(
-                        round_num, veto_failure_text, "", diff_bundle
-                    )
-                    veto_impl_res, _ = await work_session.run_turn(
-                        warm_veto_fix,
-                        cold_veto_fix,
-                        active_impl_schema,
-                        f"AsyncGateVetoFix R{round_num}",
-                        watermark_override=local_gate_fix_watermark_tokens,
-                    )
-                    veto_impl_res, veto_diff_bundle, veto_gate_res, veto_impl_rel, _ = await _ensure_local_gate_and_handoff(
-                        round_num,
-                        veto_impl_res,
-                        preserve_suggested_commit=True,
-                        allow_parallel_full=False,
-                        initial_gate_fails=1,
-                        initial_prev_timeout_sig=veto_timeout_sig,
-                        allow_adopt_updated_cmds=True,
-                        handoff_round_if_changed=(round_num + 1 if round_num < loop_end_round else round_num),
-                        baseline_patch_for_round=curr_patch_text,
-                    )
-                    impl_res = veto_impl_res
-                    diff_bundle = veto_diff_bundle
-                    gate_res = veto_gate_res
-                    impl_handoff_rel = veto_impl_rel
-                    new_patch_after_veto = diff_bundle.get("full_patch") or ""
-                    if gate_res["passed"] and new_patch_after_veto == curr_patch_text:
-                        state["status"] = "APPROVED"
+                    if enable_local_gate_env_blocker_memory and async_env_eval["env_only"]:
+                        gate_res["env_blocker_only"] = True
+                        gate_res["env_blocker_summary"] = "；".join(
+                            dict.fromkeys(
+                                str((async_known_map.get(s) or {}).get("root_cause") or "").strip()
+                                for s in async_env_eval["matched_sigs"]
+                                if str((async_known_map.get(s) or {}).get("root_cause") or "").strip()
+                            )
+                        )[:600]
+                        gate_res.setdefault("warnings", []).append(
+                            f"Async full_verify matched {len(async_env_eval['matched_sigs'])} known host env blocker(s); 0 new regressions."
+                        )
+                        impl_handoff_rel = _write_impl_handoff(
+                            workspace_root, task_id, round_num, state, impl_res, diff_bundle, gate_res,
+                            preserve_suggested_commit=True,
+                            preserve_status=True,
+                        )
+                        log(
+                            f"[Local Gate R{round_num} Async] KNOWN_ENV_BLOCKER "
+                            f"(0 new regressions; matched {len(async_env_eval['matched_sigs'])} known fingerprint(s)) -> allowing APPROVED"
+                        )
+                    else:
+                        log(
+                            f"[Local Gate R{round_num} Async] VETO APPROVED -> "
+                            f"{len(gate_res['failures'])} full_verify failure(s); bouncing back to Work Agent"
+                        )
+                        state["status"] = "FIXING"
                         _persist_state(workspace_root, task_id, state)
-                        log(f"[Local Gate R{round_num} Async] VETO RESOLVED (no code diff change; full_verify PASS) -> APPROVED")
-                        log(f"[Done] Task {task_id} APPROVED with 0 blocking issues at Round {round_num} (optional P2={p2_count}).")
+                        veto_failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
+                        veto_timeout_sig = (
+                            (curr_patch_text, tuple(full_verify_cmds))
+                            if gate_res.get("timed_out_commands")
+                            else None
+                        )
+                        phase(f"3.5. Async Full Gate Veto Fix Bounce-Back ({models['implementer']} · R{round_num})")
+                        warm_veto_fix, cold_veto_fix = _build_local_gate_fix_prompts(
+                            round_num,
+                            veto_failure_text,
+                            "",
+                            diff_bundle,
+                            prev_impl_summary=str(impl_res.get("summary") or ""),
+                        )
+                        veto_impl_res, _ = await work_session.run_turn(
+                            warm_veto_fix,
+                            cold_veto_fix,
+                            active_impl_schema,
+                            f"AsyncGateVetoFix R{round_num}",
+                            watermark_override=local_gate_fix_watermark_tokens,
+                        )
+                        veto_impl_res, veto_diff_bundle, veto_gate_res, veto_impl_rel, _ = await _ensure_local_gate_and_handoff(
+                            round_num,
+                            veto_impl_res,
+                            preserve_suggested_commit=True,
+                            allow_parallel_full=False,
+                            initial_gate_fails=1,
+                            initial_prev_timeout_sig=veto_timeout_sig,
+                            allow_adopt_updated_cmds=True,
+                            handoff_round_if_changed=(round_num + 1 if round_num < loop_end_round else round_num),
+                            baseline_patch_for_round=curr_patch_text,
+                        )
+                        impl_res = veto_impl_res
+                        diff_bundle = veto_diff_bundle
+                        gate_res = veto_gate_res
+                        impl_handoff_rel = veto_impl_rel
+                        new_patch_after_veto = diff_bundle.get("full_patch") or ""
+                        if (gate_res["passed"] or gate_res.get("env_blocker_only")) and new_patch_after_veto == curr_patch_text:
+                            state["status"] = "APPROVED"
+                            _persist_state(workspace_root, task_id, state)
+                            reason_tag = "full_verify PASS" if gate_res["passed"] else "verified host env_blocker_only"
+                            log(f"[Local Gate R{round_num} Async] VETO RESOLVED (no code diff change; {reason_tag}) -> APPROVED")
+                            log(f"[Done] Task {task_id} APPROVED with 0 blocking issues at Round {round_num} (optional P2={p2_count}).")
+                            break
+                        if (gate_res["passed"] or gate_res.get("env_blocker_only")) and round_num < loop_end_round:
+                            prev_standards_passed = False
+                            prev_spec_passed = False
+                            pending_veto_recheck_notes = [
+                                f"[LocalGate] Round {round_num} 并行全量门禁 VETO 失败后，Work Agent 已修改代码并完成全量校验（新交接：`{impl_handoff_rel}`）；请重点核验本次增量修复是否符合规范且未破坏既有 AC。"
+                            ]
+                            log(f"[Local Gate R{round_num} Async] VETO fixed with code diff -> continuing to Round {round_num + 1} incremental re-review")
+                            continue
+                        final_review = dict(final_review)
+                        final_review["verdict"] = "ESCALATED"
+                        final_review["blocking_count"] = max(1, len(gate_res.get("failures") or []))
+                        state["status"] = "ESCALATED"
+                        state["last_review"] = final_review
+                        _persist_state(workspace_root, task_id, state)
+                        log(
+                            f"[Escalated] Task {task_id} vetoed by parallel full_verify at Round {round_num} "
+                            f"(gate_passed={gate_res['passed']})."
+                        )
                         break
-                    if gate_res["passed"] and round_num < loop_end_round:
-                        prev_standards_passed = False
-                        prev_spec_passed = False
-                        pending_veto_recheck_notes = [
-                            f"[LocalGate] Round {round_num} 并行全量门禁 VETO 失败后，Work Agent 已修改代码并通过全量校验（新交接：`{impl_handoff_rel}`）；请重点核验本次增量修复是否符合规范且未破坏既有 AC。"
-                        ]
-                        log(f"[Local Gate R{round_num} Async] VETO fixed with code diff -> continuing to Round {round_num + 1} incremental re-review")
-                        continue
-                    final_review = dict(final_review)
-                    final_review["verdict"] = "ESCALATED"
-                    final_review["blocking_count"] = max(1, len(gate_res.get("failures") or []))
-                    state["status"] = "ESCALATED"
-                    state["last_review"] = final_review
-                    _persist_state(workspace_root, task_id, state)
-                    log(
-                        f"[Escalated] Task {task_id} vetoed by parallel full_verify at Round {round_num} "
-                        f"(gate_passed={gate_res['passed']})."
-                    )
-                    break
 
             log(f"[Done] Task {task_id} APPROVED with 0 blocking issues at Round {round_num} (optional P2={p2_count}).")
             break
@@ -10185,7 +10661,7 @@ try:
 
 要求：
 1. 逐条彻底修复全部必修复项（P2 暂不改动，留待收尾后汇报用户；若新增并发/线程测试须放入集成测试并用 `threading.Barrier`/`Event` 同步且防死锁自终止，严禁在快速单元测试中使用 `time.sleep`）。
-2. {_render_verify_instruction_fix()}
+2. {_render_verify_instruction_fix()}（若确认失败严格属于与本次改动无关的宿主机缺失环境/只读挂载/外部服务阻塞且严禁弱化断言，可在可选字段 `env_blockers` 中说明，由独立 Surgeon 核验。）
 3. 返回 JSON（{f'`round={next_round}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else f'`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
         p2_commit_reboot_block = f"\n\n{prev_commit_context_block}" if (p2_fix_mode and prev_commit_context_block) else ""
@@ -10504,7 +10980,8 @@ try:
         f"closeout_status={closeout_result['status']}, commit_sha={closeout_result.get('commit_sha', '')}, "
         f"push_status={closeout_result.get('push_status', 'SKIPPED')}, cleaned={closeout_result.get('cleaned', False)}, "
         f"branch={summary_branch}, changed_files={change_overview_str}, "
-        f"review={final_review.get('review_path', '')}{wf_usage_str}{by_model_str}, "
+        + (f"workspace_root={workspace_root}, " if is_external_workspace else "")
+        + f"review={final_review.get('review_path', '')}{wf_usage_str}{by_model_str}, "
         f"{obs_summary}"
     )
     if final_p2 and not ((p2_fix_mode or closeout_only) and closeout_result.get("cleaned")):

@@ -21,6 +21,7 @@ import ast
 import asyncio
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -755,7 +756,14 @@ def run_mcp_and_hook_tests() -> None:
         proc.wait(timeout=5)
 
 
-def _exec_workflow(wf_args: dict, ws: Path, fake_agent_cls, fake_tokens_used=None) -> tuple[list[str], list[str]]:
+def _exec_workflow(
+    wf_args: dict,
+    ws: Path,
+    fake_agent_cls,
+    fake_tokens_used=None,
+    *,
+    cwd_override: Path | None = None,
+) -> tuple[list[str], list[str]]:
     workflow_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
     wf_src = workflow_path.read_text(encoding="utf-8")
     phases: list[str] = []
@@ -785,7 +793,13 @@ def _exec_workflow(wf_args: dict, ws: Path, fake_agent_cls, fake_tokens_used=Non
     if fake_tokens_used is not None:
         ns["tokens_used"] = fake_tokens_used
     exec(compile(wrapper_mod, str(workflow_path), "exec"), ns)
-    asyncio.run(ns["_run_wf"]())
+    prev_cwd = os.getcwd()
+    target_cwd = cwd_override if cwd_override is not None else ws
+    os.chdir(str(target_cwd))
+    try:
+        asyncio.run(ns["_run_wf"]())
+    finally:
+        os.chdir(prev_cwd)
     return phases, logs
 
 
@@ -10292,6 +10306,385 @@ def run_workflow_m02_schemes_2_3_tests() -> None:
     assert "read-only callee" in lean_work_md and "严禁修改未列入 `planned_files` 的只读依赖文件" in code_impl_md
 
 
+def run_workflow_p0_workspace_cwd_and_env_blocker_tests() -> None:
+    """Scenario 33: P0-1 workspace_root resolution (explicit arg > Cwd > WORKSPACES[0]) + cross-workspace
+    subagent guardrails, and P0-2 Phase 3.5 non-timeout no-progress breaker + Surgeon-verified env blocker
+    memory across rounds/p2_fix with strict anti-gaming, regression, hard-gate & lean-mode safeguards."""
+    wf_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = wf_path.read_text(encoding="utf-8")
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    ns: dict = {"WORKSPACES": [], "ARGS": {}, "phase": lambda *_a, **_kw: None, "log": lambda *_a, **_kw: None}
+    exec(compile(prefix_src, str(wf_path), "exec"), ns)
+
+    resolve_ws = ns["_resolve_workspace_root"]
+    norm_sig = ns["_normalize_cmd_failure_signature"]
+    eval_env = ns["_evaluate_known_env_gate_failures"]
+    rec_env = ns["_record_surgeon_env_blockers"]
+
+    # 33a: Unit tests for _resolve_workspace_root priority & invalid host CWD fallback
+    with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+        ra, rb = Path(tmp_a).resolve(), Path(tmp_b).resolve()
+        # Same cwd and WORKSPACES[0] -> default
+        got, src, prim = resolve_ws({}, (str(ra),), cwd=ra)
+        assert got == ra and src == "default" and prim == ra, (got, src, prim)
+        # Explicit Cwd override (Cwd=rb while WORKSPACES=(ra,)) -> cwd_override
+        got, src, prim = resolve_ws({}, (str(ra),), cwd=rb)
+        assert got == rb and src == "cwd_override" and prim == ra, (got, src, prim)
+        # Multi-root workspace match -> cwd_workspace
+        got, src, prim = resolve_ws({}, (str(ra), str(rb)), cwd=rb)
+        assert got == rb and src == "cwd_workspace" and prim == ra, (got, src, prim)
+        # Explicit arg overrides both Cwd and WORKSPACES
+        got, src, prim = resolve_ws({"workspace_root": str(rb)}, (str(ra),), cwd=ra)
+        assert got == rb and src == "explicit_arg" and prim == ra, (got, src, prim)
+        got, src, prim = resolve_ws({"workspace_path": str(rb)}, (str(ra),), cwd=ra)
+        assert got == rb and src == "explicit_arg" and prim == ra, (got, src, prim)
+        # Missing explicit workspace_root must Fail-Fast
+        missing_failed = False
+        try:
+            resolve_ws({"workspace_root": str(rb / "nonexistent-dir")}, (str(ra),), cwd=ra)
+        except FileNotFoundError:
+            missing_failed = True
+        assert missing_failed, "Expected FileNotFoundError for missing explicit workspace_root"
+        # Broken host CWD (/ or $HOME) must safely fall back to WORKSPACES[0]
+        got_root, src_root, _ = resolve_ws({}, (str(ra),), cwd=Path("/"))
+        assert got_root == ra and src_root == "workspaces_fallback", (got_root, src_root)
+        got_home, src_home, _ = resolve_ws({}, (str(ra),), cwd=Path.home())
+        assert got_home == ra and src_home == "workspaces_fallback", (got_home, src_home)
+
+    # 33b: Unit tests for fine-grained failure fingerprinting & Fail-Closed guards
+    sig_env_1 = norm_sig(
+        "python3 -m unittest tests/test_guardrails.py",
+        1,
+        "FAIL: test_mount (GuardrailTests)\nAssertionError: 源码未挂载：bike-svc\nRan 47 tests in 15.721s\n",
+    )
+    sig_env_2 = norm_sig(
+        "python3 -m unittest tests/test_guardrails.py",
+        1,
+        "FAIL: test_mount (GuardrailTests)\nAssertionError: 源码未挂载：bike-svc\nRan 47 tests in 17.904s\n",
+    )
+    sig_new_reg = norm_sig(
+        "python3 -m unittest tests/test_guardrails.py",
+        1,
+        "FAIL: test_mount (GuardrailTests)\nFAIL: test_new_feature (GuardrailTests)\nAssertionError: 源码未挂载：bike-svc\nRan 47 tests in 16.100s\n",
+    )
+    assert sig_env_1 == sig_env_2, "Volatile duration differences must produce identical fingerprint"
+    assert sig_env_1 != sig_new_reg, "Additional failing test in same command must produce a new fingerprint"
+
+    # Hard non-cmd failures (secret / AST) or timeout can NEVER be recorded or suppressed as env blocker
+    hard_gate = {
+        "hard_non_cmd_failures": ["Hardcoded secret detected"],
+        "timed_out_commands": [],
+        "cmd_failure_sigs": {sig_env_1: {"command": "python3 -m unittest tests/test_guardrails.py", "cmd_sig": "python3 -m unittest tests/test_guardrails.py", "exit_code": 1}},
+    }
+    known_map: dict = {}
+    assert rec_env(known_map, hard_gate, {"failure_category": "env_blocker", "root_cause": "env"}, verified_by="Neon", round_num=1) == []
+    assert eval_env(hard_gate, {sig_env_1: {"root_cause": "env"}})["env_only"] is False
+
+    # 33c: E2E P0-1 cross-workspace execution (WORKSPACES=(repo_a,), Cwd=repo_b)
+    with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+        repo_a, repo_b = Path(tmp_a).resolve(), Path(tmp_b).resolve()
+        _init_temp_git_repo(repo_a)
+        _init_temp_git_repo(repo_b)
+        (repo_a / "repo_a_only.py").write_text("VALUE = 'A'\n", encoding="utf-8")
+        (repo_b / "target_b.py").write_text("def hello() -> str:\n    return 'old'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(repo_a), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init a"], cwd=str(repo_a), check=True, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=str(repo_b), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init b"], cwd=str(repo_b), check=True, capture_output=True)
+
+        tid_b = "20261227-s33-cross-ws"
+        tdir_b = repo_b / ".handoff" / tid_b
+        tdir_b.mkdir(parents=True, exist_ok=True)
+        (tdir_b / "01-plan-handoff.md").write_text("# Plan\n- [ ] AC-1: Update target_b.hello\n", encoding="utf-8")
+        (tdir_b / "state.json").write_text(
+            json.dumps({
+                "task_id": tid_b,
+                "title": "Cross-repo test",
+                "requirement": "Update target_b.hello in repo_b",
+                "tier": "S",
+                "profile": "balanced",
+                "status": "READY_FOR_IMPL",
+                "plan_contract": {
+                    "ac_ids": ["AC-1"],
+                    "planned_files": ["target_b.py"],
+                    "fast_verify_commands": ["python3 -c 'import target_b; assert target_b.hello() == \"new\"'"],
+                    "full_verify_commands": ["python3 -c 'import target_b; assert target_b.hello() == \"new\"'"],
+                    "parallel_groups": [],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid_b}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        seen_prompts: list[str] = []
+
+        class CrossWsAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self._init = prompt or ""
+
+            def __call__(self, prompt, schema=None):
+                seen_prompts.append(prompt)
+
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (repo_b / "target_b.py").write_text("def hello() -> str:\n    return 'new'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "summary": "updated repo_b"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                    }
+
+                return _turn()
+
+        _, logs_cw = _exec_workflow(
+            {
+                "task_id": tid_b,
+                "skip_plan": True,
+                "use_slim_agents": False,
+                "run_local_gate": True,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            repo_a,
+            CrossWsAgent,
+            cwd_override=repo_b,
+        )
+        assert any(f"workspace_root={repo_b}(cwd_override)" in l for l in logs_cw), logs_cw
+        assert any(f"workspace_root={repo_b}" in l and "FINAL_SUMMARY:" in l for l in logs_cw), logs_cw
+        assert any("changed_files=1[target_b.py]" in l for l in logs_cw), logs_cw
+        assert not (repo_a / ".handoff").exists(), "Must NOT create .handoff in WORKSPACES[0] when Cwd points to repo_b"
+        assert any("[Cross-Workspace Mode]" in p and str(repo_b) in p and str(repo_a) in p for p in seen_prompts), seen_prompts
+
+    # 33d: E2E P0-2 Env-blocker fast-audit -> skip R1 LocalGateFix -> R2 & P2 R3 zero-waste + new regression catch
+    def _setup_env_gate_repo(ws: Path, tid: str, *, profile: str = "balanced") -> Path:
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def calc(x: int) -> int:\n    return x\n", encoding="utf-8")
+        (ws / "env_check.py").write_text(
+            "import sys\nprint('ERROR: 源码未挂载或文件系统并非只读：bike-svc')\nsys.exit(1)\n",
+            encoding="utf-8",
+        )
+        (ws / "unit_check.py").write_text(
+            "import sys, app\n"
+            "ok = (app.calc(2) == 4)\n"
+            "if not ok:\n    print('FAIL: test_calc_double (AppTests)\\nAssertionError: expected 4')\n"
+            "print('FAIL: test_ro_mount (EnvTests)\\nAssertionError: 源码未挂载：bike-svc')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init env repo"], cwd=str(ws), check=True, capture_output=True)
+        tdir = ws / ".handoff" / tid
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "01-plan-handoff.md").write_text("# Plan\n- [ ] AC-1: calc returns x*2\n", encoding="utf-8")
+        (tdir / "state.json").write_text(
+            json.dumps({
+                "task_id": tid,
+                "title": "Env blocker resilience",
+                "requirement": "Update calc to return x*2",
+                "tier": "M",
+                "profile": profile,
+                "status": "READY_FOR_IMPL",
+                "plan_contract": {
+                    "ac_ids": ["AC-1"],
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 env_check.py", "python3 unit_check.py"],
+                    "full_verify_commands": ["python3 env_check.py", "python3 unit_check.py"],
+                    "parallel_groups": [],
+                },
+                "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+            }),
+            encoding="utf-8",
+        )
+        return tdir
+
+    with tempfile.TemporaryDirectory() as tmp_env:
+        ws = Path(tmp_env).resolve()
+        tid = "20261227-s33-env-memory"
+        _setup_env_gate_repo(ws, tid)
+        counts = {"work_turns": 0, "lgf_turns": 0, "surgeons": 0, "reviews": 0}
+
+        class EnvBlockerAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self._init_prompt = prompt or ""
+
+            def __await__(self):
+                async def _oneshot():
+                    if "Surgeon" in self.role:
+                        counts["surgeons"] += 1
+                        return {
+                            "root_cause": "宿主机未挂载只读源码基线目录 bike-svc，与 app.py 改动无关",
+                            "target_files": ["env_check.py"],
+                            "fix_steps": ["勿弱化校验，在宿主挂载基线后复跑"],
+                            "failure_category": "env_blocker",
+                            "env_blocker_commands": ["python3 env_check.py", "python3 unit_check.py"],
+                        }
+                    raise AssertionError(f"Unexpected oneshot role: {self.role}")
+
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        counts["work_turns"] += 1
+                        if "Phase 3.5 本地确定性质量门禁未通过" in prompt:
+                            counts["lgf_turns"] += 1
+                            # R2 intentional regression fix!
+                            (ws / "app.py").write_text("def calc(x: int) -> int:\n    return x * 2  # fixed\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": False, "summary": "fixed regression"}
+                        if "P2 顺手修复续跑" in prompt:
+                            (ws / "app.py").write_text("def calc(x: int) -> int:\n    '''Double x.'''\n    return x * 2\n", encoding="utf-8")
+                            return {"round": 3, "tests_passed": False, "summary": "fixed P2-1 docstring"}
+                        if "独立双轴 Code Review（Round 1）发现" in prompt:
+                            # First introduce a genuine regression on R2 to prove fingerprint mismatch catches it!
+                            (ws / "app.py").write_text("def calc(x: int) -> int:\n    return x * 3  # broken\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": False, "summary": "r2 attempt"}
+                        # R1 initial implementation: correct code, reports env_blockers
+                        (ws / "app.py").write_text("def calc(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+                        return {
+                            "round": 1,
+                            "tests_passed": False,
+                            "summary": "implemented calc*2; only host ro mount fails",
+                            "env_blockers": ["env_check.py & unit_check.py: 宿主机未挂载只读源码基线"],
+                        }
+                    counts["reviews"] += 1
+                    if counts["reviews"] == 1:
+                        return {
+                            "standards": {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": ["app.py:1 — add comment"], "p2_issues": ["app.py:1 — add docstring"], "summary": "1 P1"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                        }
+                    if counts["reviews"] == 2:
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["app.py:1 — add docstring"], "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                        }
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "p2 ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "p2 ok"},
+                    }
+
+                return _turn()
+
+        _, logs_r12 = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            EnvBlockerAgent,
+        )
+        assert counts["surgeons"] == 1, f"Must invoke Surgeon ONCE in R1 and NEVER in R2: {counts}, logs={logs_r12}"
+        assert counts["lgf_turns"] == 1, f"R1 must skip LGF; R2 regression must trigger exactly 1 LGF: {counts}, logs={logs_r12}"
+        assert any("ENV_BLOCKER_VERIFIED" in l for l in logs_r12), logs_r12
+        assert any("KNOWN_ENV_BLOCKER" in l for l in logs_r12), logs_r12
+        st_after_r2 = json.loads((ws / ".handoff" / tid / "state.json").read_text(encoding="utf-8"))
+        assert len(st_after_r2.get("known_env_gate_failures") or {}) == 2, st_after_r2
+
+        # Now run P2 Fix R3 continuation: MUST have 0 LocalGateFix and 0 Surgeon!
+        _, logs_r3 = _exec_workflow(
+            {"task_id": tid, "p2_fix_all": True, "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            EnvBlockerAgent,
+        )
+        assert counts["surgeons"] == 1, f"P2 Fix R3 must reuse known env blockers with 0 new Surgeon: {counts}"
+        assert counts["lgf_turns"] == 1, f"P2 Fix R3 must have 0 LocalGateFix: {counts}"
+        assert any("[Local Gate R3] KNOWN_ENV_BLOCKER" in l for l in logs_r3), logs_r3
+
+    # 33e: Adversarial test — Work Agent falsely claims env_blockers on real code bug -> Surgeon rejects -> forced fix + NO-PROGRESS STOP
+    with tempfile.TemporaryDirectory() as tmp_adv:
+        ws = Path(tmp_adv).resolve()
+        tid = "20261227-s33-adv-env"
+        _setup_env_gate_repo(ws, tid)
+        adv_counts = {"surgeons": 0, "lgf": 0}
+
+        class AdversarialAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __await__(self):
+                async def _oneshot():
+                    adv_counts["surgeons"] += 1
+                    return {
+                        "root_cause": "app.calc 逻辑错误，并非环境问题",
+                        "target_files": ["app.py"],
+                        "fix_steps": ["修复 app.py 返回 x * 2"],
+                        "failure_category": "code_defect",
+                    }
+
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        if "Phase 3.5 本地确定性质量门禁未通过" in prompt:
+                            adv_counts["lgf"] += 1
+                            # Intentionally make NO edits to verify NO-PROGRESS STOP kicks in without another Surgeon/LGF!
+                            return {"round": 1, "tests_passed": False, "summary": "still stuck"}
+                        return {
+                            "round": 1,
+                            "tests_passed": False,
+                            "summary": "claiming env issue falsely",
+                            "env_blockers": ["pretending this is an env blocker"],
+                        }
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                    }
+
+                return _turn()
+
+        _, logs_adv = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            AdversarialAgent,
+        )
+        assert adv_counts["surgeons"] == 1, adv_counts
+        assert adv_counts["lgf"] == 1, f"Must bounce to LGF after Surgeon rejects claim, then NO-PROGRESS STOP: {adv_counts}, {logs_adv}"
+        assert any("Surgeon rejected Work Agent env_blocker claim" in l for l in logs_adv), logs_adv
+        assert any("NO-PROGRESS STOP" in l for l in logs_adv), logs_adv
+        st_adv = json.loads((ws / ".handoff" / tid / "state.json").read_text(encoding="utf-8"))
+        assert not (st_adv.get("known_env_gate_failures") or {}), "Rejected env_blocker claim must NEVER be persisted"
+
+    # 33f: Lean mode safeguard — env_blocker_only=True MUST forbid gate-only-skip-review (force LLM review)
+    with tempfile.TemporaryDirectory() as tmp_lean:
+        ws = Path(tmp_lean).resolve()
+        tid = "20261227-s33-lean-guard"
+        _setup_env_gate_repo(ws, tid, profile="lean")
+        lean_reviews = [0]
+
+        class LeanEnvAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __await__(self):
+                async def _oneshot():
+                    return {
+                        "root_cause": "宿主机未挂载基线",
+                        "target_files": ["env_check.py"],
+                        "fix_steps": ["挂基线"],
+                        "failure_category": "env_blocker",
+                        "env_blocker_commands": ["python3 env_check.py", "python3 unit_check.py"],
+                    }
+
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def calc(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": False, "summary": "done", "env_blockers": ["ro mount missing"]}
+                    lean_reviews[0] += 1
+                    return {"passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "lean reviewed"}
+
+                return _turn()
+
+        _, logs_lean = _exec_workflow(
+            {"task_id": tid, "skip_plan": True, "profile": "lean", "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            ws,
+            LeanEnvAgent,
+        )
+        assert lean_reviews[0] == 1, f"Lean mode must NOT skip review when env_blocker_only=True: {logs_lean}"
+        assert any("review_mode=single-session-lean-defect" in l for l in logs_lean), logs_lean
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -10393,6 +10786,9 @@ def main() -> None:
 
     run_workflow_m02_schemes_2_3_tests()
     print("32. Workflow E2E (Schemes 2+3: 0-Token callee contract & ABC penetration, test diff budget & anti-weakening breakers, <=1-round review guard, cross-layer self-check & Work R1 callee pre-injection): PASS")
+
+    run_workflow_p0_workspace_cwd_and_env_blocker_tests()
+    print("33. Workflow E2E (P0-1 workspace_root Cwd/explicit priority & cross-workspace guard; P0-2 env_blocker Surgeon audit, cross-round fingerprint memory, anti-gaming, regression catch & lean review guard): PASS")
 
 
 if __name__ == "__main__":

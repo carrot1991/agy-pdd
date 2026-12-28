@@ -197,13 +197,63 @@ class TestRepoAdapter(unittest.TestCase):
         branch_before = _git(REPO_ROOT, "branch", "--show-current")
         status_before = _git(REPO_ROOT, "status", "--porcelain")
 
-        for ref in ("HEAD", "v2.1.6", "pdd@v2.1.6:economy"):
+        # Always verify HEAD export on the real repository; also verify historical
+        # tag v2.1.6 when present (may be absent in shallow clones).
+        repo_refs = ["HEAD"]
+        has_v216 = (
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "v2.1.6^{commit}"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            ).returncode
+            == 0
+        )
+        if has_v216:
+            repo_refs.extend(["v2.1.6", "pdd@v2.1.6:economy"])
+
+        for ref in repo_refs:
             with export_workflow_script(ref, repo_root=REPO_ROOT) as exported:
                 self.assertTrue(exported.script_path.is_file())
                 source = exported.script_path.read_text(encoding="utf-8")
                 ast.parse(source, filename=str(exported.script_path))
                 self.assertEqual(len(exported.resolved_commit), 40)
             self.assertFalse(exported.temp_dir.exists())
+
+        # Deterministic self-contained multi-ref & tag export check (works in shallow clones).
+        with tempfile.TemporaryDirectory() as tmp:
+            sample_repo = Path(tmp) / "workflow_repo"
+            sample_repo.mkdir()
+            _git(sample_repo, "init", "-b", "main")
+            _git(sample_repo, "config", "user.name", "Test User")
+            _git(sample_repo, "config", "user.email", "test@example.invalid")
+            scripts_dir = sample_repo / "scripts"
+            scripts_dir.mkdir()
+            wf_file = scripts_dir / "agy_pdd_workflow.py"
+            wf_file.write_text('WORKFLOW_VERSION = "2.1.6"\n', encoding="utf-8")
+            _git(sample_repo, "add", "-A")
+            _git(sample_repo, "commit", "-m", "v2.1.6")
+            v216_sha = _git(sample_repo, "rev-parse", "HEAD")
+            _git(sample_repo, "tag", "v2.1.6")
+
+            wf_file.write_text('WORKFLOW_VERSION = "2.2.0"\n', encoding="utf-8")
+            _git(sample_repo, "add", "-A")
+            _git(sample_repo, "commit", "-m", "v2.2.0")
+            head_sha = _git(sample_repo, "rev-parse", "HEAD")
+
+            for ref, expected_sha, expected_ver in (
+                ("HEAD", head_sha, "2.2.0"),
+                ("v2.1.6", v216_sha, "2.1.6"),
+                ("pdd@v2.1.6:economy", v216_sha, "2.1.6"),
+            ):
+                with export_workflow_script(ref, repo_root=sample_repo) as exported:
+                    self.assertTrue(exported.script_path.is_file())
+                    source = exported.script_path.read_text(encoding="utf-8")
+                    ast.parse(source, filename=str(exported.script_path))
+                    self.assertEqual(exported.resolved_commit, expected_sha)
+                    self.assertIn(f'WORKFLOW_VERSION = "{expected_ver}"', source)
+                self.assertFalse(exported.temp_dir.exists())
 
         with self.assertRaises(RepoAdapterError):
             export_workflow_script("nonexistent-tag-xyz", repo_root=REPO_ROOT)

@@ -44,7 +44,7 @@ SYNC_RULES: list[tuple[str, str, str]] = [
     ("skills/agy-pdd/SKILL.md", r"（v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?）", "（v{ver}）"),
     ("rules/handoff-protocol.md", r"（v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?）", "（v{ver}）"),
     ("README.md", r"badge/Release-v\d+\.\d+\.\d+(?:--[0-9A-Za-z.-]+)?-", "badge/Release-v{badge_ver}-"),
-    ("README.zh-CN.md", r"badge/Release-v\d+\.\d+\.\d+(?:--[0-9A-Za-z.-]+)?-", "badge/Release-v{badge_ver}-"),
+    ("README.en.md", r"badge/Release-v\d+\.\d+\.\d+(?:--[0-9A-Za-z.-]+)?-", "badge/Release-v{badge_ver}-"),
 ]
 
 
@@ -454,7 +454,7 @@ def cmd_bump(args: argparse.Namespace) -> int:
 
     print(f"Bumped version: v{old_ver} -> v{new_ver}")
     print("Next steps:")
-    print(f"  1. Fill in release notes under `## [v{new_ver}]` in CHANGELOG.md (and README.md / README.zh-CN.md summaries)")
+    print(f"  1. Fill in release notes under `## [v{new_ver}]` in CHANGELOG.md (and README.md / README.en.md summaries)")
     print("  2. Run `python3 scripts/release.py check`")
     print("  3. Commit your changes and run `python3 scripts/release.py publish`")
     return 0

@@ -35,7 +35,7 @@ RUNTIME_ITEMS = (
     "mcp_config.json",
     "LICENSE",
     "README.md",
-    "README.zh-CN.md",
+    "README.en.md",
     "CHANGELOG.md",
     "SECURITY.md",
     "install.sh",

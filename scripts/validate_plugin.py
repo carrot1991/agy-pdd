@@ -11186,6 +11186,10 @@ def run_workflow_p0_gate_sync_and_p1_maven_jdk_probe_tests() -> None:
     assert parse_major("1.8") == 8 and parse_major("1.8.0_362") == 8 and parse_major("27.0.1.0.3") == 27
     assert parse_major("${java.version}") is None
     assert is_safe_cmd("JAVA_HOME=/Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home mvn -o test -Dtest=Foo")
+    assert is_safe_cmd("./mvnw test -Dtest=Foo")
+    assert is_safe_cmd("JAVA_HOME='/Library/Java/My JDK 17/Contents/Home' ./mvnw test -Dtest=Foo")
+    assert is_safe_cmd('JAVA_HOME="/Library/Java/My JDK 17/Contents/Home" mvn test')
+    assert not is_safe_cmd("JAVA_HOME='/unterminated mvn test")
     assert not is_safe_cmd("JAVA_HOME=$(/usr/libexec/java_home -v 1.8) mvn test")
 
     with tempfile.TemporaryDirectory() as tmp_mvn:
@@ -11298,6 +11302,102 @@ def run_workflow_p0_gate_sync_and_p1_maven_jdk_probe_tests() -> None:
         )
         ver4, src4 = resolve_mvn_java(ws_cyc, m2_repo=m2)
         assert ver4 == "" and src4 == "", (ver4, src4)
+
+        # Case 5: Child <maven.compiler.release>17 overrides parent hardcoded compiler <source>/<target> 1.8
+        rel_parent_dir = m2 / "com" / "acme" / "legacy-parent" / "1.0"
+        rel_parent_dir.mkdir(parents=True)
+        (rel_parent_dir / "legacy-parent-1.0.pom").write_text(
+            """<project>
+  <groupId>com.acme</groupId><artifactId>legacy-parent</artifactId><version>1.0</version>
+  <build><plugins><plugin>
+    <artifactId>maven-compiler-plugin</artifactId>
+    <configuration><source>1.8</source><target>1.8</target></configuration>
+  </plugin></plugins></build>
+</project>""",
+            encoding="utf-8",
+        )
+        ws_rel = root / "modern-child"
+        ws_rel.mkdir()
+        (ws_rel / "pom.xml").write_text(
+            """<project>
+  <parent><groupId>com.acme</groupId><artifactId>legacy-parent</artifactId><version>1.0</version><relativePath/></parent>
+  <artifactId>modern-child</artifactId>
+  <properties><maven.compiler.release>17</maven.compiler.release></properties>
+</project>""",
+            encoding="utf-8",
+        )
+        ver5, src5 = resolve_mvn_java(ws_rel, m2_repo=m2)
+        assert ver5 == "17" and src5 == "pom.xml", (ver5, src5)
+
+        # Case 6: Large parent POM (>128 KB) must not be truncated into invalid XML
+        big_dir = m2 / "com" / "acme" / "huge-parent" / "3.0.0"
+        big_dir.mkdir(parents=True)
+        pad = "<!-- " + ("x" * 150000) + " -->"
+        (big_dir / "huge-parent-3.0.0.pom").write_text(
+            f"<project><groupId>com.acme</groupId><artifactId>huge-parent</artifactId><version>3.0.0</version>"
+            f"{pad}<properties><java.version>21</java.version></properties></project>",
+            encoding="utf-8",
+        )
+        ws_big = root / "big-parent-app"
+        ws_big.mkdir()
+        (ws_big / "pom.xml").write_text(
+            "<project><parent><groupId>com.acme</groupId><artifactId>huge-parent</artifactId><version>3.0.0</version><relativePath/></parent></project>",
+            encoding="utf-8",
+        )
+        ver6, src6 = resolve_mvn_java(ws_big, m2_repo=m2)
+        assert ver6 == "21" and "huge-parent:3.0.0" in src6, (ver6, src6)
+
+        # Case 7: _collect_build_env_hint uses -F failfast on java_home (no bogus JAVA_HOME on missing JDK)
+        # and does not trigger Maven probe for non-Java projects
+        ws_py = root / "py-only"
+        ws_py.mkdir()
+        (ws_py / "pyproject.toml").write_text("[project]\nname='py-only'\n", encoding="utf-8")
+        ws_j25 = root / "java25-app"
+        ws_j25.mkdir()
+        (ws_j25 / "pom.xml").write_text(
+            "<project><properties><maven.compiler.release>25</maven.compiler.release></properties></project>",
+            encoding="utf-8",
+        )
+        fake_jdk17 = root / "fake-jdk-17"
+        fake_jdk17.mkdir()
+        ws_j17 = root / "java17-app"
+        ws_j17.mkdir()
+        (ws_j17 / "pom.xml").write_text(
+            "<project><properties><java.version>17</java.version></properties></project>",
+            encoding="utf-8",
+        )
+        seen_jh_cmds: list[list[str]] = []
+        orig_run_quick = helper_ns["_run_quick_cmd"]
+
+        def _fake_run_quick(ws_arg, cmd_arg, timeout=2):
+            if cmd_arg and cmd_arg[0] == "java":
+                return 0, 'openjdk version "27.0.1.0.3" 2026-09-15'
+            if cmd_arg and cmd_arg[0] == "/usr/libexec/java_home":
+                seen_jh_cmds.append(list(cmd_arg))
+                assert "-F" in cmd_arg, f"java_home must pass -F failfast flag: {cmd_arg}"
+                if "17" in cmd_arg:
+                    return 0, str(fake_jdk17)
+                return 1, "Unable to locate a Java Runtime"
+            return 1, ""
+
+        helper_ns["_run_quick_cmd"] = _fake_run_quick
+        try:
+            collect_hint = helper_ns["_collect_build_env_hint"]
+            py_hint = collect_hint(ws_py)
+            assert "Java / Maven" not in py_hint and "Python" in py_hint, py_hint
+            assert not seen_jh_cmds, f"Non-Java project must not invoke java_home: {seen_jh_cmds}"
+
+            j25_hint = collect_hint(ws_j25)
+            assert "JAVA_HOME=" not in j25_hint, f"Missing target JDK must not emit JAVA_HOME: {j25_hint}"
+            assert "版本不一致（目标 Java 25" in j25_hint, j25_hint
+
+            j17_hint = collect_hint(ws_j17)
+            if Path("/usr/libexec/java_home").is_file():
+                assert f"JAVA_HOME={fake_jdk17}" in j17_hint, j17_hint
+                assert any("-F" in c and "25" in c for c in seen_jh_cmds), seen_jh_cmds
+                assert any("-F" in c and "17" in c for c in seen_jh_cmds), seen_jh_cmds
+        finally:
+            helper_ns["_run_quick_cmd"] = orig_run_quick
 
 
 def main() -> None:

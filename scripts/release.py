@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Zero-dependency SemVer & GitLab Release manager for agy-pdd.
+"""Zero-dependency SemVer & Release manager for agy-pdd (GitHub & optional GitLab mirror).
 
 Single source of truth: `plugin.json` ("version").
 
 Subcommands:
-  check                 Verify version consistency across plugin files, CHANGELOG.md, README.md,
+  check                 Verify version consistency across plugin files, CHANGELOG.md, READMEs,
                         and optionally run `scripts/validate_plugin.py`.
   bump <target>         Bump version (major|minor|patch|X.Y.Z) across synced files & CHANGELOG.md.
-  publish               Validate, create/push annotated tag `vX.Y.Z`, and create/update GitLab Release.
+  notes [tag]           Print extracted Markdown release notes for a tag (default: v<plugin.json version>).
+  publish               Validate, create/push annotated tag `vX.Y.Z`, and create/update Release
+                        on GitHub (default), GitLab, or both (`--target github|gitlab|all`).
   sync-gitlab-releases  Ensure all local `v*` git tags have matching GitLab Releases from CHANGELOG.md.
 """
 
@@ -18,6 +20,7 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -30,7 +33,7 @@ from typing import Any
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = PLUGIN_ROOT / "plugin.json"
 CHANGELOG_PATH = PLUGIN_ROOT / "CHANGELOG.md"
-README_PATH = PLUGIN_ROOT / "README.md"
+LOCAL_RELEASE_ENV_PATH = Path.home() / ".config" / "agy-pdd" / "release.env"
 SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
 # Files whose version markers are kept in lockstep with plugin.json
@@ -41,19 +44,44 @@ SYNC_RULES: list[tuple[str, str, str]] = [
     ("skills/agy-pdd/SKILL.md", r"（v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?）", "（v{ver}）"),
     ("rules/handoff-protocol.md", r"（v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?）", "（v{ver}）"),
     ("README.md", r"badge/Release-v\d+\.\d+\.\d+(?:--[0-9A-Za-z.-]+)?-", "badge/Release-v{badge_ver}-"),
+    ("README.zh-CN.md", r"badge/Release-v\d+\.\d+\.\d+(?:--[0-9A-Za-z.-]+)?-", "badge/Release-v{badge_ver}-"),
 ]
 
 
+def load_local_env_file() -> dict[str, str]:
+    """Optionally load KEY=VALUE pairs from ~/.config/agy-pdd/release.env (kept outside git)."""
+    if not LOCAL_RELEASE_ENV_PATH.exists():
+        return {}
+    result: dict[str, str] = {}
+    for raw_line in LOCAL_RELEASE_ENV_PATH.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        result[key.strip()] = val.strip().strip('"').strip("'")
+    return result
+
+
+def get_config_value(key: str, default: str = "") -> str:
+    env_val = os.environ.get(key, "").strip()
+    if env_val:
+        return env_val
+    return load_local_env_file().get(key, default).strip()
+
+
+def read_manifest() -> dict[str, Any]:
+    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
 def read_manifest_version() -> str:
-    data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    ver = str(data.get("version", "")).strip()
+    ver = str(read_manifest().get("version", "")).strip()
     if not SEMVER_RE.match(ver):
         raise SystemExit(f"Invalid SemVer in plugin.json: {ver!r}")
     return ver
 
 
 def parse_changelog_sections(text: str) -> dict[str, str]:
-    """Extract release notes keyed by tag name (e.g. 'v2.1.3')."""
+    """Extract release notes keyed by tag name (e.g. 'v2.2.3')."""
     sections: dict[str, str] = {}
     matches = list(re.finditer(r"^##\s+\[(v[^\]]+)\](?:\s+-\s+[^\n]+)?\s*$", text, flags=re.MULTILINE))
     for idx, match in enumerate(matches):
@@ -61,7 +89,6 @@ def parse_changelog_sections(text: str) -> dict[str, str]:
         start = match.end()
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
         body = text[start:end].strip()
-        # Strip trailing reference-link footer block if present
         body = re.sub(r"\n+\[[^\]]+\]:\s+https?://\S+(?:\n\[[^\]]+\]:\s+https?://\S+)*\s*$", "", body).strip()
         sections[tag] = body
     return sections
@@ -106,47 +133,182 @@ def compute_next_version(current: str, target: str) -> str:
     raise SystemExit(f"Unsupported bump target {target!r}: expected major|minor|patch|X.Y.Z")
 
 
-def infer_gitlab_project_url() -> tuple[str, str]:
-    """Return (gitlab_base_url, project_path_with_namespace) from git origin remote."""
-    raw = subprocess.run(
-        ["git", "remote", "get-url", "origin"],
-        cwd=str(PLUGIN_ROOT),
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
+def parse_remote_url(raw: str) -> tuple[str, str]:
+    """Return (base_url, owner/repo) from an HTTPS or SSH git remote URL."""
+    raw = raw.strip()
     if raw.startswith("git@"):
-        # git@host:group/repo.git
         host_part, path_part = raw[4:].split(":", 1)
         base = f"https://{host_part}"
     else:
         parsed = urllib.parse.urlparse(raw)
         base = f"{parsed.scheme}://{parsed.netloc}"
         path_part = parsed.path.lstrip("/")
-    project_path = re.sub(r"\.git$", "", path_part)
+    project_path = re.sub(r"\.git$", "", path_part).strip("/")
     return base.rstrip("/"), project_path
 
 
-def load_gitlab_credentials() -> tuple[str, str]:
-    url = os.environ.get("GITLAB_URL", "").strip()
-    token = os.environ.get("GITLAB_TOKEN", "").strip()
+def get_remote_url(remote: str) -> str:
+    res = subprocess.run(
+        ["git", "remote", "get-url", remote],
+        cwd=str(PLUGIN_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return ""
+    return res.stdout.strip()
+
+
+def infer_public_repo_url() -> str:
+    """Resolve the public repository HTTPS URL for CHANGELOG links (never leaks private remotes)."""
+    configured = get_config_value("PUBLIC_REPO_URL")
+    if configured:
+        return configured.rstrip("/")
+
+    manifest_repo = str(read_manifest().get("repository", "")).strip()
+    if manifest_repo.startswith("https://"):
+        return re.sub(r"\.git$", "", manifest_repo).rstrip("/")
+
+    for candidate in ("origin", "github"):
+        raw = get_remote_url(candidate)
+        if raw and "github.com" in raw:
+            base, project_path = parse_remote_url(raw)
+            return f"{base}/{project_path}"
+
+    raise SystemExit("Unable to infer public repository URL. Set `repository` in plugin.json or PUBLIC_REPO_URL.")
+
+
+def infer_github_repo_slug(remote: str = "origin") -> str:
+    for candidate in (remote, "origin", "github"):
+        raw = get_remote_url(candidate)
+        if raw and "github.com" in raw:
+            _, project_path = parse_remote_url(raw)
+            return project_path
+    public_url = infer_public_repo_url()
+    _, project_path = parse_remote_url(public_url)
+    return project_path
+
+
+def infer_gitlab_project_url(remote: str = "gitlab") -> tuple[str, str]:
+    """Return (gitlab_base_url, project_path_with_namespace) from configured remote or GITLAB_PROJECT_PATH."""
+    env_url = get_config_value("GITLAB_URL")
+    env_proj = get_config_value("GITLAB_PROJECT_PATH")
+    if env_url and env_proj:
+        return env_url.rstrip("/"), env_proj.strip("/")
+
+    for candidate in (remote, "gitlab", "origin"):
+        raw = get_remote_url(candidate)
+        if raw and "github.com" not in raw:
+            return parse_remote_url(raw)
+
+    raise SystemExit("Unable to resolve GitLab remote URL. Pass --gitlab-remote or set GITLAB_URL and GITLAB_PROJECT_PATH.")
+
+
+def load_gitlab_credentials(remote: str = "gitlab") -> tuple[str, str]:
+    url = get_config_value("GITLAB_URL")
+    token = get_config_value("GITLAB_TOKEN")
+    if not url:
+        try:
+            url, _ = infer_gitlab_project_url(remote)
+        except SystemExit:
+            url = ""
     if url and token:
         return url.rstrip("/"), token
+    raise SystemExit(
+        "GITLAB_URL and GITLAB_TOKEN are required for GitLab Release operations "
+        f"(set env vars or configure {LOCAL_RELEASE_ENV_PATH})."
+    )
 
-    # Fallback: load shared local-env environment if available
-    helper_dir = Path.home() / ".agents" / "skills" / "local-env" / "scripts"
-    if helper_dir.exists():
-        sys.path.insert(0, str(helper_dir))
+
+def github_api(
+    token: str,
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+) -> tuple[int, Any]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "agy-pdd-release",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"https://api.github.com{path}", data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
         try:
-            from runtime import load_environment, require  # type: ignore
+            parsed = json.loads(body)
+        except Exception:
+            parsed = body
+        return exc.code, parsed
 
-            load_environment()
-            vals = require("GITLAB_TOKEN")
-            return vals["GITLAB_URL"].rstrip("/"), vals["GITLAB_TOKEN"]
-        except Exception as exc:
-            raise SystemExit(f"Failed to load GITLAB_URL/GITLAB_TOKEN from local-env: {exc}") from exc
 
-    raise SystemExit("GITLAB_URL and GITLAB_TOKEN environment variables are required for GitLab Release operations.")
+def upsert_github_release(
+    repo_slug: str,
+    tag_name: str,
+    description: str,
+    dry_run: bool = False,
+) -> str:
+    title = f"AGY PDD {tag_name}"
+    if dry_run:
+        return f"[dry-run] Would upsert GitHub release {tag_name} ({title}) on {repo_slug}"
+
+    token = get_config_value("GITHUB_TOKEN") or get_config_value("GH_TOKEN")
+    if token:
+        encoded_tag = urllib.parse.quote(tag_name, safe="")
+        status, existing = github_api(token, "GET", f"/repos/{repo_slug}/releases/tags/{encoded_tag}")
+        if status == 200 and isinstance(existing, dict) and existing.get("id"):
+            rel_id = existing["id"]
+            u_status, u_body = github_api(
+                token,
+                "PATCH",
+                f"/repos/{repo_slug}/releases/{rel_id}",
+                {"name": title, "body": description},
+            )
+            if u_status not in (200, 201):
+                raise SystemExit(f"Failed to update GitHub release {tag_name}: HTTP {u_status} {u_body}")
+            return f"Updated GitHub release {tag_name}"
+
+        c_status, c_body = github_api(
+            token,
+            "POST",
+            f"/repos/{repo_slug}/releases",
+            {"tag_name": tag_name, "name": title, "body": description},
+        )
+        if c_status not in (200, 201):
+            raise SystemExit(f"Failed to create GitHub release {tag_name}: HTTP {c_status} {c_body}")
+        return f"Created GitHub release {tag_name}"
+
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        raise SystemExit("GITHUB_TOKEN/GH_TOKEN env var or `gh` CLI is required for GitHub Release operations.")
+
+    check = subprocess.run(
+        [gh_bin, "release", "view", tag_name, "-R", repo_slug],
+        cwd=str(PLUGIN_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    if check.returncode == 0:
+        subprocess.run(
+            [gh_bin, "release", "edit", tag_name, "-R", repo_slug, "--title", title, "--notes", description],
+            cwd=str(PLUGIN_ROOT),
+            check=True,
+        )
+        return f"Updated GitHub release {tag_name} via gh CLI"
+
+    subprocess.run(
+        [gh_bin, "release", "create", tag_name, "-R", repo_slug, "--title", title, "--notes", description],
+        cwd=str(PLUGIN_ROOT),
+        check=True,
+    )
+    return f"Created GitHub release {tag_name} via gh CLI"
 
 
 def gitlab_api(
@@ -199,7 +361,7 @@ def upsert_gitlab_release(
             {"name": title, "description": description},
         )
         if u_status not in (200, 201):
-            raise SystemExit(f"Failed to update release {tag_name}: HTTP {u_status} {u_body}")
+            raise SystemExit(f"Failed to update GitLab release {tag_name}: HTTP {u_status} {u_body}")
         return f"Updated GitLab release {tag_name}"
 
     c_status, c_body = gitlab_api(
@@ -210,7 +372,7 @@ def upsert_gitlab_release(
         {"name": title, "tag_name": tag_name, "description": description},
     )
     if c_status not in (200, 201):
-        raise SystemExit(f"Failed to create release {tag_name}: HTTP {c_status} {c_body}")
+        raise SystemExit(f"Failed to create GitLab release {tag_name}: HTTP {c_status} {c_body}")
     return f"Created GitLab release {tag_name}"
 
 
@@ -231,6 +393,19 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_notes(args: argparse.Namespace) -> int:
+    ver = read_manifest_version()
+    tag = args.tag or f"v{ver}"
+    if not tag.startswith("v"):
+        tag = f"v{tag}"
+    sections = parse_changelog_sections(CHANGELOG_PATH.read_text(encoding="utf-8"))
+    notes = sections.get(tag)
+    if not notes:
+        raise SystemExit(f"CHANGELOG.md has no release notes for {tag}")
+    print(notes)
+    return 0
+
+
 def cmd_bump(args: argparse.Namespace) -> int:
     old_ver = read_manifest_version()
     new_ver = compute_next_version(old_ver, args.target)
@@ -239,7 +414,7 @@ def cmd_bump(args: argparse.Namespace) -> int:
         return 0
 
     badge_ver = new_ver.replace("-", "--")
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    manifest = read_manifest()
     manifest["version"] = new_ver
     MANIFEST_PATH.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -266,11 +441,11 @@ def cmd_bump(args: argparse.Namespace) -> int:
                 f"## [Unreleased]\n\n{heading}\n\n### 新增\n- 待补充\n",
                 1,
             )
-            base_url, project_path = infer_gitlab_project_url()
+            public_url = infer_public_repo_url()
             cl = re.sub(
                 r"^\[Unreleased\]:.*$",
-                f"[Unreleased]: {base_url}/{project_path}/-/compare/v{new_ver}...main\n"
-                f"[v{new_ver}]: {base_url}/{project_path}/-/compare/v{old_ver}...v{new_ver}",
+                f"[Unreleased]: {public_url}/compare/v{new_ver}...main\n"
+                f"[v{new_ver}]: {public_url}/compare/v{old_ver}...v{new_ver}",
                 cl,
                 count=1,
                 flags=re.MULTILINE,
@@ -279,10 +454,19 @@ def cmd_bump(args: argparse.Namespace) -> int:
 
     print(f"Bumped version: v{old_ver} -> v{new_ver}")
     print("Next steps:")
-    print(f"  1. Fill in release notes under `## [v{new_ver}]` in CHANGELOG.md (and README.md summary if needed)")
+    print(f"  1. Fill in release notes under `## [v{new_ver}]` in CHANGELOG.md (and README.md / README.zh-CN.md summaries)")
     print("  2. Run `python3 scripts/release.py check`")
     print("  3. Commit your changes and run `python3 scripts/release.py publish`")
     return 0
+
+
+def _push_ref(remote: str, tag: str, dry_run: bool) -> None:
+    if dry_run:
+        print(f"[dry-run] Would push current branch and tag {tag} to {remote}")
+        return
+    subprocess.run(["git", "push", remote, "HEAD"], cwd=str(PLUGIN_ROOT), check=True)
+    subprocess.run(["git", "push", remote, tag], cwd=str(PLUGIN_ROOT), check=True)
+    print(f"Pushed branch and tag {tag} to {remote}")
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
@@ -333,18 +517,23 @@ def cmd_publish(args: argparse.Namespace) -> int:
             )
             print(f"Created annotated git tag {tag}")
 
-    if not args.skip_push:
-        if args.dry_run:
-            print(f"[dry-run] Would push current branch and tag {tag} to origin")
-        else:
-            subprocess.run(["git", "push", "origin", "HEAD"], cwd=str(PLUGIN_ROOT), check=True)
-            subprocess.run(["git", "push", "origin", tag], cwd=str(PLUGIN_ROOT), check=True)
-            print(f"Pushed branch and tag {tag} to origin")
+    targets = ["github", "gitlab"] if args.target == "all" else [args.target]
 
-    _, project_path = infer_gitlab_project_url()
-    base_url, token = load_gitlab_credentials()
-    msg = upsert_gitlab_release(base_url, token, project_path, tag, notes, dry_run=args.dry_run)
-    print(msg)
+    if not args.skip_push:
+        if "github" in targets:
+            _push_ref(args.remote, tag, args.dry_run)
+        if "gitlab" in targets:
+            _push_ref(args.gitlab_remote, tag, args.dry_run)
+
+    if not args.skip_release_api:
+        if "github" in targets:
+            repo_slug = infer_github_repo_slug(args.remote)
+            print(upsert_github_release(repo_slug, tag, notes, dry_run=args.dry_run))
+        if "gitlab" in targets:
+            _, project_path = infer_gitlab_project_url(args.gitlab_remote)
+            base_url, token = load_gitlab_credentials(args.gitlab_remote)
+            print(upsert_gitlab_release(base_url, token, project_path, tag, notes, dry_run=args.dry_run))
+
     return 0
 
 
@@ -362,8 +551,8 @@ def cmd_sync_gitlab_releases(args: argparse.Namespace) -> int:
         print("No local v* tags found.")
         return 0
 
-    _, project_path = infer_gitlab_project_url()
-    base_url, token = load_gitlab_credentials()
+    _, project_path = infer_gitlab_project_url(args.gitlab_remote)
+    base_url, token = load_gitlab_credentials(args.gitlab_remote)
 
     for tag in tags:
         notes = sections.get(tag)
@@ -376,7 +565,7 @@ def cmd_sync_gitlab_releases(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="SemVer & GitLab Release manager for agy-pdd")
+    parser = argparse.ArgumentParser(description="SemVer & Release manager for agy-pdd")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_check = sub.add_parser("check", help="Check version sync and run plugin validator")
@@ -387,15 +576,24 @@ def main() -> int:
     p_bump.add_argument("target", help="major | minor | patch | X.Y.Z")
     p_bump.set_defaults(func=cmd_bump)
 
-    p_pub = sub.add_parser("publish", help="Validate, tag, push, and create/update GitLab Release")
+    p_notes = sub.add_parser("notes", help="Extract release notes for a tag from CHANGELOG.md")
+    p_notes.add_argument("tag", nargs="?", default="", help="Tag name (default: v<plugin.json version>)")
+    p_notes.set_defaults(func=cmd_notes)
+
+    p_pub = sub.add_parser("publish", help="Validate, tag, push, and create/update Release")
     p_pub.add_argument("--version", default="", help="Override tag version (defaults to v<plugin.json version>)")
-    p_pub.add_argument("--dry-run", action="store_true", help="Preview actions without mutating git or GitLab")
+    p_pub.add_argument("--target", choices=("github", "gitlab", "all"), default="github", help="Release target(s)")
+    p_pub.add_argument("--remote", default="origin", help="GitHub remote name (default: origin)")
+    p_pub.add_argument("--gitlab-remote", default="gitlab", help="GitLab mirror remote name (default: gitlab)")
+    p_pub.add_argument("--dry-run", action="store_true", help="Preview actions without mutating git or remotes")
     p_pub.add_argument("--skip-validate", action="store_true", help="Skip running scripts/validate_plugin.py")
-    p_pub.add_argument("--skip-push", action="store_true", help="Do not run git push before GitLab Release")
+    p_pub.add_argument("--skip-push", action="store_true", help="Do not run git push before creating Release")
+    p_pub.add_argument("--skip-release-api", action="store_true", help="Only tag & push (let GitHub Actions publish Release)")
     p_pub.add_argument("--allow-dirty", action="store_true", help="Allow publishing with uncommitted changes")
     p_pub.set_defaults(func=cmd_publish)
 
     p_sync = sub.add_parser("sync-gitlab-releases", help="Sync all local v* tags to GitLab Releases using CHANGELOG.md")
+    p_sync.add_argument("--gitlab-remote", default="gitlab", help="GitLab mirror remote name (default: gitlab)")
     p_sync.add_argument("--dry-run", action="store_true", help="Preview actions without calling GitLab write APIs")
     p_sync.set_defaults(func=cmd_sync_gitlab_releases)
 

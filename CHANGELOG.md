@@ -5,7 +5,7 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号严格遵循 [语义化版本（Semantic Versioning）](https://semver.org/lang/zh-CN/)。
 
 - **版本号单一真相源**：`plugin.json` 中的 `version` 字段。
-- **发布自动化**：通过 `python3 scripts/release.py` 统一校验版本号同步、创建 Git Tag 并同步 GitLab Releases。
+- **发布自动化**：通过 `python3 scripts/release.py` 统一校验版本号同步、创建 Git Tag，并结合 GitHub Actions（或可选的 GitLab Release）自动发布。
 
 ## [Unreleased]
 
@@ -148,7 +148,7 @@
 - **Scout 与 Planner 去重读（P1 降本）**：`SCOUT_SCHEMA` 新增可选 `verified_fast_commands` / `verified_full_commands` / `env_pitfalls`，Scout 输出精确 `file:start-end` 行号与实测命令，Planner 直接复用实测命令并按精确行号有界核验 2–3 个核心改动点。
 
 ### 工程化
-- **规范化版本管理与发布机制**：新增 `CHANGELOG.md` 与零依赖 `scripts/release.py`（支持版本同步校验、一键升级 `bump`、创建 Tag 与同步 GitLab Releases），`handoff_mcp_server.py` 与 `validate_plugin.py` 改为以 `plugin.json` 为版本号单一真相源动态校验；使用项目 Logo 重新排版 `README.md`。
+- **规范化版本管理与发布机制**：新增 `CHANGELOG.md` 与零依赖 `scripts/release.py`（支持版本同步校验、一键升级 `bump`、创建 Tag 与 Release 同步），`handoff_mcp_server.py` 与 `validate_plugin.py` 改为以 `plugin.json` 为版本号单一真相源动态校验；使用项目 Logo 重新排版 `README.md`。
 
 ## [v2.1.2] - 2026-12-23
 

@@ -11,8 +11,11 @@
     "/review-handoff 在独立上下文中执行 Standards + Spec 双轴代码评审与 P0/P1 门禁"
   ],
   "author": {
-    "name": "agy-plugins"
+    "name": "carrot1991",
+    "url": "https://github.com/carrot1991"
   },
+  "homepage": "https://github.com/carrot1991/agy-pdd",
+  "repository": "https://github.com/carrot1991/agy-pdd",
   "license": "MIT",
   "keywords": [
     "agy-pdd",

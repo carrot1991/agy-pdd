@@ -200,9 +200,9 @@ class TestWave1Extensions(unittest.TestCase):
                 case_id="R-PY-SAMPLE",
                 output_root=cases_root,
                 title="Sample python replay",
-                commands=[f"{sys.executable} -m unittest discover -s tests -p 'test_*.py' -v"],
+                commands=[f'"{sys.executable}" -m unittest discover -s tests -p "test_*.py" -v'],
                 parser="exit_code",
-                standards_commands=["true"],
+                standards_commands=[f'"{sys.executable}" -c "pass"'],
             )
             cdir = Path(info["case_dir"])
             val = validate_case_bidirectional(cdir, verify_target=True)

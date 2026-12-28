@@ -19,6 +19,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -803,7 +804,26 @@ def parse_conversation_id(stdout_text: str) -> str | None:
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> tuple[str, str]:
-    """Send SIGTERM then SIGKILL to the process group and drain pipes."""
+    """Terminate the process tree/group and drain pipes (POSIX and Windows)."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            stdout, stderr = proc.communicate(timeout=2.0)
+            return stdout or "", stderr or ""
+        except subprocess.TimeoutExpired:
+            return "", ""
+
     try:
         pgid = os.getpgid(proc.pid)
     except (ProcessLookupError, PermissionError, OSError):
@@ -858,7 +878,11 @@ def execute_case_run(
         if timeout_seconds is not None
         else float(prepared.timeout_seconds)
     )
-    cmd = [agy_bin, *prepared.cli_args]
+    if os.name == "nt" and Path(agy_bin).suffix.lower() == ".py":
+        cmd = [sys.executable, agy_bin, *prepared.cli_args]
+    else:
+        resolved_bin = shutil.which(agy_bin) if (os.name == "nt" and not Path(agy_bin).is_file()) else None
+        cmd = [resolved_bin or agy_bin, *prepared.cli_args]
     start_mono = time.monotonic()
 
     proc_env = dict(os.environ)
@@ -873,7 +897,7 @@ def execute_case_run(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            start_new_session=True,
+            start_new_session=(os.name != "nt"),
         )
     except OSError as exc:
         elapsed = time.monotonic() - start_mono

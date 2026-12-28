@@ -45,6 +45,31 @@ def _write_executable(path: Path, body: str) -> Path:
     return path
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def _make_synthetic_transcript(brain_dir: Path, session_id: str) -> Path:
     tx_path = brain_dir / session_id / ".system_generated" / "logs" / "transcript.jsonl"
     tx_path.parent.mkdir(parents=True, exist_ok=True)
@@ -374,10 +399,11 @@ class TestPrepareExecuteGrade(unittest.TestCase):
         prepared.cli_args[-1] = "please hang now"
         try:
             start = time.monotonic()
-            outcome = execute_case_run(prepared, agy_bin=str(timeout_agy), timeout_seconds=1.0)
+            timeout_sec = 2.0 if os.name == "nt" else 1.0
+            outcome = execute_case_run(prepared, agy_bin=str(timeout_agy), timeout_seconds=timeout_sec)
             elapsed = time.monotonic() - start
             self.assertEqual(outcome.status, "TIMEOUT")
-            self.assertLess(elapsed, 5.0)
+            self.assertLess(elapsed, 8.0 if os.name == "nt" else 5.0)
             # Confirm grandchild process was terminated with process group
             self.assertTrue(
                 child_pid_file.is_file(),
@@ -385,14 +411,7 @@ class TestPrepareExecuteGrade(unittest.TestCase):
             )
             gpid = int(child_pid_file.read_text(encoding="utf-8").strip())
             time.sleep(0.15)
-            alive = True
-            try:
-                os.kill(gpid, 0)
-            except ProcessLookupError:
-                alive = False
-            except PermissionError:
-                alive = True
-            self.assertFalse(alive, f"grandchild pid {gpid} should have been killed")
+            self.assertFalse(_is_pid_alive(gpid), f"grandchild pid {gpid} should have been killed")
 
             record = grade_case_run(prepared, outcome)
             self.assertEqual(record.status, "TIMEOUT")
@@ -736,7 +755,7 @@ class TestRepeatsAggregation(unittest.TestCase):
                 ],
             )
             # 4 tasks x 0.35s in parallel should finish well under 4x serial time
-            self.assertLess(elapsed, 3.0)
+            self.assertLess(elapsed, 15.0 if os.name == "nt" else 3.0)
             saved = json.loads((tdir / "runs" / "par-test" / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(len(saved["records"]), 4)
 

@@ -87,7 +87,7 @@ class TranscriptAnalyzerTests(unittest.TestCase):
         for path in self.brain.rglob("*"):
             try:
                 mode = path.stat().st_mode
-                if not (mode & stat.S_IRUSR):
+                if not (mode & stat.S_IRUSR) or not (mode & stat.S_IWUSR):
                     path.chmod(mode | stat.S_IRUSR | stat.S_IWUSR)
             except OSError:
                 pass
@@ -608,10 +608,16 @@ class TranscriptAnalyzerTests(unittest.TestCase):
         )
         unreadable.chmod(0)
 
-        # Full scan (check root skip handling on chmod 000 when running non-root)
+        # Full scan (check skip handling on chmod 000 when platform actually blocks reads)
+        expect_perm_skip = False
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            try:
+                with open(unreadable, "r", encoding="utf-8"):
+                    expect_perm_skip = False
+            except PermissionError:
+                expect_perm_skip = True
         report = scan_local_transcripts(brain_dir=self.brain, pricing=self.pricing, now=now)
         self.assertEqual(report.scanned_count, 6)
-        expect_perm_skip = os.geteuid() != 0
         expected_skips = 3 if expect_perm_skip else 2
         self.assertEqual(len(report.skipped_files), expected_skips)
         self.assertEqual(len(report.pdd_sessions), 1)

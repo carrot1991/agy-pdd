@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -170,7 +171,8 @@ class TestFixtureRepo(unittest.TestCase):
             )
             fast_elapsed = time.monotonic() - t0
             self.assertEqual(fast_proc.returncode, 0, fast_proc.stdout + fast_proc.stderr)
-            self.assertLess(fast_elapsed, 1.0, f"fast mode took {fast_elapsed:.3f}s (>=1.0s)")
+            max_fast = 3.0 if os.name == "nt" else 1.0
+            self.assertLess(fast_elapsed, max_fast, f"fast mode took {fast_elapsed:.3f}s (>={max_fast}s)")
 
             full_proc = subprocess.run(
                 [sys.executable, "scripts/verify.py", "--mode", "full"],

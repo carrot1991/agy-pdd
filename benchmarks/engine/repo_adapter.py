@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 from dataclasses import dataclass, field
@@ -208,7 +209,7 @@ def _safe_extract_tar_bytes(tar_bytes: bytes, dest_dir: Path) -> None:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if target.exists() or target.is_symlink():
                         target.unlink()
-                    os.symlink(link_target, target)
+                    os.symlink(link_target, target, target_is_directory=resolved_link.is_dir())
                 else:
                     raise RepoAdapterError(
                         f"unsupported tar member type in archive: {member.name!r}"
@@ -330,8 +331,8 @@ def _setup_external_symlinks(
         if dst_link.is_symlink() or dst_link.is_file():
             dst_link.unlink()
         elif dst_link.is_dir():
-            shutil.rmtree(dst_link)
-        os.symlink(str(src_target), str(dst_link))
+            _rmtree_readonly(dst_link)
+        os.symlink(str(src_target), str(dst_link), target_is_directory=src_target.is_dir())
         rel_str = posix.as_posix()
         created.append(rel_str)
         pattern = f"/{rel_str}"
@@ -502,6 +503,25 @@ def _make_temp_root(prefix: str, temp_parent: Path | None) -> Path:
     return Path(tempfile.mkdtemp(prefix=prefix, dir=parent_str)).resolve()
 
 
+def _rmtree_readonly(target: Path) -> None:
+    """Remove a directory tree, clearing read-only attributes (e.g. .git/objects on Windows)."""
+    def _handle_exc(func: Callable[..., Any], path_str: str, _exc: Any) -> None:
+        try:
+            mode = os.stat(path_str).st_mode
+            if stat.S_ISDIR(mode):
+                os.chmod(path_str, mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+            else:
+                os.chmod(path_str, mode | stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(path_str)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=_handle_exc)
+    else:
+        shutil.rmtree(target, onerror=_handle_exc)
+
+
 def _safe_remove_dir(target: Path) -> None:
     if target.is_symlink():
         raise RepoAdapterError(f"refusing to delete symlink path: {target}")
@@ -535,7 +555,7 @@ def _safe_remove_dir(target: Path) -> None:
         )
 
     try:
-        shutil.rmtree(resolved)
+        _rmtree_readonly(resolved)
     except OSError as exc:
         raise RepoAdapterError(f"failed to remove directory {resolved}: {exc}") from exc
 

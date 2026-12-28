@@ -278,7 +278,7 @@ class TestRepoAdapter(unittest.TestCase):
             real_dir.mkdir()
             (real_dir / "keep.txt").write_text("keep", encoding="utf-8")
             link_dir = root / "symlink_dir"
-            link_dir.symlink_to(real_dir)
+            link_dir.symlink_to(real_dir, target_is_directory=True)
             with self.assertRaises(RepoAdapterError):
                 cleanup_workspace(link_dir)
             self.assertTrue((real_dir / "keep.txt").is_file())

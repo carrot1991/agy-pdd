@@ -94,6 +94,7 @@ class TestRepoAdapter(unittest.TestCase):
                     ]
                 ),
                 encoding="utf-8",
+                newline="\n",
             )
             handoff_dir = case_dir / "handoff"
             task_dir = handoff_dir / "task-001"

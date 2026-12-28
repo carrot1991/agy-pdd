@@ -108,7 +108,7 @@ def extract_local_case(
     case_dir = Path(output_root).resolve() / case_id
     case_dir.mkdir(parents=True, exist_ok=True)
     patch_file = case_dir / "hidden_test.patch"
-    patch_file.write_text(patch_text, encoding="utf-8")
+    patch_file.write_text(patch_text, encoding="utf-8", newline="\n")
 
     prompt_body = (
         prompt_text.strip() + "\n"

@@ -85,7 +85,9 @@ class TestWave1Extensions(unittest.TestCase):
             cdir = root / "case"
             (cdir / "overlay" / "src" / "ledgerflow" / "extra").mkdir(parents=True)
             (cdir / "overlay" / "src" / "ledgerflow" / "extra" / "helper.py").write_text(
-                "from __future__ import annotations\nVALUE = 1\n", encoding="utf-8"
+                "from __future__ import annotations\nVALUE = 1\n",
+                encoding="utf-8",
+                newline="\n",
             )
             (cdir / "base.patch").write_text(
                 "diff --git a/src/ledgerflow/extra/helper.py b/src/ledgerflow/extra/helper.py\n"
@@ -96,6 +98,7 @@ class TestWave1Extensions(unittest.TestCase):
                 "-VALUE = 1\n"
                 "+VALUE = 99\n",
                 encoding="utf-8",
+                newline="\n",
             )
             (cdir / "hidden_tests").mkdir()
             (cdir / "prompt.md").write_text("demo", encoding="utf-8")
@@ -163,7 +166,9 @@ class TestWave1Extensions(unittest.TestCase):
             ext_repo.mkdir()
             _git(ext_repo, "init", "-b", "main")
             (ext_repo / "calc.py").write_text(
-                "def add(a: int, b: int) -> int:\n    return a - b\n", encoding="utf-8"
+                "def add(a: int, b: int) -> int:\n    return a - b\n",
+                encoding="utf-8",
+                newline="\n",
             )
             (ext_repo / "tests").mkdir()
             (ext_repo / "tests" / "test_calc.py").write_text(
@@ -172,13 +177,16 @@ class TestWave1Extensions(unittest.TestCase):
                 "    def test_zero(self):\n"
                 "        self.assertEqual(add(0, 0), 0)\n",
                 encoding="utf-8",
+                newline="\n",
             )
             _git(ext_repo, "add", "-A")
             _git(ext_repo, "commit", "-m", "base buggy add")
 
             # Target commit fixes calc.py AND expands tests/test_calc.py
             (ext_repo / "calc.py").write_text(
-                "def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8"
+                "def add(a: int, b: int) -> int:\n    return a + b\n",
+                encoding="utf-8",
+                newline="\n",
             )
             (ext_repo / "tests" / "test_calc.py").write_text(
                 "import unittest\nfrom calc import add\n"
@@ -188,6 +196,7 @@ class TestWave1Extensions(unittest.TestCase):
                 "    def test_positive(self):\n"
                 "        self.assertEqual(add(2, 3), 5)\n",
                 encoding="utf-8",
+                newline="\n",
             )
             _git(ext_repo, "add", "-A")
             _git(ext_repo, "commit", "-m", "fix(calc): add numbers correctly")
@@ -202,7 +211,7 @@ class TestWave1Extensions(unittest.TestCase):
                 title="Sample python replay",
                 commands=[f'"{sys.executable}" -m unittest discover -s tests -p "test_*.py" -v'],
                 parser="exit_code",
-                standards_commands=[f'"{sys.executable}" -c "pass"'],
+                standards_commands=[f'"{sys.executable}" -c pass'],
             )
             cdir = Path(info["case_dir"])
             val = validate_case_bidirectional(cdir, verify_target=True)
@@ -217,11 +226,14 @@ class TestWave1Extensions(unittest.TestCase):
                 self.assertEqual(prep.repo_mode, "external")
                 # Agent fixes calc.py AND also edits tests/test_calc.py differently (simulating collision!)
                 (prep.workspace_dir / "calc.py").write_text(
-                    "def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8"
+                    "def add(a: int, b: int) -> int:\n    return a + b\n",
+                    encoding="utf-8",
+                    newline="\n",
                 )
                 (prep.workspace_dir / "tests" / "test_calc.py").write_text(
                     "# Agent weakened test file\nimport unittest\nclass T(unittest.TestCase):\n    pass\n",
                     encoding="utf-8",
+                    newline="\n",
                 )
                 grade = grade_workspace(prep.workspace_dir, spec, cdir, "baseline:neon-high")
                 self.assertTrue(grade.quality_gate_passed, msg=str(grade.failure_reasons))

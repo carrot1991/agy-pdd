@@ -52,6 +52,7 @@ import signal
 import subprocess
 import threading
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -1562,21 +1563,276 @@ def _run_quick_cmd(ws: Path, cmd: list[str], timeout: int = 2) -> tuple[int, str
         return 1, ""
 
 
+def _xml_local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _parse_java_major(ver: str) -> int | None:
+    raw = str(ver or "").strip().strip('"').strip("'")
+    if not raw or "${" in raw:
+        return None
+    m = re.match(r"^(\d+)(?:\.(\d+))?", raw)
+    if not m:
+        return None
+    first = int(m.group(1))
+    if first == 1 and m.group(2) is not None:
+        return int(m.group(2))
+    return first
+
+
+def _resolve_maven_local_repo() -> Path:
+    default_repo = Path.home() / ".m2" / "repository"
+    settings_path = Path.home() / ".m2" / "settings.xml"
+    if not settings_path.is_file():
+        return default_repo
+    try:
+        root = ET.fromstring(settings_path.read_text(encoding="utf-8", errors="replace")[:64000])
+        for child in root:
+            if _xml_local_tag(child.tag) == "localRepository" and child.text and child.text.strip():
+                return Path(child.text.strip()).expanduser()
+    except Exception:
+        pass
+    return default_repo
+
+
+def _parse_single_pom_java_info(pom_path: Path) -> dict:
+    try:
+        raw = pom_path.read_text(encoding="utf-8", errors="replace")[:131072]
+    except Exception:
+        return {"parse_error": True, "raw": ""}
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return {"parse_error": True, "raw": raw}
+
+    info: dict = {
+        "parse_error": False,
+        "group_id": "",
+        "artifact_id": "",
+        "version": "",
+        "parent": None,
+        "properties": {},
+        "compiler": {},
+    }
+
+    def _scan_plugins(plugins_el: ET.Element, target_cfg: dict[str, str]) -> None:
+        for plugin_el in plugins_el:
+            if _xml_local_tag(plugin_el.tag) != "plugin":
+                continue
+            artifact = ""
+            cfg_el = None
+            for p_child in plugin_el:
+                ptag = _xml_local_tag(p_child.tag)
+                if ptag == "artifactId" and p_child.text:
+                    artifact = p_child.text.strip()
+                elif ptag == "configuration":
+                    cfg_el = p_child
+            if artifact == "maven-compiler-plugin" and cfg_el is not None:
+                for c_child in cfg_el:
+                    ctag = _xml_local_tag(c_child.tag)
+                    if ctag in ("release", "target", "source") and c_child.text and c_child.text.strip():
+                        target_cfg[ctag] = c_child.text.strip()
+
+    pm_compiler: dict[str, str] = {}
+    direct_compiler: dict[str, str] = {}
+
+    for child in root:
+        tag = _xml_local_tag(child.tag)
+        if tag == "groupId" and child.text:
+            info["group_id"] = child.text.strip()
+        elif tag == "artifactId" and child.text:
+            info["artifact_id"] = child.text.strip()
+        elif tag == "version" and child.text:
+            info["version"] = child.text.strip()
+        elif tag == "parent":
+            parent_d = {
+                "groupId": "",
+                "artifactId": "",
+                "version": "",
+                "has_relative_path": False,
+                "relativePath": "",
+            }
+            for p_el in child:
+                ptag = _xml_local_tag(p_el.tag)
+                if ptag in ("groupId", "artifactId", "version") and p_el.text:
+                    parent_d[ptag] = p_el.text.strip()
+                elif ptag == "relativePath":
+                    parent_d["has_relative_path"] = True
+                    parent_d["relativePath"] = (p_el.text or "").strip()
+            if parent_d["artifactId"] or parent_d["relativePath"]:
+                info["parent"] = parent_d
+        elif tag == "properties":
+            for prop_el in child:
+                if prop_el.text and prop_el.text.strip():
+                    info["properties"][_xml_local_tag(prop_el.tag)] = prop_el.text.strip()
+        elif tag == "build":
+            for b_el in child:
+                btag = _xml_local_tag(b_el.tag)
+                if btag == "plugins":
+                    _scan_plugins(b_el, direct_compiler)
+                elif btag == "pluginManagement":
+                    for pm_el in b_el:
+                        if _xml_local_tag(pm_el.tag) == "plugins":
+                            _scan_plugins(pm_el, pm_compiler)
+
+    merged_compiler = dict(pm_compiler)
+    merged_compiler.update(direct_compiler)
+    info["compiler"] = merged_compiler
+    return info
+
+
+def _find_maven_parent_pom(cur_pom: Path, parent_info: dict, m2_repo: Path) -> Path | None:
+    p_gid = str(parent_info.get("groupId") or "").strip()
+    p_aid = str(parent_info.get("artifactId") or "").strip()
+    p_ver = str(parent_info.get("version") or "").strip()
+    has_rel = bool(parent_info.get("has_relative_path"))
+    rel_text = str(parent_info.get("relativePath") or "").strip()
+
+    # 1. Local relativePath lookup (default ../pom.xml when tag is omitted; skipped when explicitly empty)
+    if (not has_rel) or rel_text:
+        cand_rel = rel_text if has_rel else "../pom.xml"
+        try:
+            cand = (cur_pom.parent / cand_rel).resolve()
+            if cand.is_dir():
+                cand = cand / "pom.xml"
+            if cand.is_file() and cand != cur_pom.resolve():
+                parsed = _parse_single_pom_java_info(cand)
+                if not parsed.get("parse_error"):
+                    c_aid = parsed.get("artifact_id") or ""
+                    c_gid = parsed.get("group_id") or ((parsed.get("parent") or {}).get("groupId") or "")
+                    if (not p_aid or c_aid == p_aid) and (not p_gid or not c_gid or c_gid == p_gid):
+                        return cand
+        except Exception:
+            pass
+
+    # 2. Local Maven repository lookup (~/.m2/repository or settings.xml <localRepository>)
+    if not (p_gid and p_aid and p_ver) or any("${" in x for x in (p_gid, p_aid, p_ver)):
+        return None
+    try:
+        ver_dir = m2_repo.joinpath(*p_gid.split("."), p_aid, p_ver)
+        exact = ver_dir / f"{p_aid}-{p_ver}.pom"
+        if exact.is_file():
+            return exact
+        if p_ver.endswith("-SNAPSHOT") and ver_dir.is_dir():
+            snaps = [p for p in ver_dir.glob("*.pom") if p.is_file()]
+            if snaps:
+                snaps.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+                return snaps[0]
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_maven_java_version(
+    ws: Path,
+    *,
+    max_depth: int = 4,
+    m2_repo: Path | None = None,
+) -> tuple[str, str]:
+    """Resolve effective Maven target Java version across pom.xml and up to max_depth parent POMs."""
+    pom_path = ws / "pom.xml"
+    if not pom_path.is_file():
+        return "", ""
+
+    repo_root = m2_repo if m2_repo is not None else _resolve_maven_local_repo()
+    chain: list[tuple[str, dict]] = []
+    visited_paths: set[Path] = set()
+    visited_coords: set[tuple[str, str, str]] = set()
+    cur_pom: Path | None = pom_path
+    cur_label = "pom.xml"
+
+    for depth in range(max_depth + 1):
+        if cur_pom is None:
+            break
+        try:
+            resolved_p = cur_pom.resolve()
+        except Exception:
+            break
+        if resolved_p in visited_paths:
+            break
+        visited_paths.add(resolved_p)
+
+        info = _parse_single_pom_java_info(resolved_p)
+        if info.get("parse_error"):
+            if depth == 0:
+                m_ver = re.search(
+                    r"<(?:java\.version|maven\.compiler\.(?:release|target|source))>\s*([0-9][0-9.]*)\s*<",
+                    str(info.get("raw") or ""),
+                )
+                if m_ver:
+                    return m_ver.group(1).strip(), "pom.xml"
+            break
+
+        chain.append((cur_label, info))
+        parent_info = info.get("parent")
+        if not parent_info or depth >= max_depth:
+            break
+        coord = (
+            str(parent_info.get("groupId") or ""),
+            str(parent_info.get("artifactId") or ""),
+            str(parent_info.get("version") or ""),
+        )
+        if any(coord) and coord in visited_coords:
+            break
+        if any(coord):
+            visited_coords.add(coord)
+        next_pom = _find_maven_parent_pom(resolved_p, parent_info, repo_root)
+        if next_pom is None:
+            break
+        coord_label = ":".join(x for x in coord if x)
+        cur_label = f"parent {coord_label}" if coord_label else f"parent {next_pom.name}"
+        cur_pom = next_pom
+
+    if not chain:
+        return "", ""
+
+    # Merge properties and compiler config root-to-leaf so child overrides parent
+    merged_props: dict[str, tuple[str, str]] = {}
+    merged_compiler: dict[str, tuple[str, str]] = {}
+    for label, info in reversed(chain):
+        for k, v in (info.get("properties") or {}).items():
+            merged_props[k] = (v, label)
+        for k, v in (info.get("compiler") or {}).items():
+            merged_compiler[k] = (v, label)
+
+    def _expand_val(val: str, src_label: str) -> tuple[str, str]:
+        cur_val = str(val or "").strip()
+        cur_src = src_label
+        for _ in range(4):
+            m = re.fullmatch(r"\$\{([^}]+)\}", cur_val)
+            if not m:
+                break
+            prop_key = m.group(1).strip()
+            if prop_key not in merged_props:
+                return "", ""
+            cur_val, cur_src = merged_props[prop_key]
+            cur_val = cur_val.strip()
+        if not cur_val or "${" in cur_val or not re.fullmatch(r"\d+(?:\.\d+)*", cur_val):
+            return "", ""
+        return cur_val, cur_src
+
+    candidates: list[tuple[str, str]] = []
+    for k in ("release", "target", "source"):
+        if k in merged_compiler:
+            candidates.append(merged_compiler[k])
+    for k in ("maven.compiler.release", "maven.compiler.target", "maven.compiler.source", "java.version"):
+        if k in merged_props:
+            candidates.append(merged_props[k])
+
+    for raw_val, src_label in candidates:
+        resolved_val, resolved_src = _expand_val(raw_val, src_label)
+        if resolved_val:
+            return resolved_val, resolved_src
+    return "", ""
+
+
 def _collect_build_env_hint(ws: Path) -> str:
     """Phase 0 0-Token build/runtime probe so Planner & Work Agent avoid wasting turns on env discovery."""
     hints: list[str] = []
 
     pom_path = ws / "pom.xml"
     if pom_path.is_file():
-        try:
-            pom_head = pom_path.read_text(encoding="utf-8", errors="replace")[:24000]
-        except Exception:
-            pom_head = ""
-        m_ver = re.search(
-            r"<(?:java\.version|maven\.compiler\.source|maven\.compiler\.target|maven\.compiler\.release)>\s*([^<\s]+)\s*<",
-            pom_head,
-        )
-        req_java = m_ver.group(1).strip() if m_ver else ""
+        req_java, req_java_src = _resolve_maven_java_version(ws)
         rc_j, j_out = _run_quick_cmd(ws, ["java", "-version"])
         active_java = ""
         if rc_j == 0 and j_out:
@@ -1586,18 +1842,27 @@ def _collect_build_env_hint(ws: Path) -> str:
         mvn_bin = "./mvnw" if (ws / "mvnw").is_file() else ("mvn" if shutil.which("mvn") else "")
         line = f"- **Java / Maven**: build=`{mvn_bin or 'mvn'}`"
         if req_java:
-            line += f", `pom.xml` 目标版本=`{req_java}`"
+            if req_java_src and req_java_src != "pom.xml":
+                line += f", 目标 Java 版本=`{req_java}` (继承自 `{req_java_src}`)"
+            else:
+                line += f", `pom.xml` 目标版本=`{req_java}`"
         if active_java:
             line += f", 当前默认 `java`=`{active_java}`"
-        # Detect macOS JDK version mismatch and surface exact JAVA_HOME prefix
-        if req_java and active_java:
-            req_major = "8" if req_java in ("1.8", "8") else req_java.split(".")[0]
-            act_major = "8" if active_java.startswith("1.8") else active_java.split(".")[0]
-            if req_major != act_major and Path("/usr/libexec/java_home").is_file():
-                jh_arg = "1.8" if req_major == "8" else req_major
+        # Detect JDK version mismatch and surface exact resolved JAVA_HOME prefix (macOS) or warning
+        req_major = _parse_java_major(req_java)
+        act_major = _parse_java_major(active_java)
+        if req_major is not None and act_major is not None and req_major != act_major:
+            resolved_jh = ""
+            if Path("/usr/libexec/java_home").is_file():
+                jh_arg = "1.8" if req_major == 8 else str(req_major)
                 rc_jh, jh_out = _run_quick_cmd(ws, ["/usr/libexec/java_home", "-v", jh_arg])
-                if rc_jh == 0 and jh_out.strip():
-                    line += f" -> **版本不一致，建议前缀** `JAVA_HOME=$(/usr/libexec/java_home -v {jh_arg})`"
+                cand_jh = jh_out.splitlines()[0].strip() if (rc_jh == 0 and jh_out.strip()) else ""
+                if cand_jh and Path(cand_jh).is_dir():
+                    resolved_jh = cand_jh
+            if resolved_jh:
+                line += f" -> **版本不一致，Maven 校验命令必须加前缀** `JAVA_HOME={shlex.quote(resolved_jh)}`"
+            else:
+                line += f" -> **版本不一致（目标 Java {req_major} vs 当前 `{active_java}`），请切换兼容 JDK 后再执行 Maven 测试**"
         hints.append(line)
 
     pkg_path = ws / "package.json"
@@ -1677,7 +1942,7 @@ def _is_safe_discovered_verify_cmd(cmd: str) -> bool:
     if _check_invalid_unittest_k_expr(s):
         return False
     body = s
-    if body.startswith("PYTHONPATH="):
+    if body.startswith(("PYTHONPATH=", "JAVA_HOME=")):
         parts = body.split(None, 1)
         if len(parts) < 2:
             return False
@@ -4628,6 +4893,36 @@ class _ParallelFullGateTask:
             self._terminate_proc(proc)
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=3.0)
+
+
+def _sync_fast_verify_commands_on_adopt(
+    fast_cmds: list[str],
+    old_full_cmds: list[str],
+    new_full_cmds: list[str],
+    prev_failed_cmd_sigs: set[str] | None = None,
+) -> tuple[list[str], bool]:
+    """Sync fast_verify_cmds when Work Agent self-heals full_verify_commands.
+
+    Removes fast commands that were either superseded out of old_full_cmds or failed on
+    the preceding gate attempt (unless still present in new_full_cmds). When all fast
+    entries were stale, falls back to new_full_cmds so _split_gate_commands will not keep
+    executing an obsolete failing command ahead of the adopted replacement.
+    """
+    clean_fast = [str(c).strip() for c in (fast_cmds or []) if str(c).strip()]
+    clean_new = [str(c).strip() for c in (new_full_cmds or []) if str(c).strip()]
+    if not clean_fast or not clean_new:
+        return clean_fast, False
+    old_full_sigs = {_normalize_verify_cmd_sig(c) for c in (old_full_cmds or []) if _normalize_verify_cmd_sig(c)}
+    new_full_sigs = {_normalize_verify_cmd_sig(c) for c in clean_new if _normalize_verify_cmd_sig(c)}
+    removed_full_sigs = old_full_sigs - new_full_sigs
+    stale_sigs = (removed_full_sigs | (set(prev_failed_cmd_sigs) if prev_failed_cmd_sigs else set())) - new_full_sigs
+    if not stale_sigs:
+        return clean_fast, False
+    remaining = [c for c in clean_fast if _normalize_verify_cmd_sig(c) not in stale_sigs]
+    if len(remaining) == len(clean_fast):
+        return clean_fast, False
+    synced = remaining if remaining else list(clean_new)
+    return synced, synced != clean_fast
 
 
 def _split_gate_commands(
@@ -8547,7 +8842,8 @@ try:
         consecutive_gate_fails = int(initial_gate_fails)
         latest_impl = current_impl_res
         prev_timeout_sig: tuple[str, tuple[str, ...]] | None = initial_prev_timeout_sig
-        prev_fail_state: tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = None
+        prev_fail_state: tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = None
+        prev_failed_cmd_sigs: set[str] = set()
         surgeon_called_for_sigs: set[tuple[str, ...]] = set()
         if not isinstance(state.get("known_env_gate_failures"), dict):
             state["known_env_gate_failures"] = {}
@@ -8653,7 +8949,16 @@ try:
                 or allow_adopt_updated_cmds
             )
             adopted = False
-            if updated_cmds and updated_cmds != full_verify_cmds:
+            new_updated_sigs = {_normalize_verify_cmd_sig(c) for c in updated_cmds if _normalize_verify_cmd_sig(c)}
+            has_stale_failed_fast = bool(
+                consecutive_gate_fails > 0
+                and prev_failed_cmd_sigs
+                and any(
+                    (sig := _normalize_verify_cmd_sig(c)) in prev_failed_cmd_sigs and sig not in new_updated_sigs
+                    for c in fast_verify_cmds
+                )
+            )
+            if updated_cmds and (updated_cmds != full_verify_cmds or has_stale_failed_fast):
                 invalid_syntax_msgs = [msg for c in updated_cmds if (msg := _check_invalid_unittest_k_expr(c))]
                 active_sigs = {
                     _normalize_verify_cmd_sig(c)
@@ -8675,11 +8980,27 @@ try:
                         f"failed command(s): {blacklisted_cmds!r}"
                     )
                 elif can_adopt_updated_cmds:
-                    full_verify_cmds[:] = updated_cmds
-                    state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
-                    _persist_state(workspace_root, task_id, state)
-                    adopted = True
-                    log(f"[Local Gate R{round_num}] adopted {len(full_verify_cmds)} updated full_verify_commands from Work Agent")
+                    old_full_snapshot = list(full_verify_cmds)
+                    full_changed = updated_cmds != full_verify_cmds
+                    if full_changed:
+                        full_verify_cmds[:] = updated_cmds
+                        state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
+                    synced_fast, fast_changed = _sync_fast_verify_commands_on_adopt(
+                        fast_verify_cmds,
+                        old_full_snapshot,
+                        full_verify_cmds,
+                        prev_failed_cmd_sigs=(prev_failed_cmd_sigs if consecutive_gate_fails > 0 else None),
+                    )
+                    if fast_changed:
+                        fast_verify_cmds[:] = synced_fast
+                        state.setdefault("plan_contract", {})["fast_verify_commands"] = list(fast_verify_cmds)
+                    if full_changed or fast_changed:
+                        _persist_state(workspace_root, task_id, state)
+                        adopted = True
+                        if full_changed:
+                            log(f"[Local Gate R{round_num}] adopted {len(full_verify_cmds)} updated full_verify_commands from Work Agent")
+                        if fast_changed:
+                            log(f"[Local Gate R{round_num}] synced {len(fast_verify_cmds)} fast_verify_commands with updated full_verify_commands")
                 else:
                     log(
                         f"[Local Gate R{round_num}] ignored updated_full_verify_commands on non-gate-fix turn "
@@ -8688,11 +9009,30 @@ try:
             if not adopted and state_path.exists():
                 try:
                     disk_state = json.loads(state_path.read_text(encoding="utf-8"))
-                    disk_cmds = (disk_state.get("plan_contract") or {}).get("full_verify_commands") or []
+                    disk_pc = disk_state.get("plan_contract") or {}
+                    disk_cmds = disk_pc.get("full_verify_commands") or []
+                    disk_fast_cmds = disk_pc.get("fast_verify_commands") or []
+                    old_full_snapshot = list(full_verify_cmds)
+                    reloaded_full = False
                     if disk_cmds and disk_cmds != full_verify_cmds:
                         full_verify_cmds[:] = list(disk_cmds)
                         state.setdefault("plan_contract", {})["full_verify_commands"] = list(full_verify_cmds)
+                        reloaded_full = True
                         log(f"[Local Gate R{round_num}] hot-reloaded {len(full_verify_cmds)} full_verify_commands from state.json")
+                    if disk_fast_cmds and disk_fast_cmds != fast_verify_cmds:
+                        fast_verify_cmds[:] = list(disk_fast_cmds)
+                        state.setdefault("plan_contract", {})["fast_verify_commands"] = list(fast_verify_cmds)
+                        log(f"[Local Gate R{round_num}] hot-reloaded {len(fast_verify_cmds)} fast_verify_commands from state.json")
+                    elif reloaded_full:
+                        synced_fast, fast_changed = _sync_fast_verify_commands_on_adopt(
+                            fast_verify_cmds,
+                            old_full_snapshot,
+                            full_verify_cmds,
+                        )
+                        if fast_changed:
+                            fast_verify_cmds[:] = synced_fast
+                            state.setdefault("plan_contract", {})["fast_verify_commands"] = list(fast_verify_cmds)
+                            log(f"[Local Gate R{round_num}] synced {len(fast_verify_cmds)} fast_verify_commands after hot-reload")
                 except Exception:
                     pass
 
@@ -8867,7 +9207,13 @@ try:
             curr_patch_hash = hashlib.sha256((diff_bundle.get("full_patch") or "").encode("utf-8", errors="replace")).hexdigest()[:16]
             curr_cmd_sig_tuple = tuple(sorted((env_eval["cmd_sigs"] or {}).keys()))
             curr_hard_tuple = tuple(env_eval["hard_non_cmd"])
-            curr_fail_state = (curr_patch_hash, tuple(full_verify_cmds), curr_cmd_sig_tuple, curr_hard_tuple)
+            curr_fail_state = (
+                curr_patch_hash,
+                tuple(fast_verify_cmds),
+                tuple(full_verify_cmds),
+                curr_cmd_sig_tuple,
+                curr_hard_tuple,
+            )
             if (
                 prev_fail_state is not None
                 and curr_fail_state == prev_fail_state
@@ -8884,6 +9230,11 @@ try:
                 )
                 return latest_impl, diff_bundle, gate_res, impl_rel, None
             prev_fail_state = curr_fail_state
+            prev_failed_cmd_sigs = {
+                _normalize_verify_cmd_sig(c)
+                for c in (gate_res.get("failed_commands") or [])
+                if _normalize_verify_cmd_sig(c)
+            }
 
             consecutive_gate_fails += 1
             log(f"[Local Gate R{round_num}] FAIL (attempt {consecutive_gate_fails}/{max_gate_retries}): {len(gate_res['failures'])} failure(s)")

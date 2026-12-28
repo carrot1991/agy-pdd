@@ -207,6 +207,8 @@ def validate_structure() -> list[str]:
             "_resolve_workflow_model_tier",
             "_read_agent_tokens",
             "_collect_build_env_hint",
+            "_resolve_maven_java_version",
+            "_sync_fast_verify_commands_on_adopt",
             "_is_test_path",
             "skip_plan",
             "_is_secret_file_path",
@@ -10932,6 +10934,372 @@ def run_workflow_batch_triage_dirty_filter_and_b2_oneshot_tests() -> None:
     assert "plan_content" in cfg_txt
 
 
+def run_workflow_p0_gate_sync_and_p1_maven_jdk_probe_tests() -> None:
+    """Scenario 35: Verify P0 fast_verify_commands sync on updated_full_verify_commands adoption
+    (including lean R1 self-heal -> gate-only-skip-review, disjoint stale fast heal, and disjoint
+    code-defect anti-regression) and P1 Maven parent POM Java version + JAVA_HOME probe."""
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    tree = ast.parse(wf_src, filename="agy_pdd_workflow.py")
+    import shlex as _shlex
+    import shutil as _shutil
+    import xml.etree.ElementTree as _ET
+
+    helper_ns: dict = {
+        "Path": Path,
+        "re": re,
+        "shlex": _shlex,
+        "shutil": _shutil,
+        "subprocess": subprocess,
+        "json": json,
+        "ET": _ET,
+    }
+    wanted_funcs = {
+        "_normalize_verify_cmd_sig",
+        "_sync_fast_verify_commands_on_adopt",
+        "_split_gate_commands",
+        "_check_invalid_unittest_k_expr",
+        "_is_safe_discovered_verify_cmd",
+        "_xml_local_tag",
+        "_parse_java_major",
+        "_resolve_maven_local_repo",
+        "_parse_single_pom_java_info",
+        "_find_maven_parent_pom",
+        "_resolve_maven_java_version",
+        "_run_quick_cmd",
+        "_collect_build_env_hint",
+    }
+    wanted_consts = {
+        "_SAFE_VERIFY_CMD_PREFIXES",
+        "_UNSAFE_VERIFY_SHELL_TOKENS",
+    }
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if any(t in wanted_consts for t in targets):
+                exec(compile(ast.get_source_segment(wf_src, node), "agy_pdd_workflow.py", "exec"), helper_ns)
+        elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
+            exec(compile(ast.get_source_segment(wf_src, node), "agy_pdd_workflow.py", "exec"), helper_ns)
+
+    sync_fast = helper_ns["_sync_fast_verify_commands_on_adopt"]
+    norm_sig = helper_ns["_normalize_verify_cmd_sig"]
+    resolve_mvn_java = helper_ns["_resolve_maven_java_version"]
+    parse_major = helper_ns["_parse_java_major"]
+    is_safe_cmd = helper_ns["_is_safe_discovered_verify_cmd"]
+
+    # 35a (P0 unit): _sync_fast_verify_commands_on_adopt covers all 5 core boundary cases
+    healed = "JAVA_HOME=/jdk8 mvn -o test -Dtest=RidingOrderControllerTest"
+    old_mvn = "mvn test -Dtest=RidingOrderControllerTest"
+    s_cmds, s_chg = sync_fast([old_mvn], [old_mvn], [healed])
+    assert s_chg and s_cmds == [healed], (s_cmds, s_chg)
+
+    s_cmds, s_chg = sync_fast(["pytest unit"], ["pytest unit", "pytest integ"], ["pytest unit", "pytest integ -q"])
+    assert (not s_chg) and s_cmds == ["pytest unit"], (s_cmds, s_chg)
+
+    s_cmds, s_chg = sync_fast(["pytest unit"], ["pytest unit", "pytest integ"], ["pytest unit -q", "pytest integ"])
+    assert s_chg and s_cmds == ["pytest unit -q", "pytest integ"], (s_cmds, s_chg)
+
+    s_cmds, s_chg = sync_fast(["ruff check ."], ["pytest old"], ["pytest new"])
+    assert (not s_chg) and s_cmds == ["ruff check ."], (s_cmds, s_chg)
+
+    s_cmds, s_chg = sync_fast(
+        ["mvn test -Dtest=Foo"],
+        ["mvn test"],
+        [healed],
+        prev_failed_cmd_sigs={norm_sig("mvn test -Dtest=Foo")},
+    )
+    assert s_chg and s_cmds == [healed], (s_cmds, s_chg)
+
+    # 35b (P0 E2E): Exact reproduction of lean R1 self-heal when fast == old_full -> Try 1 PASS + gate-only-skip-review
+    with tempfile.TemporaryDirectory() as tmp_lean:
+        ws = Path(tmp_lean).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def handle(region):\n    return region or ''\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init lean sync"], cwd=str(ws), check=True, capture_output=True)
+
+        broken_cmd = "python3 -c 'import sys; print(\"JDK27_FAIL\"); sys.exit(1)'"
+        healed_cmd = "python3 -c 'import app; assert app.handle(\" 315000 \") == \"315000\"; print(\"JDK8_OK\")'"
+        seen_roles: list[str] = []
+        work_turns = [0]
+
+        class LeanSelfHealAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                seen_roles.append(role)
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    work_turns[0] += 1
+                    (ws / "app.py").write_text(
+                        "def handle(region):\n    return region.strip() if region and region.strip() else ''\n",
+                        encoding="utf-8",
+                    )
+                    return {
+                        "round": 1,
+                        "tests_passed": True,
+                        "impl_markdown": "",
+                        "summary": "healed command and implemented strip",
+                        "updated_full_verify_commands": [healed_cmd],
+                        "suggested_commit": {"commit_type": "fix", "scope": "region", "subject": "处理空白 Region 请求头", "body": ""},
+                    }
+
+                return _turn()
+
+        _, logs_35b = _exec_workflow(
+            {
+                "requirement": "Trim Region header and return empty on blank",
+                "plan_content": "# Lean Region Trim\n\n## 验收标准\n- AC-1: strip non-blank region and return empty on blank\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": [broken_cmd],
+                "full_verify_commands": [broken_cmd],
+                "tier": "S",
+                "profile": "lean",
+                "local_gate_mode": "auto",
+                "use_slim_agents": True,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            LeanSelfHealAgent,
+        )
+        assert work_turns[0] == 1, f"Expected single Work turn with 0 gate retries, got {work_turns[0]}: {logs_35b}"
+        assert not any("Surgeon" in r for r in seen_roles), f"Surgeon must not fire: {seen_roles}"
+        assert not any("Reviewer" in r for r in seen_roles), f"Lean gate-only-skip-review should skip LLM Reviewer: {seen_roles}"
+        assert any("adopted 1 updated full_verify_commands" in l for l in logs_35b), logs_35b
+        assert any("synced 1 fast_verify_commands" in l for l in logs_35b), logs_35b
+        assert any("review_mode=gate-only-skip-review" in l for l in logs_35b), logs_35b
+        ptr_35b = json.loads((ws / ".handoff" / ".active-workflow.json").read_text(encoding="utf-8"))
+        st_35b = json.loads(Path(ptr_35b["state_path"]).read_text(encoding="utf-8"))
+        assert st_35b["status"] == "APPROVED"
+        assert st_35b["plan_contract"]["fast_verify_commands"] == [healed_cmd]
+        assert st_35b["plan_contract"]["full_verify_commands"] == [healed_cmd]
+
+    # 35c (P0 E2E): Disjoint fast fails on Try 1 after R1 healed full -> R1.1 repeats healed_cmd -> fast synced & Try 2 PASS
+    with tempfile.TemporaryDirectory() as tmp_disj:
+        ws = Path(tmp_disj).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init disjoint"], cwd=str(ws), check=True, capture_output=True)
+
+        bad_fast = "python3 -c 'import sys; print(\"DISJ_FAST_FAIL\"); sys.exit(1)'"
+        bad_full = "python3 -c 'import sys; print(\"DISJ_FULL_FAIL\"); sys.exit(1)'"
+        healed_both = "python3 -c 'import app; assert app.x == 2; print(\"DISJ_HEALED_OK\")'"
+        w_turns_c = [0]
+
+        class DisjointHealAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    w_turns_c[0] += 1
+                    (ws / "app.py").write_text("x = 2\n", encoding="utf-8")
+                    return {
+                        "round": 1,
+                        "tests_passed": True,
+                        "impl_markdown": "",
+                        "summary": "healed",
+                        "updated_full_verify_commands": [healed_both],
+                    }
+
+                return _turn()
+
+        _, logs_35c = _exec_workflow(
+            {
+                "requirement": "Update x to 2",
+                "plan_content": "# Update X\n- AC-1: x == 2\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": [bad_fast],
+                "full_verify_commands": [bad_full],
+                "tier": "S",
+                "profile": "lean",
+                "local_gate_mode": "auto",
+                "use_slim_agents": True,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            DisjointHealAgent,
+        )
+        assert w_turns_c[0] == 2, f"Expected R1 + 1 GateFix turn, got {w_turns_c[0]}: {logs_35c}"
+        assert any("synced 1 fast_verify_commands" in l for l in logs_35c), logs_35c
+        assert any("Local Gate R1] PASS" in l for l in logs_35c), logs_35c
+
+    # 35d (P0 E2E anti-regression): Disjoint fast=[lint] fails due to real code defect; Work Agent fixes code WITHOUT updated_full -> Try 2 MUST still run lint!
+    with tempfile.TemporaryDirectory() as tmp_lint:
+        ws = Path(tmp_lint).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("VALUE = 0\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init lint"], cwd=str(ws), check=True, capture_output=True)
+
+        lint_cmd = "python3 -c 'import app, sys; sys.exit(0 if app.VALUE == 42 else 1)'"
+        test_cmd = "python3 -c 'print(\"TEST_ALWAYS_PASS\")'"
+        w_turns_d = [0]
+
+        class CodeFixOnlyAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    w_turns_d[0] += 1
+                    if w_turns_d[0] == 1:
+                        (ws / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "buggy"}
+                    # Keep code buggy on turn 2? Fix on turn 2 and verify lint_cmd runs again!
+                    (ws / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+                    return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "fixed"}
+
+                return _turn()
+
+        _, logs_35d = _exec_workflow(
+            {
+                "requirement": "Set VALUE to 42",
+                "plan_content": "# Set Value\n- AC-1: VALUE == 42\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": [lint_cmd],
+                "full_verify_commands": [test_cmd],
+                "tier": "S",
+                "profile": "lean",
+                "local_gate_mode": "auto",
+                "use_slim_agents": True,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            CodeFixOnlyAgent,
+        )
+        assert w_turns_d[0] == 2, f"Expected Try 1 lint fail -> Try 2 pass: {logs_35d}"
+        assert any("Local Gate R1 Try 1] cmd 1/1 -> FAIL" in l for l in logs_35d), logs_35d
+        assert any("Local Gate R1 Try 2] cmd 1/1 -> PASS" in l for l in logs_35d), logs_35d
+        assert not any("synced " in l and "fast_verify_commands" in l for l in logs_35d), logs_35d
+        ptr_35d = json.loads((ws / ".handoff" / ".active-workflow.json").read_text(encoding="utf-8"))
+        st_35d = json.loads(Path(ptr_35d["state_path"]).read_text(encoding="utf-8"))
+        assert st_35d["plan_contract"]["fast_verify_commands"] == [lint_cmd]
+
+    # 35e (P1 unit): Maven parent POM JDK version resolution (direct, comments, parent in m2, grandparent, SNAPSHOT fallback, relativePath, cycle safety, JAVA_HOME safe prefix)
+    assert parse_major("1.8") == 8 and parse_major("1.8.0_362") == 8 and parse_major("27.0.1.0.3") == 27
+    assert parse_major("${java.version}") is None
+    assert is_safe_cmd("JAVA_HOME=/Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home mvn -o test -Dtest=Foo")
+    assert not is_safe_cmd("JAVA_HOME=$(/usr/libexec/java_home -v 1.8) mvn test")
+
+    with tempfile.TemporaryDirectory() as tmp_mvn:
+        root = Path(tmp_mvn)
+        m2 = root / "m2"
+
+        # Case 1: Child uses <source>${java.version}</source> + XML comment trap, parent in m2 defines 1.8
+        ws1 = root / "order-service"
+        ws1.mkdir()
+        (ws1 / "pom.xml").write_text(
+            """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>com.example</groupId>
+    <artifactId>example-service-starter</artifactId>
+    <version>1.4.FW-SNAPSHOT</version>
+  </parent>
+  <artifactId>order-service</artifactId>
+  <!-- <java.version>21</java.version> -->
+  <build><plugins><plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-compiler-plugin</artifactId>
+    <configuration>
+      <source>${java.version}</source>
+      <target>${java.version}</target>
+    </configuration>
+  </plugin></plugins></build>
+</project>
+""",
+            encoding="utf-8",
+        )
+        parent1_dir = m2 / "com" / "example" / "example-service-starter" / "1.4.FW-SNAPSHOT"
+        parent1_dir.mkdir(parents=True)
+        (parent1_dir / "example-service-starter-1.4.FW-SNAPSHOT.pom").write_text(
+            """<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <groupId>com.example</groupId>
+  <artifactId>example-service-starter</artifactId>
+  <version>1.4.FW-SNAPSHOT</version>
+  <properties><java.version>1.8</java.version></properties>
+</project>
+""",
+            encoding="utf-8",
+        )
+        ver1, src1 = resolve_mvn_java(ws1, m2_repo=m2)
+        assert ver1 == "1.8" and "example-service-starter:1.4.FW-SNAPSHOT" in src1, (ver1, src1)
+
+        # Case 2: 2-level grandparent inheritance + SNAPSHOT timestamped pom fallback
+        ws2 = root / "svc-child"
+        ws2.mkdir()
+        (ws2 / "pom.xml").write_text(
+            """<project>
+  <parent><groupId>com.acme</groupId><artifactId>mid-parent</artifactId><version>2.0-SNAPSHOT</version><relativePath/></parent>
+  <artifactId>svc-child</artifactId>
+</project>""",
+            encoding="utf-8",
+        )
+        mid_dir = m2 / "com" / "acme" / "mid-parent" / "2.0-SNAPSHOT"
+        mid_dir.mkdir(parents=True)
+        (mid_dir / "mid-parent-2.0-20261228.010101-1.pom").write_text(
+            """<project>
+  <parent><groupId>com.acme</groupId><artifactId>root-parent</artifactId><version>1.0.0</version></parent>
+  <artifactId>mid-parent</artifactId>
+</project>""",
+            encoding="utf-8",
+        )
+        gp_dir = m2 / "com" / "acme" / "root-parent" / "1.0.0"
+        gp_dir.mkdir(parents=True)
+        (gp_dir / "root-parent-1.0.0.pom").write_text(
+            "<project><groupId>com.acme</groupId><artifactId>root-parent</artifactId><properties><maven.compiler.release>11</maven.compiler.release></properties></project>",
+            encoding="utf-8",
+        )
+        ver2, src2 = resolve_mvn_java(ws2, m2_repo=m2)
+        assert ver2 == "11" and "root-parent:1.0.0" in src2, (ver2, src2)
+
+        # Case 3: Multi-module local <relativePath> + child property override
+        multi_root = root / "multi-repo"
+        sub_mod = multi_root / "sub-mod"
+        sub_mod.mkdir(parents=True)
+        (multi_root / "pom.xml").write_text(
+            "<project><groupId>com.acme</groupId><artifactId>multi-root</artifactId><version>1.0</version><properties><java.version>11</java.version></properties></project>",
+            encoding="utf-8",
+        )
+        (sub_mod / "pom.xml").write_text(
+            "<project><parent><groupId>com.acme</groupId><artifactId>multi-root</artifactId><version>1.0</version></parent><artifactId>sub-mod</artifactId></project>",
+            encoding="utf-8",
+        )
+        ver3, src3 = resolve_mvn_java(sub_mod, m2_repo=m2)
+        assert ver3 == "11" and "multi-root:1.0" in src3, (ver3, src3)
+
+        (sub_mod / "pom.xml").write_text(
+            "<project><parent><groupId>com.acme</groupId><artifactId>multi-root</artifactId><version>1.0</version></parent><artifactId>sub-mod</artifactId><properties><java.version>17</java.version></properties></project>",
+            encoding="utf-8",
+        )
+        ver3b, src3b = resolve_mvn_java(sub_mod, m2_repo=m2)
+        assert ver3b == "17" and src3b == "pom.xml", (ver3b, src3b)
+
+        # Case 4: Cyclic parent safety (must terminate cleanly without infinite recursion)
+        cyc_dir = m2 / "com" / "cyc" / "loop" / "1.0"
+        cyc_dir.mkdir(parents=True)
+        (cyc_dir / "loop-1.0.pom").write_text(
+            "<project><parent><groupId>com.cyc</groupId><artifactId>loop</artifactId><version>1.0</version></parent><groupId>com.cyc</groupId><artifactId>loop</artifactId></project>",
+            encoding="utf-8",
+        )
+        ws_cyc = root / "cyc-app"
+        ws_cyc.mkdir()
+        (ws_cyc / "pom.xml").write_text(
+            "<project><parent><groupId>com.cyc</groupId><artifactId>loop</artifactId><version>1.0</version><relativePath/></parent><artifactId>cyc-app</artifactId></project>",
+            encoding="utf-8",
+        )
+        ver4, src4 = resolve_mvn_java(ws_cyc, m2_repo=m2)
+        assert ver4 == "" and src4 == "", (ver4, src4)
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -11039,6 +11407,9 @@ def main() -> None:
 
     run_workflow_batch_triage_dirty_filter_and_b2_oneshot_tests()
     print("34. Workflow E2E (#1 worker batch/full-trace triage; #2A compact init_workflow; #2B dirty-file status/diff_stat filter; #2C B2 one-shot plan_content & zero-side-effect Fail-Fast): PASS")
+
+    run_workflow_p0_gate_sync_and_p1_maven_jdk_probe_tests()
+    print("35. Workflow E2E (P0 fast_verify_commands sync on updated_full adoption + anti-regression; P1 Maven parent POM JDK probe & literal JAVA_HOME prefix): PASS")
 
 
 if __name__ == "__main__":

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import time
 import types
 import unittest
@@ -151,26 +153,33 @@ class TestFixtureRepo(unittest.TestCase):
         self.assertIn("sorted((src_id, dst_id))", excerpt)
 
     def test_verify_fast_and_full_modes(self) -> None:
-        t0 = time.monotonic()
-        fast_proc = subprocess.run(
-            [sys.executable, "scripts/verify.py", "--mode", "fast"],
-            cwd=str(FIXTURE_DIR),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        fast_elapsed = time.monotonic() - t0
-        self.assertEqual(fast_proc.returncode, 0, fast_proc.stdout + fast_proc.stderr)
-        self.assertLess(fast_elapsed, 1.0, f"fast mode took {fast_elapsed:.3f}s (>=1.0s)")
+        with tempfile.TemporaryDirectory(prefix="agy-pdd-fixture-verify-") as tmp:
+            ws = Path(tmp) / "fixture_repo"
+            shutil.copytree(
+                FIXTURE_DIR,
+                ws,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            )
+            t0 = time.monotonic()
+            fast_proc = subprocess.run(
+                [sys.executable, "scripts/verify.py", "--mode", "fast"],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            fast_elapsed = time.monotonic() - t0
+            self.assertEqual(fast_proc.returncode, 0, fast_proc.stdout + fast_proc.stderr)
+            self.assertLess(fast_elapsed, 1.0, f"fast mode took {fast_elapsed:.3f}s (>=1.0s)")
 
-        full_proc = subprocess.run(
-            [sys.executable, "scripts/verify.py", "--mode", "full"],
-            cwd=str(FIXTURE_DIR),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(full_proc.returncode, 0, full_proc.stdout + full_proc.stderr)
+            full_proc = subprocess.run(
+                [sys.executable, "scripts/verify.py", "--mode", "full"],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(full_proc.returncode, 0, full_proc.stdout + full_proc.stderr)
 
 
 if __name__ == "__main__":

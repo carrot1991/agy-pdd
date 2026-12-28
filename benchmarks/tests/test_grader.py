@@ -231,7 +231,11 @@ class TestGrader(unittest.TestCase):
         case_spec, case_dir = _load_case("M-01-tier-m-light")
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "fixture_copy"
-            shutil.copytree(REPO_ROOT / "benchmarks" / "fixture_repo", ws)
+            shutil.copytree(
+                REPO_ROOT / "benchmarks" / "fixture_repo",
+                ws,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            )
             summary = run_hidden_tests(ws, case_dir / case_spec.hidden_tests_dir)
             self.assertFalse(summary.passed)
             self.assertEqual(summary.total, 2)

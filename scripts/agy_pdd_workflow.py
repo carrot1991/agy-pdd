@@ -1597,7 +1597,7 @@ def _resolve_maven_local_repo() -> Path:
 
 def _parse_single_pom_java_info(pom_path: Path) -> dict:
     try:
-        raw = pom_path.read_text(encoding="utf-8", errors="replace")[:131072]
+        raw = pom_path.read_text(encoding="utf-8", errors="replace")[:1048576]
     except Exception:
         return {"parse_error": True, "raw": ""}
     try:
@@ -1812,10 +1812,14 @@ def _resolve_maven_java_version(
         return cur_val, cur_src
 
     candidates: list[tuple[str, str]] = []
-    for k in ("release", "target", "source"):
+    if "release" in merged_compiler:
+        candidates.append(merged_compiler["release"])
+    if "maven.compiler.release" in merged_props:
+        candidates.append(merged_props["maven.compiler.release"])
+    for k in ("target", "source"):
         if k in merged_compiler:
             candidates.append(merged_compiler[k])
-    for k in ("maven.compiler.release", "maven.compiler.target", "maven.compiler.source", "java.version"):
+    for k in ("maven.compiler.target", "maven.compiler.source", "java.version"):
         if k in merged_props:
             candidates.append(merged_props[k])
 
@@ -1854,8 +1858,8 @@ def _collect_build_env_hint(ws: Path) -> str:
         if req_major is not None and act_major is not None and req_major != act_major:
             resolved_jh = ""
             if Path("/usr/libexec/java_home").is_file():
-                jh_arg = "1.8" if req_major == 8 else str(req_major)
-                rc_jh, jh_out = _run_quick_cmd(ws, ["/usr/libexec/java_home", "-v", jh_arg])
+                jh_arg = f"1.{req_major}" if req_major <= 8 else str(req_major)
+                rc_jh, jh_out = _run_quick_cmd(ws, ["/usr/libexec/java_home", "-F", "-v", jh_arg])
                 cand_jh = jh_out.splitlines()[0].strip() if (rc_jh == 0 and jh_out.strip()) else ""
                 if cand_jh and Path(cand_jh).is_dir():
                     resolved_jh = cand_jh
@@ -1917,6 +1921,7 @@ _SAFE_VERIFY_CMD_PREFIXES = (
     "pnpm ",
     "yarn ",
     "mvn ",
+    "./mvnw ",
     "gradle ",
     "./gradlew ",
     "go test",
@@ -1943,10 +1948,10 @@ def _is_safe_discovered_verify_cmd(cmd: str) -> bool:
         return False
     body = s
     if body.startswith(("PYTHONPATH=", "JAVA_HOME=")):
-        parts = body.split(None, 1)
-        if len(parts) < 2:
+        m_env = re.match(r"^(?:PYTHONPATH|JAVA_HOME)=(?:'[^']*'|\"[^\"]*\"|[^\s'\"])+\s+(.+)$", body)
+        if not m_env:
             return False
-        body = parts[1].strip()
+        body = m_env.group(1).strip()
     return any(body.startswith(pref) for pref in _SAFE_VERIFY_CMD_PREFIXES)
 
 

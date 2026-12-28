@@ -34,7 +34,7 @@ description: >-
 
 ## 执行步骤
 
-> **铁律（严禁绕过编排闭环）**：用户通过 `/agy-pdd`（或 `/agy-pdd-*`）发起任务即要求走完整闭环（锁模实施 + 本地门禁 + 独立双轴评审 + 自动收尾），**严禁**主会话直接用 `write_file`/`edit_file`/`apply_edits` 替代 `run_workflow` 实施。遇「先评审/评估，没问题就实施验证」类复合指令时：主会话仅做轻量评估（不合理则中止回复）；**判定可实施后立即停止在主会话改文件**——满足下方 B2 条件则先 `init_workflow` + `save_plan_handoff` 落盘 `01-plan-handoff.md` 再调 `run_workflow(skip_plan=True)`，否则直接调 `run_workflow` 从头启动。
+> **铁律（严禁绕过编排闭环）**：用户通过 `/agy-pdd`（或 `/agy-pdd-*`）发起任务即要求走完整闭环（锁模实施 + 本地门禁 + 独立双轴评审 + 自动收尾），**严禁**主会话直接用 `write_file`/`edit_file`/`apply_edits` 替代 `run_workflow` 实施。遇「先评审/评估，没问题就实施验证」类复合指令时：主会话仅做轻量评估（不合理则中止回复）；**判定可实施后立即停止在主会话改文件**——满足下方 B2 条件则按 B2 一步直传 `plan_content` 调 `run_workflow`，否则直接调 `run_workflow` 从头启动。
 
 ### 0. 判断起点（支持裸输入 `/agy-pdd` 自动跳过规划）
 - **起点 0（用户仅输入 `/agy-pdd`，未附带新需求文本）**——按以下优先级自动判定：
@@ -57,17 +57,17 @@ description: >-
 - **起点 B（已有执行计划，跳过规划直达实施 + 本地门禁 + 双轴评审闭环）**：
   - **情况 B1：已有 `.handoff/<task-id>/01-plan-handoff.md`**（例如已通过 `/plan-handoff` 生成）：
     直接以 `Args = {}`（自动匹配活跃未完结任务）或 `Args = {"task_id": "<task-id>", "skip_plan": True, "max_rounds": 3}` 启动通道 A。
-  - **情况 B2：已有对话中的执行计划（如刚通过内置 `/plan` 生成）、满足上述 B2 三条硬判定清单（① 主会话已读核心目标文件并定位根因与方案；② 预计改动文件 `≤ 10` 个；③ 无需大规模全仓未知探索）或外部 Markdown 计划文件**：
-    1. 调用 `init_workflow(workspace_path=<仓库根目录>, requirement=<一句话需求摘要>, tier="auto", profile="balanced", max_rounds=3)` 获取 `task_id`。
-    2. 调用 `save_plan_handoff(workspace_path=<仓库根目录>, task_id=task_id, content=<完整既有执行计划，必须含 AC-1, AC-2... 编号验收标准>, planned_files=[...], fast_verify_commands=[...], full_verify_commands=[...])` 落盘为 `01-plan-handoff.md`（新建文件标 `new:`，验证命令必须可执行且无占位符，确保一次通过契约校验）。
-    3. 以 `Args = {"task_id": task_id, "skip_plan": True, "max_rounds": 3}` 启动通道 A。
+  - **情况 B2：已有对话中的执行计划（如内置 `/plan`）、满足上述 B2 三条硬判定或外部 Markdown 计划**：
+    直接 **1 步调用 `run_workflow`** 传 `plan_content`（免主会话读 MCP schema 与 `init_workflow`+`save_plan_handoff` 往返；Phase 0 0-Token 完成基线采集、契约校验与 `01-plan-handoff.md` 落盘；通道 B/C 仍兼容旧版 MCP）：
+    `Args = {"requirement": "<摘要>", "plan_content": "<必含 AC-1, AC-2...>", "planned_files": [...], "fast_verify_commands": [...], "full_verify_commands": [...], "target_ranges": [...], "tier": "auto", "profile": "balanced", "max_rounds": 3, "use_slim_agents": <True|False>}`（新建标 `new:`，命令可执行无占位符）。
 
 ### 1. 选择执行通道
 
 #### 通道 A（推荐，全自动 + 0-Token Gatekeeper + 缓存/水位治理）：Dynamic Workflow 编排
 通过 `run_workflow` 执行本插件脚本 `scripts/agy_pdd_workflow.py`：
 - 从头规划：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3}`
-- 已有计划直达闭环：`Args = {"task_id": "<task-id>", "skip_plan": True, "max_rounds": 3}`
+- B2 一键直达（免 MCP 往返）：`Args = {"requirement": "<摘要>", "plan_content": "<含 AC-1, AC-2...>", "planned_files": [...], "fast_verify_commands": [...], "full_verify_commands": [...], "use_slim_agents": True}`
+- 已有计划文件直达闭环：`Args = {"task_id": "<task-id>", "skip_plan": True, "max_rounds": 3}`
 - 已有代码断点续跑（跳过规划与首轮实施，直达 Phase 3.5 本地门禁 + 双轴评审）：`Args = {"task_id": "<task-id>", "skip_impl": True, "max_rounds": 3}`
 - **P2 顺手修复续跑闭环**（针对已 `APPROVED` 且存在 P2 的活跃任务，复用原 `git_baseline` 与顺延轮次 → 本地门禁 → 范围锁定双轴复审 → 自动 Phase 6 收尾）：
   - 修复全部 P2：`Args = {"task_id": "<task-id>", "p2_fix_all": True}`

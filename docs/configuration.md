@@ -35,7 +35,8 @@
 | | `extra_constraints` | `""` | 走极简子 Agent 时透传 1–2 句个人全局规则摘要（支持字符串或数组，持久化供续跑继承） |
 | | `blocking_policy` | `"P0+P1"` | `"P0+P1"`（默认）或 `"P0"` |
 | | `max_rounds` | `3` | 最大评审返工轮次（`lean` 档默认 `2`） |
-| **断点与跳过** | `skip_plan` | `False` | 已有计划时跳过 Phase 1 |
+| **断点与跳过** | `plan_content` | `""` | B2 一键直达（别名 `plan_markdown`）：在 `run_workflow` 中直传完整计划正文（必含 `AC-1, AC-2...`），配合可选 `planned_files`、`fast_verify_commands`/`full_verify_commands`/`verify_commands`、`target_ranges`、`callee_ranges`、`parallel_groups`、`title`，Phase 0 落盘前 Fail-Fast 校验并 0-Token 物化 `01-plan-handoff.md` 跳过规划（无需先调 `init_workflow` + `save_plan_handoff`） |
+| | `skip_plan` | `False` | 已有计划文件时跳过 Phase 1 |
 | | `skip_impl` | `False` | 已有代码改动时跳过 Phase 1 与首轮 Work Agent，直达本地门禁 + 双轴评审 |
 | **本地门禁与评审** | `run_local_gate` | `True` | 开启 Phase 3.5 确定性本地门禁 |
 | | `local_gate_timeout_seconds` | `90` | 单条门禁命令超时秒数（含实时进度日志、防死锁与命令自愈） |

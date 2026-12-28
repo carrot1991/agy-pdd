@@ -10685,6 +10685,253 @@ def run_workflow_p0_workspace_cwd_and_env_blocker_tests() -> None:
         assert any("review_mode=single-session-lean-defect" in l for l in logs_lean), logs_lean
 
 
+def run_workflow_batch_triage_dirty_filter_and_b2_oneshot_tests() -> None:
+    """Scenario 34: High-Leverage #1 (pdd-lean-worker/Work Agent batch probes & full-trace triage)
+    + High-Leverage #2A (compact init_workflow MCP response), #2B (dirty-file filtering in status/diff_stat),
+    and #2C (B2 one-shot run_workflow plan_content materialization + zero-side-effect Fail-Fast)."""
+    wf_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = wf_path.read_text(encoding="utf-8")
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    mcp_spec = importlib.util.spec_from_file_location("handoff_mcp_server_s34", mcp_script)
+    assert mcp_spec and mcp_spec.loader
+    mcp_mod = importlib.util.module_from_spec(mcp_spec)
+    mcp_spec.loader.exec_module(mcp_mod)
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    ns: dict = {"WORKSPACES": [], "ARGS": {}, "phase": lambda *_a, **_kw: None, "log": lambda *_a, **_kw: None}
+    exec(compile(prefix_src, str(wf_path), "exec"), ns)
+    wf_capture = ns["_capture_task_diff_bundle"]
+
+    # 34a (AC-1): Agent prompts & workflow R1 instructions carry batching + full-trace triage discipline
+    lean_worker_path = PLUGIN_ROOT / "agents" / "pdd-lean-worker.md"
+    lean_worker_md = lean_worker_path.read_text(encoding="utf-8")
+    code_impl_md = (PLUGIN_ROOT / "agents" / "code-implementer.md").read_text(encoding="utf-8")
+    assert lean_worker_path.stat().st_size < 2048, f"pdd-lean-worker.md should stay <2KB, got {lean_worker_path.stat().st_size}B"
+    assert "compound `run_command`" in lean_worker_md and "untrimmed trace" in lean_worker_md
+    assert "COMPLETE" in lean_worker_md and "read-only callee" in lean_worker_md and "matches exactly once" in lean_worker_md
+    assert "批量探测与排障收敛" in code_impl_md and "-DtrimStackTrace=false" in code_impl_md
+    assert "排障收敛" in wf_src and "-DtrimStackTrace=false" in wf_src
+
+    # 34b (AC-2): init_workflow compact MCP response on large & small dirty repos while state.json keeps full hashes
+    with tempfile.TemporaryDirectory() as tmp_large:
+        ws = Path(tmp_large).resolve()
+        _init_temp_git_repo(ws)
+        for i in range(25):
+            (ws / f"dirty_{i:02d}.txt").write_text(f"preexisting {i}\n", encoding="utf-8")
+        init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "large dirty baseline test"})
+        gb = init_res["git_baseline"]
+        assert "initial_dirty_hashes" not in gb, "MCP init_workflow response must strip initial_dirty_hashes"
+        assert gb["initial_dirty_count"] == 26, gb
+        assert gb["initial_dirty_hashes_count"] == 26, gb
+        assert len(gb["initial_dirty_files"]) == 20, len(gb["initial_dirty_files"])
+        assert gb.get("initial_dirty_truncated") is True and gb.get("initial_dirty_omitted_count") == 6, gb
+        assert "git_baseline" not in init_res["state"], "MCP init_workflow must not duplicate git_baseline inside state"
+        assert "models" in init_res["state"] and "context_policy" in init_res["state"]
+        # Disk state.json preserves full baseline & hashes
+        disk_st = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))
+        assert len(disk_st["git_baseline"]["initial_dirty_files"]) == 26
+        assert len(disk_st["git_baseline"]["initial_dirty_hashes"]) == 26
+
+    with tempfile.TemporaryDirectory() as tmp_small:
+        ws = Path(tmp_small).resolve()
+        _init_temp_git_repo(ws)
+        for nm in ("small_a.txt", "small_b.txt", "small_c.txt"):
+            (ws / nm).write_text("dirty\n", encoding="utf-8")
+        init_small = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "small dirty baseline test"})
+        gb_s = init_small["git_baseline"]
+        assert gb_s["initial_dirty_count"] == 4
+        assert sorted(gb_s["initial_dirty_files"]) == ["pre_dirty.txt", "small_a.txt", "small_b.txt", "small_c.txt"]
+        assert "initial_dirty_truncated" not in gb_s and "initial_dirty_hashes" not in gb_s
+
+    # 34c (AC-3): _capture_task_diff_bundle & capture_git_summary filter untouched dirty files from status & diff_stat
+    with tempfile.TemporaryDirectory() as tmp_dirty:
+        ws = Path(tmp_dirty).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def calc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+        (ws / "staged_task.py").write_text("VAL = 1\n", encoding="utf-8")
+        (ws / "dirty_mod.py").write_text("D = 1\n", encoding="utf-8")
+        (ws / "dirty_staged.py").write_text("S = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "seed"], cwd=str(ws), check=True, capture_output=True)
+
+        # Create 3 pre-existing dirty files across modified / staged / untracked
+        (ws / "dirty_mod.py").write_text("D = 2\n", encoding="utf-8")
+        (ws / "dirty_staged.py").write_text("S = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "dirty_staged.py"], cwd=str(ws), check=True, capture_output=True)
+        (ws / "dirty_untracked.txt").write_text("noise\n", encoding="utf-8")
+
+        bl = mcp_mod.capture_git_baseline(ws)
+        # Before any task edit -> status, diff_stat, staged_diff_stat must all be empty!
+        b0 = wf_capture(ws, bl["initial_dirty_files"], git_baseline=bl)
+        m0 = mcp_mod.capture_git_summary(ws, bl["initial_dirty_files"], git_baseline=bl)
+        for tag, res in (("wf", b0), ("mcp", m0)):
+            assert res["status"] == "", (tag, res["status"])
+            assert res["diff_stat"] == "", (tag, res["diff_stat"])
+            assert res["staged_diff_stat"] == "", (tag, res["staged_diff_stat"])
+            assert res["isolated_dirty_count"] == 3, (tag, res["isolated_dirty_count"])
+
+        # Task modifies app.py (unstaged), stages staged_task.py, and adds untracked new_task.py
+        (ws / "app.py").write_text("def calc(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+        (ws / "staged_task.py").write_text("VAL = 2\n", encoding="utf-8")
+        subprocess.run(["git", "add", "staged_task.py"], cwd=str(ws), check=True, capture_output=True)
+        (ws / "new_task.py").write_text("OK = True\n", encoding="utf-8")
+
+        b1 = wf_capture(ws, bl["initial_dirty_files"], git_baseline=bl)
+        m1 = mcp_mod.capture_git_summary(ws, bl["initial_dirty_files"], git_baseline=bl)
+        for tag, res in (("wf", b1), ("mcp", m1)):
+            assert "app.py" in res["status"] and "staged_task.py" in res["status"] and "new_task.py" in res["status"], (tag, res["status"])
+            assert "# (+3 pre-existing dirty file(s) isolated by git_baseline)" in res["status"], (tag, res["status"])
+            assert res["isolated_dirty_count"] == 3, (tag, res["isolated_dirty_count"])
+            for noise in ("dirty_mod.py", "dirty_staged.py", "dirty_untracked.txt"):
+                assert noise not in res["status"], (tag, noise, res["status"])
+                assert noise not in res["diff_stat"], (tag, noise, res["diff_stat"])
+                assert noise not in res["staged_diff_stat"], (tag, noise, res["staged_diff_stat"])
+            assert "app.py" in res["diff_stat"] and "staged_task.py" in res["staged_diff_stat"], (tag, res)
+
+        # Touch dirty_mod.py again -> overlap detection includes it and isolated count drops 3 -> 2
+        (ws / "dirty_mod.py").write_text("D = 3\n", encoding="utf-8")
+        b2 = wf_capture(ws, bl["initial_dirty_files"], git_baseline=bl)
+        m2 = mcp_mod.capture_git_summary(ws, bl["initial_dirty_files"], git_baseline=bl)
+        for tag, res in (("wf", b2), ("mcp", m2)):
+            assert "dirty_mod.py" in res["overlap_included_files"], (tag, res)
+            assert "dirty_mod.py" in res["status"] and "dirty_mod.py" in res["diff_stat"], (tag, res)
+            assert res["isolated_dirty_count"] == 2, (tag, res["isolated_dirty_count"])
+            assert "dirty_staged.py" not in res["status"] and "dirty_untracked.txt" not in res["status"]
+
+    # 34d (AC-4): B2 one-shot run_workflow(plan_content=...) with pre-existing .active-workflow.json & dirty files
+    with tempfile.TemporaryDirectory() as tmp_b2:
+        ws = Path(tmp_b2).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def calc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+        (ws / "unrelated_mod.py").write_text("U = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init b2"], cwd=str(ws), check=True, capture_output=True)
+
+        # Pre-existing dirty files (3) + pre-existing unfinished active workflow sentinel
+        (ws / "unrelated_mod.py").write_text("U = 2\n", encoding="utf-8")
+        (ws / "unrelated_untracked_1.txt").write_text("n1\n", encoding="utf-8")
+        (ws / "unrelated_untracked_2.txt").write_text("n2\n", encoding="utf-8")
+        old_tid = "old-active-sentinel"
+        old_dir = ws / ".handoff" / old_tid
+        old_dir.mkdir(parents=True, exist_ok=True)
+        (old_dir / "state.json").write_text(json.dumps({"task_id": old_tid, "status": "READY_FOR_IMPL"}), encoding="utf-8")
+        (old_dir / "01-plan-handoff.md").write_text("# Old Plan\n- AC-1: old\n", encoding="utf-8")
+        (ws / ".handoff" / ".active-workflow.json").write_text(
+            json.dumps({"task_id": old_tid, "state_path": str(old_dir / "state.json")}), encoding="utf-8"
+        )
+
+        seen_roles: list[str] = []
+        work_prompts: list[str] = []
+        rev_prompts: list[str] = []
+
+        class B2OneShotAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+                self.type_name = type_name
+                self.conversation_id = f"s34-b2-{len(seen_roles)}"
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    seen_roles.append(f"{self.role}@{self.type_name}")
+                    if "Work Agent" in self.role:
+                        work_prompts.append(prompt)
+                        (ws / "app.py").write_text("def calc(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+                        (ws / "test_app.py").write_text("from app import calc\nassert calc(3) == 6\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "implemented calc * 2"}
+                    rev_prompts.append(prompt)
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "summary": "AC-1 ok"},
+                    }
+
+                return _turn()
+
+        _, logs_b2 = _exec_workflow(
+            {
+                "requirement": "Fix calc to double input",
+                "plan_content": "# Fix Calc Double\n\n## 验收标准\n- AC-1: calc(x) returns x * 2 and passes test_app.py\n",
+                "planned_files": ["app.py", "new:test_app.py"],
+                "fast_verify_commands": ["python3 test_app.py"],
+                "full_verify_commands": ["python3 test_app.py"],
+                "target_ranges": ["app.py:1-2"],
+                "tier": "M",
+                "profile": "balanced",
+                "use_slim_agents": True,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            B2OneShotAgent,
+        )
+        assert any("[Plan Materialized 0-Token]" in l for l in logs_b2), logs_b2
+        assert not any("Planner" in r for r in seen_roles), f"Planner must be skipped in B2 one-shot: {seen_roles}"
+        assert len(work_prompts) == 1 and "def calc(x: int)" in work_prompts[0], work_prompts[:1]
+        assert len(rev_prompts) == 1
+        assert "app.py" in rev_prompts[0] and "test_app.py" in rev_prompts[0]
+        assert "# (+3 pre-existing dirty file(s) isolated by git_baseline)" in rev_prompts[0], rev_prompts[0][:1200]
+        for noise in ("unrelated_mod.py", "unrelated_untracked_1.txt", "unrelated_untracked_2.txt"):
+            assert noise not in rev_prompts[0], f"Pre-existing dirty file leaked into Reviewer prompt: {noise}"
+
+        ptr_after = json.loads((ws / ".handoff" / ".active-workflow.json").read_text(encoding="utf-8"))
+        new_tid = ptr_after["task_id"]
+        assert new_tid and new_tid != old_tid, f"B2 one-shot must create a new task_id instead of hijacking {old_tid}"
+        assert (ws / ".handoff" / new_tid / "01-plan-handoff.md").exists()
+        st_new = json.loads((ws / ".handoff" / new_tid / "state.json").read_text(encoding="utf-8"))
+        assert st_new["status"] == "APPROVED" and st_new["title"] == "Fix Calc Double", st_new
+
+    # 34e (AC-5): B2 one-shot Fail-Fast contract & mutual-exclusion validation with ZERO disk side effects
+    with tempfile.TemporaryDirectory() as tmp_ff:
+        ws = Path(tmp_ff).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init ff"], cwd=str(ws), check=True, capture_output=True)
+
+        sentinel_tid = "sentinel-keep-me"
+        sentinel_dir = ws / ".handoff" / sentinel_tid
+        sentinel_dir.mkdir(parents=True, exist_ok=True)
+        sentinel_ptr_text = json.dumps({"task_id": sentinel_tid, "state_path": str(sentinel_dir / "state.json")})
+        (ws / ".handoff" / ".active-workflow.json").write_text(sentinel_ptr_text, encoding="utf-8")
+
+        class NeverCalledAgent:
+            def __init__(self, *a, **kw):
+                raise AssertionError("Agent must NEVER be spawned when Phase 0 B2 Fail-Fast fails")
+
+        bad_cases = [
+            ("missing_ac", {"plan_content": "# Plan without AC\n- do work\n", "planned_files": ["app.py"]}),
+            ("missing_file", {"plan_content": "# Plan\n- AC-1: ok\n", "planned_files": ["does_not_exist.py"]}),
+            ("invalid_unittest_k", {"plan_content": "# Plan\n- AC-1: ok\n", "planned_files": ["app.py"], "fast_verify_commands": ["python3 -m unittest -k 'not slow'"]}),
+            ("mutex_p2", {"plan_content": "# Plan\n- AC-1: ok\n", "p2_fix_all": True}),
+            ("mutex_plan_path", {"plan_content": "# Plan\n- AC-1: ok\n", "plan_path": "some_plan.md"}),
+        ]
+        for label, bad_args in bad_cases:
+            raised = False
+            try:
+                _exec_workflow(bad_args, ws, NeverCalledAgent)
+            except ValueError:
+                raised = True
+            assert raised, f"Expected ValueError for bad B2 case {label}"
+        handoff_entries = sorted(p.name for p in (ws / ".handoff").iterdir())
+        assert handoff_entries == [".active-workflow.json", sentinel_tid], f"Fail-Fast left orphan artifacts: {handoff_entries}"
+        assert (ws / ".handoff" / ".active-workflow.json").read_text(encoding="utf-8") == sentinel_ptr_text
+
+    # 34f (AC-6): Entry skills & protocol docs parity + SKILL.md < 24KB strict budget
+    main_skill = PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md"
+    assert main_skill.stat().st_size < 24 * 1024, f"SKILL.md exceeded 24KB: {main_skill.stat().st_size}B"
+    for rel_skill in (
+        "skills/agy-pdd/SKILL.md",
+        "skills/agy-pdd-lean/SKILL.md",
+        "skills/agy-pdd-economy/SKILL.md",
+        "skills/agy-pdd-quality/SKILL.md",
+    ):
+        stxt = (PLUGIN_ROOT / rel_skill).read_text(encoding="utf-8")
+        assert "plan_content" in stxt, rel_skill
+    proto_txt = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
+    cfg_txt = (PLUGIN_ROOT / "docs" / "configuration.md").read_text(encoding="utf-8")
+    assert "plan_content" in proto_txt and "isolated_dirty_count" in proto_txt
+    assert "plan_content" in cfg_txt
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -10789,6 +11036,9 @@ def main() -> None:
 
     run_workflow_p0_workspace_cwd_and_env_blocker_tests()
     print("33. Workflow E2E (P0-1 workspace_root Cwd/explicit priority & cross-workspace guard; P0-2 env_blocker Surgeon audit, cross-round fingerprint memory, anti-gaming, regression catch & lean review guard): PASS")
+
+    run_workflow_batch_triage_dirty_filter_and_b2_oneshot_tests()
+    print("34. Workflow E2E (#1 worker batch/full-trace triage; #2A compact init_workflow; #2B dirty-file status/diff_stat filter; #2C B2 one-shot plan_content & zero-side-effect Fail-Fast): PASS")
 
 
 if __name__ == "__main__":

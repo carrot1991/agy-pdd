@@ -3012,14 +3012,12 @@ def _capture_task_diff_bundle(
     )
     rc_s, porcelain = _run_git(ws, ["status", "--porcelain", "-uall"])
     rc_b, branch = _run_git(ws, ["rev-parse", "--abbrev-ref", "HEAD"])
-    status_lines = [
+    raw_status_lines = [
         line for line in porcelain.splitlines()
         if _extract_porcelain_entry_paths(line)
     ] if rc_s == 0 else []
     all_paths = _parse_porcelain_paths(porcelain) if rc_s == 0 else []
 
-    rc_us, unstaged_stat = _run_git(ws, ["diff", "--stat", "--", ".", ":(exclude).handoff"])
-    rc_cs, staged_stat = _run_git(ws, ["diff", "--cached", "--stat", "--", ".", ":(exclude).handoff"])
     rc_ut, untracked_raw = _run_git(ws, ["ls-files", "--others", "--exclude-standard"])
     all_untracked = [
         f for f in untracked_raw.splitlines()
@@ -3044,6 +3042,29 @@ def _capture_task_diff_bundle(
         f for f in all_untracked
         if not _is_initial_dirty(f, initial_list) or _normalize_rel_path(f) in overlap_set
     ]
+
+    task_path_set = {
+        _normalize_rel_path(p) for p in [*task_paths, *untracked] if _normalize_rel_path(p)
+    }
+    task_status_lines = [
+        line for line in raw_status_lines
+        if any(_normalize_rel_path(p) in task_path_set for p in _extract_porcelain_entry_paths(line))
+    ]
+    isolated_dirty_count = max(0, len(raw_status_lines) - len(task_status_lines))
+    if task_status_lines and isolated_dirty_count > 0:
+        filtered_status_text = (
+            "\n".join(task_status_lines)
+            + f"\n# (+{isolated_dirty_count} pre-existing dirty file(s) isolated by git_baseline)"
+        )
+    else:
+        filtered_status_text = "\n".join(task_status_lines)
+
+    if task_paths:
+        rc_us, unstaged_stat = _run_git(ws, ["diff", "--stat", "--", *task_paths])
+        rc_cs, staged_stat = _run_git(ws, ["diff", "--cached", "--stat", "--", *task_paths])
+    else:
+        rc_us, unstaged_stat = 0, ""
+        rc_cs, staged_stat = 0, ""
 
     patch_parts: list[str] = []
     file_patches: list[dict] = []
@@ -3111,11 +3132,12 @@ def _capture_task_diff_bundle(
     full_patch = "\n\n".join(patch_parts)
     return {
         "branch": branch.strip() if rc_b == 0 else "",
-        "status": "\n".join(status_lines),
+        "status": filtered_status_text,
         "diff_stat": unstaged_stat.strip() if rc_us == 0 else "",
         "staged_diff_stat": staged_stat.strip() if rc_cs == 0 else "",
         "untracked_files": untracked,
         "changed_files": task_paths,
+        "isolated_dirty_count": isolated_dirty_count,
         "full_patch": full_patch,
         "patch_bytes": len(full_patch.encode("utf-8")),
         "file_patches": file_patches,
@@ -5140,6 +5162,85 @@ def _validate_plan_contract(ws: Path, plan_md: str, planned_files: list[str], fa
     }
 
 
+def _coerce_str_list(raw) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        s = raw.strip()
+        return [s] if s else []
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if x is not None and str(x).strip()]
+    return []
+
+
+def _extract_markdown_title(plan_md: str, max_chars: int = 80) -> str:
+    """Extract first Markdown heading (or first non-empty line) as a clean fallback title."""
+    first_non_empty = ""
+    for line in (plan_md or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if not first_non_empty:
+            first_non_empty = s
+        if s.startswith("#"):
+            cleaned = re.sub(r"^#+\s*", "", s).strip()
+            if cleaned:
+                return cleaned[:max_chars]
+    return first_non_empty[:max_chars]
+
+
+def _prepare_inline_b2_plan_contract(
+    ws: Path,
+    plan_content: str,
+    wf_args: dict,
+    standards_excerpt: str = "",
+) -> dict:
+    """Validate inline B2 plan_content + args in Phase 0 before writing any .handoff files."""
+    raw_planned = _coerce_str_list(wf_args.get("planned_files"))
+    raw_verify_fallback = _coerce_str_list(wf_args.get("verify_commands"))
+    raw_fast = _coerce_str_list(wf_args.get("fast_verify_commands")) or list(raw_verify_fallback)
+    raw_full = _coerce_str_list(wf_args.get("full_verify_commands")) or list(raw_verify_fallback) or list(raw_fast)
+    raw_target_ranges = _coerce_str_list(wf_args.get("target_ranges"))
+    raw_callee_ranges = _coerce_str_list(wf_args.get("callee_ranges"))
+    raw_parallel_groups = (
+        list(wf_args.get("parallel_groups") or [])
+        if isinstance(wf_args.get("parallel_groups"), list)
+        else []
+    )
+    contract = _validate_plan_contract(
+        ws,
+        plan_content,
+        raw_planned,
+        raw_fast,
+        raw_full,
+        raw_parallel_groups,
+        target_ranges=raw_target_ranges,
+        callee_ranges=raw_callee_ranges,
+    )
+    if not contract["ac_ids"]:
+        raise ValueError(
+            "Inline B2 plan_content must include numbered acceptance criteria (AC-1, AC-2...) "
+            "to pass deterministic contract validation."
+        )
+    if contract["missing_existing_files"]:
+        raise ValueError(
+            "Inline B2 planned_files contains missing existing file(s) "
+            f"(prefix newly created files with 'new:'): {', '.join(contract['missing_existing_files'])}"
+        )
+    if raw_fast and not contract["fast_verify_commands"]:
+        reason = "; ".join(contract["warnings"]) or "placeholder or invalid verify command"
+        raise ValueError(f"Inline B2 fast_verify_commands rejected by contract validation: {reason}")
+    if raw_full and not contract["full_verify_commands"]:
+        reason = "; ".join(contract["warnings"]) or "placeholder or invalid verify command"
+        raise ValueError(f"Inline B2 full_verify_commands rejected by contract validation: {reason}")
+    if not raw_fast and not raw_full:
+        disc_fast, disc_full = _discover_verify_commands(ws, standards_excerpt)
+        if disc_fast or disc_full:
+            contract["fast_verify_commands"] = disc_fast
+            contract["full_verify_commands"] = disc_full or disc_fast
+    return contract
+
+
 def _persist_state(ws: Path, tid: str, state: dict) -> Path:
     tdir = ws / ".handoff" / tid
     tdir.mkdir(parents=True, exist_ok=True)
@@ -6475,6 +6576,9 @@ class ManagedSession:
 requirement = str(args.get("requirement") or "").strip()
 task_id = str(args.get("task_id") or "").strip()
 plan_path = str(args.get("plan_handoff_path") or args.get("plan_path") or "").strip()
+plan_content = str(args.get("plan_content") or args.get("plan_markdown") or "").strip()
+has_inline_b2_plan = bool(plan_content)
+explicit_title = str(args.get("title") or "").strip()
 skip_impl = bool(args.get("skip_impl", False))
 raw_p2_fix_items = args.get("p2_fix_items")
 if isinstance(raw_p2_fix_items, (str, int)) and not isinstance(raw_p2_fix_items, bool):
@@ -6495,8 +6599,12 @@ if closeout_only and p2_fix_mode:
     raise ValueError("Cannot combine closeout_only=True with p2_fix_all/p2_fix_items.")
 if p2_fix_mode and skip_impl:
     raise ValueError("Cannot combine skip_impl=True with p2_fix_all/p2_fix_items.")
+if has_inline_b2_plan and (closeout_only or p2_fix_mode or skip_impl):
+    raise ValueError("Cannot combine plan_content with skip_impl/p2_fix/closeout_only.")
+if has_inline_b2_plan and plan_path:
+    raise ValueError("Cannot combine plan_content with plan_handoff_path/plan_path.")
 
-skip_plan = bool(args.get("skip_plan", False)) or skip_impl or p2_fix_mode or closeout_only
+skip_plan = bool(args.get("skip_plan", False)) or skip_impl or p2_fix_mode or closeout_only or has_inline_b2_plan
 explicit_max_rounds = args.get("max_rounds") is not None
 max_rounds = int(args.get("max_rounds", 3))
 max_gate_retries = int(args.get("max_gate_retries", 2))
@@ -6558,8 +6666,8 @@ workspace_root, workspace_root_source, primary_workspace = _resolve_workspace_ro
 is_external_workspace = bool(primary_workspace is not None and workspace_root != primary_workspace)
 enable_local_gate_env_blocker_memory = bool(args.get("enable_local_gate_env_blocker_memory", True))
 
-# Resolve existing active workflow when skipping plan OR when invoked bare (no requirement / task_id / plan_path)
-if not task_id and (skip_plan or plan_path or not requirement):
+# Resolve existing active workflow when skipping plan OR when invoked bare (no requirement / task_id / plan_path / plan_content)
+if not task_id and (not has_inline_b2_plan) and (skip_plan or plan_path or not requirement):
     active_ptr = workspace_root / ".handoff" / ".active-workflow.json"
     if active_ptr.exists():
         ptr_data = json.loads(active_ptr.read_text(encoding="utf-8"))
@@ -6575,7 +6683,7 @@ if not task_id and (skip_plan or plan_path or not requirement):
                 plan_path = str(cand_plan_path.relative_to(workspace_root))
                 skip_plan = True
 
-if task_id and not plan_path:
+if task_id and not plan_path and not has_inline_b2_plan:
     candidate = workspace_root / ".handoff" / task_id / "01-plan-handoff.md"
     if candidate.exists():
         plan_path = str(candidate.relative_to(workspace_root))
@@ -6588,11 +6696,11 @@ elif plan_path:
         raise FileNotFoundError(f"Plan handoff file not found: {resolved_plan}")
     skip_plan = True
 
-if skip_plan:
+if skip_plan and not has_inline_b2_plan:
     if not task_id:
         raise ValueError(
             "skip_plan=True (or p2_fix/closeout_only) requires an initialized workflow task_id "
-            "(call init_workflow + save_plan_handoff first, or pass args['task_id'] for an existing .handoff/<task-id>/)."
+            "(call init_workflow + save_plan_handoff first, or pass args['plan_content'] / args['task_id'])."
         )
     state_file = workspace_root / ".handoff" / task_id / "state.json"
     if not state_file.exists():
@@ -6602,20 +6710,35 @@ if skip_plan:
             f"skip_plan=True requires an existing plan file for task_id={task_id!r} "
             "(expected .handoff/<task-id>/01-plan-handoff.md or args['plan_handoff_path'])."
         )
-elif not requirement:
+elif not requirement and not has_inline_b2_plan:
     raise ValueError(
         "Missing required workflow argument: provide args['requirement'] to run planning, "
-        "or pass an existing args['task_id'] / args['plan_handoff_path'] with skip_plan=True."
+        "args['plan_content'] for one-shot B2 execution, or an existing args['task_id'] / args['plan_handoff_path'] with skip_plan=True."
     )
 
 phase("0. Pre-Flight Context, Tier & Baseline Discovery (0 Token)")
+inline_b2_title = (
+    explicit_title or _extract_markdown_title(plan_content) or requirement[:60]
+    if has_inline_b2_plan
+    else (explicit_title or requirement[:60])
+)
+if has_inline_b2_plan and not requirement:
+    requirement = inline_b2_title or task_id
+standards_files, standards_excerpt = _collect_standards_excerpt(workspace_root, max_total_chars=standards_max_chars)
+inline_b2_contract: dict | None = None
+if has_inline_b2_plan:
+    inline_b2_contract = _prepare_inline_b2_plan_contract(
+        workspace_root,
+        plan_content,
+        args,
+        standards_excerpt=standards_excerpt,
+    )
 if not task_id:
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
-    task_id = f"{stamp}-{_slugify(requirement[:60])}"
+    task_id = f"{stamp}-{_slugify((inline_b2_title or requirement)[:60])}"
 
 task_dir = workspace_root / ".handoff" / task_id
 state_path = task_dir / "state.json"
-standards_files, standards_excerpt = _collect_standards_excerpt(workspace_root, max_total_chars=standards_max_chars)
 _, work_standards_excerpt = _collect_standards_excerpt(workspace_root, max_total_chars=work_standards_max_chars)
 _, compact_standards_excerpt = _collect_standards_excerpt(workspace_root, max_total_chars=recheck_standards_max_chars)
 repo_layout = _collect_repo_layout(workspace_root)
@@ -6676,7 +6799,7 @@ else:
     git_baseline = _capture_git_baseline(workspace_root)
     state = {
         "task_id": task_id,
-        "title": requirement[:60],
+        "title": inline_b2_title or requirement[:60],
         "requirement": requirement,
         "workspace_path": str(workspace_root),
         "status": "PLANNING",
@@ -7666,6 +7789,27 @@ try:
         full_verify_cmds = plan_contract.get("full_verify_commands") or plan_contract.get("verify_commands") or fast_verify_cmds
         parallel_groups = plan_contract.get("parallel_groups") or []
         log(f"[Closeout Only] task_id={task_id} status={state.get('status')} -> jumping directly to Phase 6 Closeout")
+    elif has_inline_b2_plan:
+        phase("1. Materialize Inline B2 Plan Handoff (0-Token, Planner Skipped)")
+        plan_markdown = plan_content
+        plan_file = task_dir / "01-plan-handoff.md"
+        plan_file.parent.mkdir(parents=True, exist_ok=True)
+        plan_file.write_text(plan_markdown + "\n", encoding="utf-8")
+        plan_path = str(plan_file.relative_to(workspace_root))
+        plan_contract = inline_b2_contract or {}
+        if explicit_title or (inline_b2_title and not state.get("title")):
+            state["title"] = explicit_title or inline_b2_title
+        state["plan_contract"] = plan_contract
+        state["status"] = "READY_FOR_IMPL"
+        state["artifacts"]["plan_handoff"] = plan_path
+        _persist_state(workspace_root, task_id, state)
+        warn_suffix = f" warnings={len(plan_contract['warnings'])}" if plan_contract.get("warnings") else ""
+        log(
+            f"[Plan Materialized 0-Token] task_id={task_id} -> {plan_path} "
+            f"(B2 one-shot, ac={len(plan_contract.get('ac_ids') or [])}, "
+            f"planned={len(plan_contract.get('planned_files') or [])}, "
+            f"ranges={len(plan_contract.get('target_ranges') or [])}{warn_suffix})"
+        )
     elif skip_plan:
         phase("1. Reuse Existing Plan Handoff (Planner Skipped)")
         resolved_plan_file = Path(plan_path) if Path(plan_path).is_absolute() else (workspace_root / plan_path)
@@ -8333,7 +8477,7 @@ try:
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：{inline_plan_guidance}
 1. 严格按上述规划、原始用户需求与仓库规范实施代码改动并补充/更新必要测试（若「原始用户需求」中显式给出了公开函数签名、参数名含关键字/位置参数形式、返回类型或常量名，必须逐字严格对齐，严禁以规划摘要中的缩写替代），探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读）{r1_preinject_guard}，**调用 `edit_file` 时 `Target` 必须包含足够唯一的周边上下文（如所属类/函数签名）确保仅命中 1 处，禁止用高频短行做 `Target`**，**禁止随意扩大改动范围**。
 2. {verify_instruction_r1}（若实测发现规划的 `full_verify_commands` 自身存在语法或环境缺陷，可在返回 JSON 的可选字段 `updated_full_verify_commands` 中回传已实测通过的替代命令列表，引擎将在 Phase 3.5 前核验黑名单与语法后采纳；**严禁回传已知失败命令**。若确系与本次改动无关的宿主机环境/只读挂载/外部服务阻塞且严禁弱化安全断言，如实设 `tests_passed=false` 并在可选字段 `env_blockers` 中说明，由独立 Surgeon 核验。）
-3. 保持上下文紧凑：测试通过时只保留最后 20 行摘要，失败时保留完整报错栈；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
+3. 保持上下文紧凑与排障收敛：多点只读探查优先同轮并行 `read_file` 或合并单条组合 shell 命令（禁逐轮单条 `grep`/`javap`）；新写单测前先一次性查清同模块 Fixture 与依赖签名；测试通过时只保留最后 20 行摘要，失败时先一次性读全未截断报错栈（如 Surefire XML / `-DtrimStackTrace=false`）收齐根因再批量修复重跑（严禁仅为看栈重复跑构建）；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（{'`round=1`、`tests_passed`、`summary` ≤120 字，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else '`round=1`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。{work_contract_self_check}"""
 
             impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, active_impl_schema, "Implement R1")

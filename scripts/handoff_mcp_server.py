@@ -849,6 +849,30 @@ def capture_git_baseline(workspace: Path) -> dict[str, Any]:
     }
 
 
+def _compact_git_baseline_for_response(
+    git_baseline: dict[str, Any] | None,
+    max_dirty_preview: int = 20,
+) -> dict[str, Any]:
+    """Build a compact git_baseline view for MCP responses while full hashes remain in state.json."""
+    bl = git_baseline if isinstance(git_baseline, dict) else {}
+    dirty_files = list(bl.get("initial_dirty_files") or [])
+    dirty_hashes = bl.get("initial_dirty_hashes") if isinstance(bl.get("initial_dirty_hashes"), dict) else {}
+    limit = max(0, int(max_dirty_preview))
+    truncated = len(dirty_files) > limit
+    compact: dict[str, Any] = {
+        "is_git_repo": bool(bl.get("is_git_repo", False)),
+        "base_head": str(bl.get("base_head") or ""),
+        "branch": str(bl.get("branch") or ""),
+        "initial_dirty_count": len(dirty_files),
+        "initial_dirty_files": dirty_files[:limit] if truncated else dirty_files,
+        "initial_dirty_hashes_count": len(dirty_hashes),
+    }
+    if truncated:
+        compact["initial_dirty_truncated"] = True
+        compact["initial_dirty_omitted_count"] = len(dirty_files) - limit
+    return compact
+
+
 def capture_git_summary(
     workspace: Path,
     initial_dirty_files: list[str] | None = None,
@@ -862,6 +886,7 @@ def capture_git_summary(
         "staged_diff_stat": "",
         "untracked_files": [],
         "changed_files": [],
+        "isolated_dirty_count": 0,
         "head_drifted": False,
         "overlap_included_files": [],
         "overlap_reasons": {},
@@ -879,22 +904,14 @@ def capture_git_summary(
         else ((git_baseline or {}).get("initial_dirty_files") or [])
     )
     all_paths: list[str] = []
+    raw_status_lines: list[str] = []
     rc_s, porcelain = _run_git(workspace, ["status", "--porcelain", "-uall"])
     if rc_s == 0 and porcelain:
-        filtered_lines = [
+        raw_status_lines = [
             line for line in porcelain.splitlines()
             if _extract_porcelain_entry_paths(line)
         ]
-        result["status"] = "\n".join(filtered_lines)
         all_paths = _parse_porcelain_paths(porcelain)
-
-    rc_u, diff_stat = _run_git(workspace, ["diff", "--stat", "--", ".", ":(exclude).handoff"])
-    if rc_u == 0:
-        result["diff_stat"] = diff_stat
-
-    rc_c, staged_stat = _run_git(workspace, ["diff", "--cached", "--stat", "--", ".", ":(exclude).handoff"])
-    if rc_c == 0:
-        result["staged_diff_stat"] = staged_stat
 
     all_untracked: list[str] = []
     rc_ut, untracked = _run_git(workspace, ["ls-files", "--others", "--exclude-standard"])
@@ -917,14 +934,41 @@ def capture_git_summary(
     result["overlap_included_files"] = overlap_included
     result["overlap_reasons"] = dict(overlap_info["overlap_reasons"])
 
-    result["changed_files"] = [
+    task_paths = [
         p for p in all_paths
         if not _is_initial_dirty(p, initial_list) or _normalize_rel_path(p) in overlap_set
     ]
-    result["untracked_files"] = [
+    task_untracked = [
         f for f in all_untracked
         if not _is_initial_dirty(f, initial_list) or _normalize_rel_path(f) in overlap_set
     ]
+    result["changed_files"] = task_paths
+    result["untracked_files"] = task_untracked
+
+    task_path_set = {
+        _normalize_rel_path(p) for p in [*task_paths, *task_untracked] if _normalize_rel_path(p)
+    }
+    task_status_lines = [
+        line for line in raw_status_lines
+        if any(_normalize_rel_path(p) in task_path_set for p in _extract_porcelain_entry_paths(line))
+    ]
+    isolated_dirty_count = max(0, len(raw_status_lines) - len(task_status_lines))
+    result["isolated_dirty_count"] = isolated_dirty_count
+    if task_status_lines and isolated_dirty_count > 0:
+        result["status"] = (
+            "\n".join(task_status_lines)
+            + f"\n# (+{isolated_dirty_count} pre-existing dirty file(s) isolated by git_baseline)"
+        )
+    else:
+        result["status"] = "\n".join(task_status_lines)
+
+    if task_paths:
+        rc_u, diff_stat = _run_git(workspace, ["diff", "--stat", "--", *task_paths])
+        if rc_u == 0:
+            result["diff_stat"] = diff_stat
+        rc_c, staged_stat = _run_git(workspace, ["diff", "--cached", "--stat", "--", *task_paths])
+        if rc_c == 0:
+            result["staged_diff_stat"] = staged_stat
 
     return result
 
@@ -1495,6 +1539,9 @@ def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
         },
     )
 
+    compact_baseline = _compact_git_baseline_for_response(git_baseline)
+    compact_state = {k: v for k, v in state.items() if k != "git_baseline"}
+
     return {
         "ok": True,
         "task_id": tid,
@@ -1504,8 +1551,8 @@ def tool_init_workflow(args: dict[str, Any]) -> dict[str, Any]:
         "state_path": str(tdir / "state.json"),
         "agy_cli_available": bool(shutil.which("agy")),
         "standards_files": standards_files,
-        "git_baseline": git_baseline,
-        "state": state,
+        "git_baseline": compact_baseline,
+        "state": compact_state,
     }
 
 

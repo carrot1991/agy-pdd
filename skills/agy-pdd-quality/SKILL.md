@@ -12,8 +12,8 @@ description: >-
 
 ## 档位锁定契约（必须遵守）
 
-- **固定传参**：无论从头规划、已有计划落盘（`init_workflow` + `save_plan_handoff`），还是续跑已有活跃任务，调用 `init_workflow` 与 `run_workflow` 时**必须显式传入 `"profile": "quality"`**（不得回退为 `"balanced"`；除非用户在本次输入中又明确覆盖了其他 `profile=...`）。
-- **严禁绕过闭环直改代码**：触发本指令即要求走完整闭环，**严禁**主会话直接用 `write_file`/`edit_file`/`apply_edits` 替代 `run_workflow` 实施；遇「先评审/评估，没问题就实施验证」类复合指令，评估通过后必须按下方 B2 落盘 `01-plan-handoff.md` 再调 `run_workflow(skip_plan=True)`，或直接调 `run_workflow` 从头启动。
+- **固定传参**：无论从头规划、B2 一键直传 `plan_content`，还是续跑已有活跃任务，调用 `run_workflow`（或兼容通道的 `init_workflow`）时**必须显式传入 `"profile": "quality"`**（不得回退为 `"balanced"`；除非用户在本次输入中又明确覆盖了其他 `profile=...`）。
+- **严禁绕过闭环直改代码**：触发本指令即要求走完整闭环，**严禁**主会话直接用 `write_file`/`edit_file`/`apply_edits` 替代 `run_workflow` 实施；遇「先评审/评估，没问题就实施验证」类复合指令，评估通过后必须按下方 B2 直接传 `plan_content` 调 `run_workflow`，或直接调 `run_workflow` 从头启动。
 - **零额外回合直达**：常规通道 A 启动直接按本指引调用 `run_workflow`，**无需提前读取** `../agy-pdd/SKILL.md`；仅在需要查阅全量高级参数或通道 B/C 时才按需读取 [skills/agy-pdd/SKILL.md](../agy-pdd/SKILL.md)。
 
 ## 快速执行步骤
@@ -26,7 +26,7 @@ description: >-
   3. 两者均无时，再询问用户具体需求。
 - **带新需求文本**：
   - 外部文档/链接仅提取原始需求摘要，直接交给通道 A；
-  - 若**同时满足** B2 三条硬判定（① 主会话已读核心目标文件并定位根因与方案；② 预计改动文件 `≤ 10` 个；③ 无需全仓未知探索），走 B2：`init_workflow(workspace_path=<仓库根目录>, requirement=<摘要>, tier="auto", profile="quality", max_rounds=3)` → `save_plan_handoff(...)`（必含 `AC-1, AC-2...` 与真实可执行校验命令）→ 通道 A 传 `skip_plan=True`。
+  - 若**同时满足** B2 三条硬判定（① 主会话已读核心目标文件并定位根因与方案；② 预计改动文件 `≤ 10` 个；③ 无需全仓未知探索），走 B2 **一步直达**：直接调通道 A `run_workflow`，传 `plan_content`（必含 `AC-1, AC-2...`）、`planned_files`、`fast_verify_commands`/`full_verify_commands`（可选 `target_ranges`）与 `"profile": "quality"`，无需先调 `init_workflow` / `save_plan_handoff`。
   - 否则直接从头启动通道 A。
 
 ### 2. 启动通道 A（`run_workflow`）
@@ -35,6 +35,8 @@ description: >-
 
 - **从头规划**：
   `Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "quality", "max_rounds": 3, "use_slim_agents": <True|False>}`
+- **B2 一键直达（已有对话计划）**：
+  `Args = {"requirement": "<摘要>", "plan_content": "<含 AC-1, AC-2...>", "planned_files": [...], "fast_verify_commands": [...], "profile": "quality", "max_rounds": 3, "use_slim_agents": <True|False>}`
 - **已有计划 / 活跃任务续跑**：
   `Args = {"task_id": "<task-id>", "skip_plan": True, "profile": "quality", "max_rounds": 3, "use_slim_agents": <True|False>}`
 - **已有代码直接送审**：

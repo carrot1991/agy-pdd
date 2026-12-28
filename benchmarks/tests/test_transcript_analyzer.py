@@ -664,7 +664,13 @@ class TranscriptAnalyzerTests(unittest.TestCase):
             brain_dir=self.brain, recent=1, pricing=self.pricing, now=now
         )
         self.assertEqual(report_recent.matched_count, 1)
-        self.assertTrue(report_recent.pdd_sessions[0].session_ref.startswith("sess-"))
+        recent_sessions = (
+            report_recent.pdd_sessions
+            if expect_perm_skip
+            else report_recent.non_pdd_sessions
+        )
+        self.assertEqual(len(recent_sessions), 1)
+        self.assertTrue(recent_sessions[0].session_ref.startswith("sess-"))
 
         self._assert_sanitized(
             report.to_dict(),

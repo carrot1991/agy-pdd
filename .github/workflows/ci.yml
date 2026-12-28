@@ -75,7 +75,8 @@ jobs:
       - name: Check version sync & Python syntax
         run: |
           python scripts/release.py check --skip-validate
-          python -m py_compile scripts/install.py scripts/release.py scripts/handoff_mcp_server.py scripts/handoff_stop_guard.py scripts/agy_pdd_workflow.py
+          python -m py_compile scripts/install.py scripts/release.py scripts/handoff_mcp_server.py scripts/handoff_stop_guard.py
+          python -c "import ast; from pathlib import Path; compile(Path('scripts/agy_pdd_workflow.py').read_text(encoding='utf-8'), 'scripts/agy_pdd_workflow.py', 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)"
 
       - name: Run benchmark harness unit tests
         run: python -m unittest discover -s benchmarks/tests -v

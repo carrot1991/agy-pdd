@@ -3,7 +3,7 @@
   "name": "agy-pdd",
   "displayName": "AGY PDD（反重力拼多多）",
   "version": "2.2.3",
-  "description": "反重力拼多多（快、好、省）：缓存优先、分级路由（S/M/L）、0-Token 本地门禁、独立双轴 Code Review、极省模型自动收尾与 P2 顺手修复闭环插件。",
+  "description": "反重力拼多多（快、好、省）：专为 Google Antigravity 打造的零依赖全自动研发闭环插件——S/M/L 分级路由、Prefix Cache 优先、0-Token 本地门禁、独立双轴 Code Review，实测最高省 59.3% Token、提速 37.3%。",
   "logo": "assets/logo.png",
   "suggestedPrompts": [
     "/agy-pdd 为当前仓库新增一个功能模块并完成双轴 P0/P1 门禁验收",
@@ -19,10 +19,20 @@
   "license": "MIT",
   "keywords": [
     "agy-pdd",
-    "workflow",
+    "antigravity",
+    "google-antigravity",
+    "antigravity-plugin",
+    "ai-coding",
+    "workflow-automation",
+    "token-optimization",
+    "prompt-caching",
+    "code-review",
+    "dual-axis-review",
+    "quality-gate",
+    "multi-agent",
+    "mcp",
     "planning",
     "handoff",
-    "code-review",
-    "automation"
+    "zero-dependencies"
   ]
 }

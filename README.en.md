@@ -1,13 +1,15 @@
 <div align="center">
-  <img src="assets/logo.png" width="84" height="84" alt="AGY PDD Logo" />
+  <img src="assets/logo.png" width="88" height="88" alt="AGY PDD Logo" />
   <h1>AGY PDD</h1>
-  <p><strong>Fast, Rigorous, Token-Efficient Autonomous Delivery Loop for Google Antigravity</strong></p>
-  <p><em>Cache-First · Tier-Routed (S/M/L) · 0-Token Quality Gate · Independent Dual-Axis Code Review</em></p>
+  <p><strong>Fast, Rigorous, Token-Efficient Autonomous AI Coding Workflow for Google Antigravity</strong></p>
+  <p><em>Cache-First · Tier-Routed (S/M/L) · 0-Token Quality Gate · Independent Dual-Axis Code Review · Zero-Dependency MCP Plugin</em></p>
   <!-- plugin-badges:start -->
   <p>
+    <a href="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml"><img src="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml/badge.svg" height="20" alt="CI Status" /></a>
     <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.2.3-2563eb" height="20" alt="Release v2.2.3" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
     <a href="scripts/agy_pdd_workflow.py"><img src="https://img.shields.io/badge/Python-3.10%2B%20Zero%20Deps-3776ab" height="20" alt="Python 3.10+ Zero Deps" /></a>
+    <a href="#quick-start"><img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9" height="20" alt="Cross Platform" /></a>
     <a href="docs/benchmarks.md"><img src="https://img.shields.io/badge/Benchmark-Up%20to%20--59.3%25%20Tokens-16a34a" height="20" alt="Benchmark Up to -59.3% Tokens" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569" height="20" alt="MIT License" /></a>
   </p>
@@ -16,15 +18,23 @@
     <a href="README.md">简体中文</a> ·
     <strong>English</strong> ·
     <a href="#why-agy-pdd">Why AGY PDD</a> ·
+    <a href="#workflow-overview">Workflow</a> ·
     <a href="#benchmarks">Benchmarks</a> ·
     <a href="#quick-start">Quick Start</a> ·
-    <a href="#workflow-overview">Workflow</a> ·
-    <a href="#documentation">Docs</a> ·
-    <a href="#whats-new">What's New</a>
+    <a href="#faq">FAQ</a> ·
+    <a href="#documentation">Docs</a>
   </p>
 </div>
 
-> **In one sentence**: A zero-dependency engineering automation plugin for **Google Antigravity Desktop App / CLI**. Hand it a task and it runs the full **Tiered Planning → Cache-Locked Implementation → 0-Token Local Quality Gate → Independent Dual-Axis Code Review → Blocking Fix Loop → Safe Auto-Closeout** pipeline—**shipping with independent code review while using fewer tokens and less wall-clock time than running a raw top-tier model.**
+> **In one sentence**: A zero-dependency autonomous engineering loop plugin (MCP Server + Multi-Agent Orchestrator) for **Google Antigravity (Desktop App / CLI / IDE)**. Give it a single prompt and it drives **Tiered Planning → Cache-Locked Implementation → 0-Token Local Quality Gate → Independent Dual-Axis Code Review → P0/P1 Blocking Fix Loop → Safe Git Closeout**—**shipping with independent code review while spending up to 59.3% fewer tokens and 37.3% less wall-clock time than running a raw top-tier model.**
+
+<div align="center">
+
+| Up to `-59.3%` Tokens | Up to `-37.3%` Faster | `100%` Defect Recall · `31/31` PASS | `0` External Deps · Cross-Platform |
+| :---: | :---: | :---: | :---: |
+| Ships with independent review yet costs far less than raw top-tier runs | 0-Token local gate + prefix cache reuse + slim subagents | Verified up to a 73-file architecture migration with 0 context reboots | Pure Python 3.10+ stdlib · macOS / Linux / Windows |
+
+</div>
 
 ---
 
@@ -32,32 +42,45 @@
 
 | Common AI Coding Pain Point | Running a Raw Top-Tier Agent | Using **AGY PDD** |
 |---|---|---|
-| **Quota burns too fast** | Top-tier models on 1-line fixes; long contexts break prefix caches | **Cheaper**: Automatic `S/M/L` model routing + prefix-cache preservation + real `tokens_used()` watermarks + slim subagents (`-86%` to `-96.6%` cold start) |
-| **Self-review blind spots** | Agents rubber-stamp their own diffs, skip repo standards, and miss edge cases | **Higher quality**: Upfront repo standards + 0-Token build/test/secret/AST gate + independent **Standards + Spec** review with P0/P1 blocking |
+| **Quota burns too fast** | Top-tier models on 1-line fixes; long chats break prompt caches | **Cheaper**: Automatic `S/M/L` model routing + prefix-cache alignment & watermarks + slim subagents (`-86%` to `-96.6%` cold start) |
+| **Self-review blind spots** | Agents rubber-stamp their own diffs, skip repo standards, and drift from specs | **Higher quality**: Upfront repo standards + requirement contract passthrough + 0-Token build/test/secret/AST gate + independent **Standards + Spec** review |
 | **Slow iteration loops** | Repeated full test suites, bloated diffs, and cold-start overhead | **Faster**: 0-Token Python Gatekeeper merge + prod-first tiered diffs + dynamic single/dual-session review + axis skip on R2+ |
-| **Messy git closeout** | Accidental staging of unrelated dirty files, leftover scratch artifacts | **Safer**: Git baseline isolation + sensitive-file guard + 0-Token commit message reuse + optional P2 polish loop |
+| **Messy git closeout** | Accidental staging of unrelated dirty files and leftover scratch artifacts | **Safer**: Git baseline isolation + concurrent dirty-file overlap guard + sensitive-file blocker + 0-Token commit message reuse |
+
+---
+
+## Workflow Overview
+
+```mermaid
+flowchart LR
+    U(["One-Line Prompt /agy-pdd"]) --> P0["Phase 0 · 0-Token Preflight
+Auto Tier S/M/L · Git Baseline"]
+    P0 --> P1["Phase 1 · Tiered Read-Only Plan
+Upfront Standards · Contract Passthrough"]
+    P1 --> P2["Phase 2-3 · Cache-Locked Impl
+Targeted Fast Tests First"]
+    P2 --> P35{"Phase 3.5 · 0-Token Local Gate
+Full Tests · Diff / Secret / AST"}
+    P35 -- "Fail: 0 Review Tokens Bounce" --> P2
+    P35 -- "Pass" --> P4["Phase 4-5 · Independent Dual-Axis Review
+Standards + Spec · P0/P1 Blocking"]
+    P4 -- "P0/P1 Found: R2+ Scoped Fix" --> P2
+    P4 -- "Both Axes Pass" --> P6["Phase 6 · Ultra-Cheap Closeout
+0-Token Commit · Safe Stage"]
+```
+
+> 👉 Deep dive into the state machine, S/M/L routing matrix, cache watermarks, and plugin components: **[Architecture & Model Routing](docs/architecture.md)** *(ZH)*
 
 ---
 
 ## Benchmarks
 
-All benchmarks enforce **hidden tests + hard standards veto gates** with **100% real `transcript.jsonl` token attribution** across 2 public suites (9 tasks total, **0 context-limit reboots**):
+Every run is verified against **hidden tests + hard standards veto gates** with **100% real `transcript.jsonl` token attribution** across 2 public suites (9 tasks total, **31/31 PASS**, **0 context-limit reboots**, and 100% directional consistency across 3 pricing weight profiles):
 
-### 1. High-Discrimination Suite (`discriminative` · includes 73-file multi-tenant migration & zero-AST blind review)
+- **Cost savings without quality compromises**: Across the 6-task `core` regression suite, all three profiles pass **18/18** with **100%** seeded P0/P1 defect recall (`X-01`), cutting token cost by **`-32.1%` / `-37.1%` / `-59.3%`** and wall-clock time by **`-1.1%` / `-11.4%` / `-37.3%`** vs unreviewed `neon-high`.
+- **Proven on real-world scale**: On the `discriminative` suite—including zero-AST pure semantic blind review (`D-01`), disguised cross-module root-cause debugging (`D-02`), and a **73-file / ~93 KB production-patch migration (`D-03`)**—all 5 arms pass **13/13**. Even when triggering parallel Scouts, dual parallel reviewers, and an R2 rework loop, `balanced` saves **`-16.9%`** vs unreviewed `neon-high`, while `economy` and `lean` beat unreviewed `neon-medium` by **`-16.1%`** and **`-28.1%`** with lower latency.
 
-Covers zero-StaticAST pure semantic review (`D-01`), disguised cross-module root-cause debugging (`D-02`), and a 73-file / ~93 KB production-patch architecture migration (`D-03`) — **13/13 PASS** ([full snapshot](benchmarks/baselines/v2.2.2-discriminative.md)):
-
-| Profile / Baseline | Quality Gate | Positive 2 Tasks (`D-02+D-03`) | vs `neon-high` | vs `neon-medium` | All 3 Tasks (`D-01..D-03`) | All 3 Wall Time |
-|---|---:|---:|---:|---:|---:|---:|
-| `baseline:neon-high` | 2/2 PASS | `3,035.3k` (`732s`) | baseline | +22.8% | — | — |
-| `baseline:neon-medium` | 2/2 PASS | `2,471.2k` (`594s`) | `-18.6%` | baseline | — | — |
-| **`balanced`** *(default)* | **3/3 PASS** | **`2,522.2k`** (`693s`) | **`-16.9%`** | `+2.1%` *(high-out `-4.6%`)* | **`3,090.2k`** | `898s` |
-| **`economy`** | **3/3 PASS** | **`2,073.0k`** (`583s`) | **`-31.7%`** | **`-16.1%`** | **`2,514.6k`** (`-18.6%`) | `783s` (`-12.8%`) |
-| **`lean`** | **3/3 PASS** | **`1,776.2k`** (`585s`) | **`-41.5%`** | **`-28.1%`** | **`2,014.7k`** (`-34.8%`) | `746s` (`-16.9%`) |
-
-### 2. Core Regression Suite (`core` · 6 S/M/L & review-recall tasks)
-
-All three profiles achieve **18/18 PASS** and **100%** seeded P0/P1 defect recall on `X-01`:
+### 1. Core Regression Suite (`core` · 6 S/M/L & defect-recall tasks)
 
 | Profile / Baseline | Best For | Quality Gate | Positive 4 Tasks (vs `neon-high`) | Positive 4 Wall Time | All 6 Tasks Tokens |
 |---|---|---:|---:|---:|---:|
@@ -66,9 +89,17 @@ All three profiles achieve **18/18 PASS** and **100%** seeded P0/P1 defect recal
 | **`economy`** | Quota-conscious regular iteration | **6/6 PASS** | **`2,041.2k` (`-37.1%`)** | **`703s` (`-11.4%`)** | **`2,477.1k`** (`866s`) |
 | **`lean`** | Bugfixes & high-frequency small changes | **6/6 PASS** | **`1,320.8k` (`-59.3%`)** | **`498s` (`-37.3%`)** | **`1,644.9k`** (`626s`) |
 
-> Even on the 73-file migration triggering parallel Scouts, dual parallel reviewers, and an R2 rework loop, `balanced` saves **`-16.9%`** vs unreviewed `neon-high`, while `economy` and `lean` beat unreviewed `neon-medium` by **`-16.1%`** and **`-28.1%`** with lower end-to-end latency.
->
-> 👉 Detailed per-task metrics, 3-weight sensitivity analysis, and local replay commands: **[Benchmarks Report](docs/benchmarks.md)** ｜ **[Benchmark Harness Guide](benchmarks/README.md)**
+### 2. High-Discrimination Suite (`discriminative` · 73-file migration & zero-AST blind review)
+
+| Profile / Baseline | Quality Gate | Positive 2 Tasks (`D-02+D-03`) | vs `neon-high` | vs `neon-medium` | All 3 Tasks (`D-01..D-03`) | All 3 Wall Time |
+|---|---:|---:|---:|---:|---:|---:|
+| `baseline:neon-high` | 2/2 PASS | `3,035.3k` (`732s`) | baseline | `+22.8%` | — | — |
+| `baseline:neon-medium` | 2/2 PASS | `2,471.2k` (`594s`) | `-18.6%` | baseline | — | — |
+| **`balanced`** *(default)* | **3/3 PASS** | **`2,522.2k`** (`693s`) | **`-16.9%`** | `+2.1%` *(high-out `-4.6%`)* | **`3,090.2k`** | `898s` |
+| **`economy`** | **3/3 PASS** | **`2,073.0k`** (`583s`) | **`-31.7%`** | **`-16.1%`** | **`2,514.6k`** (`-18.6%`) | `783s` (`-12.8%`) |
+| **`lean`** | **3/3 PASS** | **`1,776.2k`** (`585s`) | **`-41.5%`** | **`-28.1%`** | **`2,014.7k`** (`-34.8%`) | `746s` (`-16.9%`) |
+
+> 👉 Full per-task metrics, 3-weight sensitivity analysis, snapshots ([`v2.2.2-discriminative.md`](benchmarks/baselines/v2.2.2-discriminative.md)), and local replay commands: **[Benchmarks Report](docs/benchmarks.md)** ｜ **[Benchmark Harness Guide](benchmarks/README.md)**
 
 ---
 
@@ -78,7 +109,7 @@ All three profiles achieve **18/18 PASS** and **100%** seeded P0/P1 defect recal
 
 - **Requirements**: Google Antigravity Desktop App / CLI, **Python 3.10+** (**zero external packages**), Git
 
-**macOS / Linux (one-command install):**
+**macOS / Linux (recommended):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/carrot1991/agy-pdd/main/install.sh | sh
 ```
@@ -120,6 +151,22 @@ python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py uninstall
 
 Individual stages can also be invoked standalone: `/plan-handoff` · `/impl-handoff` · `/review-handoff`.
 
+<details>
+<summary><strong>What does a run look like? (Click for an end-to-end execution preview)</strong></summary>
+
+```text
+[Phase 0] Tier=M (auto) | Profile=balanced | Git baseline locked (2 unrelated dirty files isolated)
+[Phase 1] Read-only planning complete -> AC-1..AC-3 & 4 planned files verified (contract passthrough active)
+[Phase 2] Work Agent (cache-locked) implemented changes & passed fast targeted tests (12/12)
+[Phase 3.5] 0-Token Local Gate PASSED (full suite 48/48, secrets=0, static AST=0, diff within plan)
+[Phase 4] Independent Dual-Axis Review (Standards + Spec):
+          - R1 caught 1 P1 defect (missing idempotency-key collision guard on retry) -> bounced to Work Agent
+          - R2 Scope-Locked incremental re-review (Standards axis skipped via warm cache) -> 0 P0 / 0 P1
+[Phase 6] Closeout complete -> 0-Token commit message reused, only task-scoped files staged.
+```
+
+</details>
+
 ### 3. Choosing a Profile
 
 | Profile | Shortcut | Highlights | Recommended Use |
@@ -129,25 +176,50 @@ Individual stages can also be invoked standalone: `/plan-handoff` · `/impl-hand
 | `lean` | `/agy-pdd-lean` | Single-bucket model lock + `Plan-Then-Act` + static AST fast-path (high-risk circuit breaker) | Bugfixes & frequent small changes |
 | `quality` | `/agy-pdd-quality` | Parallel Scouts + Plan Critic + fixed dual independent parallel reviewers | Core architecture, auth, concurrency, and payment changes |
 
-👉 Full `Args` manual, checkpoint resume (`skip_plan` / `skip_impl`), and P2 polish loop: **[Configuration & Advanced Usage](docs/configuration.md)**
+> 👉 Full `Args` manual, checkpoint resume (`skip_plan` / `skip_impl`), and P2 polish loop: **[Configuration & Advanced Usage](docs/configuration.md)** *(ZH)*
 
 ---
 
-## Workflow Overview
+## Engineering Highlights
 
-```text
-Phase 0 (0-Token Preflight) ──▶ Phase 1 (Tiered Read-Only Plan) ──▶ Phase 2-3 (Cache-Locked Impl)
-           │                                                                   │
-    Auto Tier S/M/L                                                     Upfront repo standards
-    Git baseline isolation                                              Fast targeted tests first
-                                                                               ▼
-Phase 6 (Ultra-Cheap Closeout) ◀── Phase 4-5 (Dual-Axis Review & Fix) ◀── Phase 3.5 (0-Token Gate)
-           │                                     │                                  │
-    0-Token commit reuse               Standards + Spec axes              Full tests + diff/secret/AST
-    Safe stage / push / clean          P0/P1 block · Optional P2 fix      0 review tokens on gate fail
-```
+Instead of loose prompt templates, AGY PDD enforces cost and quality guarantees through a deterministic Python state machine and MCP server:
 
-👉 Deep dive into state machine, S/M/L routing matrix, cache watermarks, and plugin components: **[Architecture & Model Routing](docs/architecture.md)**
+- **Prefix-Cache-First Governance**: Byte-identical static prefixes across dual-axis reviewers, real-time `tokens_used()` watermarks, and 270s cache TTL guards—paired with ultra-slim subagents (`pdd-lean-worker` / `pdd-lean-reviewer`) that cut cold-start prompt overhead by `-86%` to `-96.6%`.
+- **0-Token Local Quality Gate & Gatekeeper**: Builds, tests, secret scanning, Static AST checks, and dual-axis review merging all run deterministically in local Python—catching preventable errors with zero review LLM tokens.
+- **No More Multi-Agent "Telephone-Game" Decay**: Bounded original requirement and contract signatures pass directly into Plan Critic, Work Agent, and both reviewers, preventing silent signature drift during large migrations.
+- **Production-Safe Git Boundaries & Zero Telemetry**: Baseline dirty-file isolation, concurrent workspace overlap guards, and sensitive-file blockers—running 100% locally on Python stdlib with zero telemetry.
+
+---
+
+## FAQ
+
+<details>
+<summary><strong>How is AGY PDD different from Antigravity's built-in <code>/plan</code> or a raw agent?</strong></summary>
+
+A raw session uses one top-tier model in one growing context from start to finish—burning quota on trivial fixes, rubber-stamping its own diffs, and invalidating prefix caches. AGY PDD orchestrates tiered models by task complexity, enforces a 0-Token local build/test/AST gate, and runs **independent-context Standards + Spec reviews** that block P0/P1 defects. If you already created a plan with `/plan`, simply run `/agy-pdd` to pick up seamlessly from implementation through review and closeout.
+
+</details>
+
+<details>
+<summary><strong>Which programming languages, repo sizes, and OSes are supported?</strong></summary>
+
+AGY PDD is **language-agnostic** and verified across Python, Java (JDK 8/17), Go, and TypeScript repositories—including 73-file / ~93 KB cross-package migrations. It runs natively on **macOS, Linux, and Windows** (continuously verified in GitHub Actions CI) with only Python 3.10+ and Git.
+
+</details>
+
+<details>
+<summary><strong>Does it send my code to external servers or require extra API keys?</strong></summary>
+
+**No.** AGY PDD is pure Python 3.10+ stdlib with zero third-party packages, zero telemetry, and zero external network calls. All model calls go strictly through your local Google Antigravity runtime. See [SECURITY.md](SECURITY.md) for details.
+
+</details>
+
+<details>
+<summary><strong>Is it safe to run when I already have uncommitted local changes?</strong></summary>
+
+Yes. Phase 0 records a Git baseline and file-hash snapshot of pre-existing dirty files, isolates unrelated changes throughout the run, and verifies overlap and sensitive-file rules before staging only task-scoped changes.
+
+</details>
 
 ---
 
@@ -177,6 +249,8 @@ See **[CHANGELOG.md](CHANGELOG.md)** for full release history.
 
 ---
 
-## License
+## License & Support
 
-Released under the **[MIT License](LICENSE)**. Stars, Issues, and PRs are welcome!
+Released under the **[MIT License](LICENSE)**.
+
+If **AGY PDD** saves your model quota or catches a sneaky bug before merge, consider giving it a **Star ⭐**! Bug reports, benchmark feedback, and PRs are always welcome via [Issues](https://github.com/carrot1991/agy-pdd/issues).

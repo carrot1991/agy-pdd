@@ -39,7 +39,7 @@
 | | `run_local_gate` | `True` | 开启 Phase 3.5 确定性本地门禁 |
 | | `local_gate_mode` | `"auto"` | `"auto"`（快门禁同步 + 额外全量超宽限与 Review 并行保 TTL，APPROVED 前汇合/VETO，CHANGES_REQUESTED 取消在途）/ `"serial"` |
 | | `local_gate_parallel_grace_seconds` | `10.0` | `local_gate_mode="auto"` 下额外全量命令同步等待宽限秒数 |
-| | `local_gate_timeout_seconds` | `90` | 单条门禁命令超时秒数（含 `failed_verify_cmd_sigs` 黑名单防回退） |
+| | `local_gate_timeout_seconds` / `full_verify_timeout_seconds` | `90` / `240` | 快门禁（`90s`）与全量门禁（`240s`）单命令超时秒数解耦（含 `failed_verify_cmd_sigs` 黑名单防回退与挂死/慢跑双分支自愈提示；仅显式传前者时向后兼容同值生效，续跑自动继承） |
 | | `enable_static_ast_gate` | `True` | Phase 3.5 0-Token AST 静态规范门禁 |
 | | `enable_local_gate_env_blocker_memory` | `True` | 环境阻塞 Surgeon 独立核验 + 指纹跨轮记忆 + 零进展熔断（`lean` 不免审） |
 | **Diff 与上下文预注** | `inline_diff_max_bytes` | `45000` | 内联 Diff 上限（超限生产优先内联） |

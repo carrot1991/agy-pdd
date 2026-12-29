@@ -45,7 +45,7 @@
 | **本地门禁与评审** | `run_local_gate` | `True` | 开启 Phase 3.5 确定性本地门禁 |
 | | `local_gate_mode` | `"auto"` | `"auto"`（快门禁同步 + 额外全量超宽限与 Review 并行保 TTL，APPROVED 前汇合/VETO，CHANGES_REQUESTED 取消在途）/ `"serial"`（严格串行） |
 | | `local_gate_parallel_grace_seconds` | `10.0` | `local_gate_mode="auto"` 下额外全量命令的同步等待宽限秒数 |
-| | `local_gate_timeout_seconds` / `max_gate_retries` | `90` / `2` | 单条门禁命令超时秒数（含实时进度日志、防死锁与命令自愈）及连续门禁失败触发 Surgeon / 终止上限 |
+| | `local_gate_timeout_seconds` / `full_verify_timeout_seconds` / `max_gate_retries` | `90` / `240` / `2` | 快门禁单命令超时（`90s`）、全量门禁单命令超时（`240s`，解耦慢测试避免 `go test -race`/`mvn test` 等健康全量套件误超时；仅显式传 `local_gate_timeout_seconds` 时向后兼容同值生效，续跑自动继承）及连续门禁失败触发 Surgeon / 终止上限 |
 | | `enable_static_ast_gate` | `True` | Phase 3.5 0-Token 静态 AST 规范门禁（检查裸 `except:`、静默吞异常、未脱敏密钥输出；`skip_impl=True` 自动并入评审报告） |
 | | `enable_local_gate_env_blocker_memory` | `True` | 宿主机只读/外部环境阻塞经独立 Surgeon 核验后按指纹跨轮记忆，新增回归立即打回（`lean` 不免审） |
 | | `inline_diff_max_bytes` | `45000` | 内联 Diff 上限（超限时优先内联生产代码） |

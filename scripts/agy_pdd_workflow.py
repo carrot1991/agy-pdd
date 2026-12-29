@@ -465,6 +465,72 @@ def _resolve_use_slim_agents(
     return (profile_name in ("lean", "economy")), "profile_default"
 
 
+DEFAULT_LOCAL_GATE_TIMEOUT_SECONDS = 90
+DEFAULT_FULL_VERIFY_TIMEOUT_SECONDS = 240
+
+
+def _coerce_explicit_timeout_seconds(name: str, val: object) -> int:
+    """Validate and coerce an explicit timeout argument to >= 1s; fail fast on bool/non-finite."""
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid {name}={val!r}; expected positive integer seconds, not bool.")
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError(f"Invalid {name}={val!r}; expected finite positive integer seconds.")
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {name}={val!r}; expected positive integer seconds.") from exc
+    return max(1, parsed)
+
+
+def _coerce_persisted_timeout_seconds(val: object) -> int | None:
+    """Safely read a persisted numeric timeout from state.json, returning None if invalid."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    return max(1, int(val))
+
+
+def _resolve_gate_timeouts(
+    raw_local_timeout: object,
+    raw_full_timeout: object,
+    prev_context_policy: object = None,
+) -> tuple[int, int]:
+    """Resolve `(local_gate_timeout_seconds, full_verify_timeout_seconds)`.
+
+    Precedence & backward compatibility:
+      - Default (neither arg provided): `fast=90s`, `full=240s` (inheriting persisted
+        values from `prev_context_policy` on resume when available).
+      - Explicit `local_gate_timeout_seconds` ONLY (legacy single-timeout override, e.g.
+        `local_gate_timeout_seconds=1` in tests): applies to both fast and full unless
+        `full_verify_timeout_seconds` is also explicitly specified.
+      - Explicit `full_verify_timeout_seconds`: always respected directly.
+    """
+    prev = prev_context_policy if isinstance(prev_context_policy, dict) else {}
+    has_local = raw_local_timeout is not None
+    has_full = raw_full_timeout is not None
+
+    prev_local = _coerce_persisted_timeout_seconds(prev.get("local_gate_timeout_seconds"))
+    if has_local:
+        local_t = _coerce_explicit_timeout_seconds("local_gate_timeout_seconds", raw_local_timeout)
+    elif prev_local is not None:
+        local_t = prev_local
+    else:
+        local_t = DEFAULT_LOCAL_GATE_TIMEOUT_SECONDS
+
+    prev_full = _coerce_persisted_timeout_seconds(prev.get("full_verify_timeout_seconds"))
+    if has_full:
+        full_t = _coerce_explicit_timeout_seconds("full_verify_timeout_seconds", raw_full_timeout)
+    elif has_local:
+        full_t = local_t
+    elif prev_full is not None:
+        full_t = prev_full
+    else:
+        full_t = max(local_t, DEFAULT_FULL_VERIFY_TIMEOUT_SECONDS)
+
+    return local_t, full_t
+
+
 def _read_agent_tokens(handle) -> dict[str, int] | None:
     """Read real per-agent token usage via run_workflow's built-in `tokens_used(handle)` when available."""
     if handle is None:
@@ -4513,6 +4579,38 @@ def _decide_lean_review_mode(
     return "single-session-lean-defect", "lean_tier_l_mandatory_review", escalate_model or "Gemini Neon (High)"
 
 
+def _format_timeout_failure(
+    cmd: str,
+    cmd_timeout: int,
+    log_rel: str,
+    partial_tail: str,
+    timeout_arg_name: str = "full_verify_timeout_seconds",
+) -> str:
+    """Format a deterministic timeout failure with actionable hang-vs-slow-suite guidance."""
+    if timeout_arg_name == "local_gate_timeout_seconds":
+        hint = (
+            f"(Hint: 当前超时的是快门禁命令，请区分两类超时原因：① 若命令已输出成功但进程因残留句柄/MessageChannel/定时器挂起不退出，"
+            f"② 若业务代码无误、仅因快门禁正常耗时超过单命令 {cmd_timeout}s 上限——如需通过 `updated_full_verify_commands` 自愈，"
+            f"必须返回包含全部全量校验覆盖的完整 `full_verify_commands` 列表（切勿仅回传修正后的快门禁子命令以免覆盖丢弃全量测试套件；"
+            f"引擎会自动同步剔除失效的快门禁命令），且切勿仅在 `summary` 中口头说明而不回传，或由调用方调大 `{timeout_arg_name}`。)"
+        )
+    else:
+        hint = (
+            f"(Hint: 请区分两类超时原因：① 若命令已输出成功但进程因残留句柄/MessageChannel/定时器挂起不退出，"
+            f"请在返回 JSON 的 `updated_full_verify_commands` 中为该命令补全显式退出如 `process.exit(0)`；"
+            f"② 若业务代码无误、仅因测试套件正常耗时超过单命令 {cmd_timeout}s 上限，请在 "
+            f"`updated_full_verify_commands` 中返回按包/模块拆分的等价无遗漏命令列表"
+            f"（切勿仅在 `summary` 中口头说明而不回传 `updated_full_verify_commands`，否则下一轮仍会重复超时），"
+            f"或由调用方调大 `{timeout_arg_name}`。)"
+        )
+    return (
+        f"Verification command timed out (>{cmd_timeout}s): `{cmd}`\n"
+        f"Log: `{log_rel}`\n"
+        f"Partial output before timeout:\n{partial_tail}\n"
+        f"{hint}"
+    )
+
+
 def _run_local_quality_gate(
     ws: Path,
     tdir: Path,
@@ -4523,9 +4621,10 @@ def _run_local_quality_gate(
     diff_bundle: dict,
     planned_files: list[str],
     execute_commands: bool = True,
-    cmd_timeout: int = 90,
+    cmd_timeout: int = DEFAULT_LOCAL_GATE_TIMEOUT_SECONDS,
     enable_static_ast_gate: bool = True,
     static_audit_collect: bool = False,
+    timeout_arg_name: str = "local_gate_timeout_seconds",
 ) -> dict:
     """Phase 3.5: 0-Token deterministic local gate before ANY LLM Review."""
     failures: list[str] = []
@@ -4632,11 +4731,13 @@ def _run_local_quality_gate(
                 })
                 log(f"[Local Gate R{round_num} Try {attempt}] cmd {idx}/{total_cmds} -> TIMEOUT (>{cmd_timeout}s)")
                 failures.append(
-                    f"Verification command timed out (>{cmd_timeout}s): `{cmd}`\n"
-                    f"Log: `{log_file.relative_to(ws)}`\n"
-                    f"Partial output before timeout:\n{partial_tail}\n"
-                    f"(Hint: 若命令已输出成功但进程因残留句柄/MessageChannel/定时器不退出，可在返回 JSON 的 "
-                    f"`updated_full_verify_commands` 中为该命令补全显式退出如 `process.exit(0)`)"
+                    _format_timeout_failure(
+                        cmd=cmd,
+                        cmd_timeout=cmd_timeout,
+                        log_rel=str(log_file.relative_to(ws)),
+                        partial_tail=partial_tail,
+                        timeout_arg_name=timeout_arg_name,
+                    )
                 )
             except Exception as exc:
                 failed_commands.append(cmd)
@@ -4841,11 +4942,13 @@ class _ParallelFullGateTask:
                             f"TIMEOUT (>{self.cmd_timeout}s)"
                         )
                         failures.append(
-                            f"Verification command timed out (>{self.cmd_timeout}s): `{cmd}`\n"
-                            f"Log: `{log_file.relative_to(self.ws)}`\n"
-                            f"Partial output before timeout:\n{partial_tail}\n"
-                            f"(Hint: 若命令已输出成功但进程因残留句柄/MessageChannel/定时器不退出，可在返回 JSON 的 "
-                            f"`updated_full_verify_commands` 中为该命令补全显式退出如 `process.exit(0)`)"
+                            _format_timeout_failure(
+                                cmd=cmd,
+                                cmd_timeout=self.cmd_timeout,
+                                log_rel=str(log_file.relative_to(self.ws)),
+                                partial_tail=partial_tail,
+                                timeout_arg_name="full_verify_timeout_seconds",
+                            )
                         )
                 except Exception as exc:
                     if proc is not None:
@@ -6909,7 +7012,8 @@ explicit_max_rounds = args.get("max_rounds") is not None
 max_rounds = int(args.get("max_rounds", 3))
 max_gate_retries = int(args.get("max_gate_retries", 2))
 run_local_gate = bool(args.get("run_local_gate", True))
-local_gate_timeout_seconds = int(args.get("local_gate_timeout_seconds", 90))
+raw_local_gate_timeout_arg = args.get("local_gate_timeout_seconds")
+raw_full_verify_timeout_arg = args.get("full_verify_timeout_seconds")
 local_gate_mode = str(args.get("local_gate_mode") or "auto").strip().lower()
 if local_gate_mode not in ("auto", "serial"):
     raise ValueError(f"Invalid local_gate_mode={local_gate_mode!r}; expected 'auto' or 'serial'.")
@@ -7177,6 +7281,11 @@ state["models"] = {k: DISPLAY_TO_CLI_MODEL.get(v, v) for k, v in models.items()}
 state["workflow_model_tiers"] = wf_models
 
 prev_context_policy = state.get("context_policy") if isinstance(state.get("context_policy"), dict) else None
+local_gate_timeout_seconds, full_verify_timeout_seconds = _resolve_gate_timeouts(
+    raw_local_gate_timeout_arg,
+    raw_full_verify_timeout_arg,
+    prev_context_policy,
+)
 use_slim_agents, slim_agents_source = _resolve_use_slim_agents(
     raw_use_slim_agents_arg,
     prev_context_policy,
@@ -7352,6 +7461,7 @@ state["context_policy"] = {
     "local_gate_parallel_grace_seconds": local_gate_parallel_grace_seconds,
     "inline_diff_max_bytes": inline_diff_max_bytes,
     "local_gate_timeout_seconds": local_gate_timeout_seconds,
+    "full_verify_timeout_seconds": full_verify_timeout_seconds,
     "commit_mode": commit_mode,
     "enable_scouts": enable_scouts,
     "scout_auto_max_files": scout_auto_max_files,
@@ -8814,7 +8924,7 @@ try:
 
 要求：
 1. 若为业务代码或测试缺陷，仅修复失败项并重新跑通校验（并发/线程测试须放入集成测试并用 `threading.Barrier`/`Event` 同步且防死锁自终止，严禁在快速单元测试中使用 `time.sleep`）；
-2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，由工作流引擎自动采纳并重验）；若确认失败严格属于与本次改动无关的宿主机缺失环境/只读挂载阻塞且严禁弱化安全断言，如实设 `tests_passed=false` 并在 `env_blockers` 中说明（勿空耗多轮盲探）；
+2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷或正常耗时超过单命令超时上限（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时，或全量测试套件耗时超限需按包/模块拆分为等价无遗漏子命令），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，亦勿仅在 `summary` 中口头说明而不回传，由工作流引擎自动采纳并重验）；若确认失败严格属于与本次改动无关的宿主机缺失环境/只读挂载阻塞且严禁弱化安全断言，如实设 `tests_passed=false` 并在 `env_blockers` 中说明（勿空耗多轮盲探）；
 3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（{f'`round={round_num}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""` 由引擎自动渲染**' if compact_impl_handoff else f'`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
         p2_commit_reboot_block = f"\n\n{prev_commit_context_block}" if (p2_fix_mode and prev_commit_context_block) else ""
@@ -8838,7 +8948,7 @@ try:
         preserve_suggested_commit: bool = False,
         allow_parallel_full: bool = True,
         initial_gate_fails: int = 0,
-        initial_prev_timeout_sig: tuple[str, tuple[str, ...]] | None = None,
+        initial_prev_timeout_sig: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None,
         allow_adopt_updated_cmds: bool = False,
         handoff_round_if_changed: int | None = None,
         baseline_patch_for_round: str | None = None,
@@ -8846,7 +8956,7 @@ try:
         """Run Phase 3.5 0-Token local gate (with optional grace-window parallel full_verify); bounce back on failure."""
         consecutive_gate_fails = int(initial_gate_fails)
         latest_impl = current_impl_res
-        prev_timeout_sig: tuple[str, tuple[str, ...]] | None = initial_prev_timeout_sig
+        prev_timeout_sig: tuple[str, tuple[str, ...], tuple[str, ...]] | None = initial_prev_timeout_sig
         prev_fail_state: tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = None
         prev_failed_cmd_sigs: set[str] = set()
         surgeon_called_for_sigs: set[tuple[str, ...]] = set()
@@ -9067,7 +9177,7 @@ try:
 
             # Anti-deadlock guard: never blindly re-run the exact same hanging command(s) when neither
             # code diff nor verify commands changed since the previous timeout.
-            curr_sig = (diff_bundle.get("full_patch") or "", tuple(full_verify_cmds))
+            curr_sig = (diff_bundle.get("full_patch") or "", tuple(fast_verify_cmds), tuple(full_verify_cmds))
             if prev_timeout_sig is not None and curr_sig == prev_timeout_sig:
                 deadlock_gate = {
                     "passed": False,
@@ -9112,6 +9222,9 @@ try:
             is_static_audit_collect = bool(
                 skip_impl and round_num == start_round and consecutive_gate_fails == 0
             )
+            pre_runs_full_suite = not bool(extra_full_cmds)
+            pre_cmd_timeout = full_verify_timeout_seconds if pre_runs_full_suite else local_gate_timeout_seconds
+            pre_timeout_arg_name = "full_verify_timeout_seconds" if pre_runs_full_suite else "local_gate_timeout_seconds"
             gate_res = _run_local_quality_gate(
                 ws=workspace_root,
                 tdir=task_dir,
@@ -9122,9 +9235,10 @@ try:
                 diff_bundle=diff_bundle,
                 planned_files=planned_files,
                 execute_commands=run_local_gate,
-                cmd_timeout=local_gate_timeout_seconds,
+                cmd_timeout=pre_cmd_timeout,
                 enable_static_ast_gate=enable_static_ast_gate,
                 static_audit_collect=is_static_audit_collect,
+                timeout_arg_name=pre_timeout_arg_name,
             )
             _update_failed_verify_sigs_from_gate(gate_res)
 
@@ -9135,7 +9249,7 @@ try:
                     round_num=round_num,
                     attempt=consecutive_gate_fails + 1,
                     commands=extra_full_cmds,
-                    cmd_timeout=local_gate_timeout_seconds,
+                    cmd_timeout=full_verify_timeout_seconds,
                 )
                 bg_task.start()
                 grace = max(0.0, float(local_gate_parallel_grace_seconds))
@@ -10546,7 +10660,7 @@ try:
                     _persist_state(workspace_root, task_id, state)
                     veto_failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
                     veto_timeout_sig = (
-                        (curr_patch_text, tuple(full_verify_cmds))
+                        (curr_patch_text, tuple(fast_verify_cmds), tuple(full_verify_cmds))
                         if gate_res.get("timed_out_commands")
                         else None
                     )
@@ -10981,7 +11095,7 @@ try:
                         _persist_state(workspace_root, task_id, state)
                         veto_failure_text = "\n\n".join(f"- {f}" for f in gate_res["failures"])
                         veto_timeout_sig = (
-                            (curr_patch_text, tuple(full_verify_cmds))
+                            (curr_patch_text, tuple(fast_verify_cmds), tuple(full_verify_cmds))
                             if gate_res.get("timed_out_commands")
                             else None
                         )
@@ -11047,7 +11161,7 @@ try:
             break
 
         async_gate_failures_block = ""
-        folded_async_timeout_sig: tuple[str, tuple[str, ...]] | None = None
+        folded_async_timeout_sig: tuple[str, tuple[str, ...], tuple[str, ...]] | None = None
         if active_full_gate_task is not None:
             if active_full_gate_task.is_done():
                 full_res = active_full_gate_task.wait_sync(0.0) or {}
@@ -11065,9 +11179,9 @@ try:
                 if not gate_res["passed"]:
                     log(f"[Local Gate R{round_num} Async] FAIL detected during Review -> folding into Phase 5 Fix")
                     if full_res.get("timed_out_commands"):
-                        folded_async_timeout_sig = (curr_patch_text, tuple(full_verify_cmds))
+                        folded_async_timeout_sig = (curr_patch_text, tuple(fast_verify_cmds), tuple(full_verify_cmds))
                     async_gate_failures_block = (
-                        "\n- **并行全量门禁同步检出失败项（请在本轮一并修复；若确系命令环境缺陷，允许在 `updated_full_verify_commands` 中返回修正命令）**：\n"
+                        "\n- **并行全量门禁同步检出失败项（请在本轮一并修复；若确系命令环境缺陷或全量套件正常耗时超单命令超时需等价拆包，务必在 `updated_full_verify_commands` 中返回修正后的完整命令列表，勿仅口头说明）**：\n"
                         + "\n".join(f"  - {f}" for f in (full_res.get("failures") or []))
                     )
             else:
@@ -11143,7 +11257,7 @@ try:
             (
                 f"\n- **当前最新生效全量门禁命令（`full_verify_commands`）**: {full_verify_cmds}"
                 + (
-                    "（本轮含并行全量门禁失败折叠项：若确系命令环境缺陷，可在 `updated_full_verify_commands` 中返回修正后的完整命令列表，禁止回填已失败黑名单命令）"
+                    "（本轮含并行全量门禁失败折叠项：若确系命令环境缺陷或全量套件超时需等价拆包，务必在 `updated_full_verify_commands` 中返回修正后的完整命令列表，禁止回填已失败黑名单命令）"
                     if async_gate_failures_block
                     else "（禁止将其改回初始规划中的旧命令；常规修复回合无需返回 `updated_full_verify_commands`）"
                 )

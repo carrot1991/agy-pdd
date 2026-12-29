@@ -11435,6 +11435,352 @@ def run_workflow_p0_gate_sync_and_p1_maven_jdk_probe_tests() -> None:
             helper_ns["_run_quick_cmd"] = orig_run_quick
 
 
+def run_workflow_full_verify_timeout_decoupling_tests() -> None:
+    """Scenario 36: Verify `full_verify_timeout_seconds` decoupling from `local_gate_timeout_seconds`
+    (defaults, legacy single-timeout compatibility, resume inheritance, parallel & serial full gate
+    execution, dual-branch hang-vs-slow-suite timeout hint, and doc sync)."""
+    wf_src = (PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py").read_text(encoding="utf-8")
+    tree = ast.parse(wf_src, filename="agy_pdd_workflow.py")
+    import math as _math
+    helper_ns: dict = {"math": _math}
+    wanted_names = {
+        "DEFAULT_LOCAL_GATE_TIMEOUT_SECONDS",
+        "DEFAULT_FULL_VERIFY_TIMEOUT_SECONDS",
+    }
+    wanted_funcs = {
+        "_coerce_explicit_timeout_seconds",
+        "_coerce_persisted_timeout_seconds",
+        "_resolve_gate_timeouts",
+        "_format_timeout_failure",
+    }
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id in wanted_names:
+                    exec(compile(ast.Module(body=[node], type_ignores=[]), "agy_pdd_workflow.py", "exec"), helper_ns)
+        elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "agy_pdd_workflow.py", "exec"), helper_ns)
+
+    resolve_timeouts = helper_ns["_resolve_gate_timeouts"]
+    format_timeout = helper_ns["_format_timeout_failure"]
+
+    # 36a: Unit tests for `_resolve_gate_timeouts` precedence, legacy compatibility, bool/non-finite guards & resume inheritance
+    assert resolve_timeouts(None, None) == (90, 240)
+    assert resolve_timeouts(1, None) == (1, 1), "Legacy explicit local_gate_timeout_seconds-only must control both"
+    assert resolve_timeouts(180, None) == (180, 180)
+    assert resolve_timeouts(None, 360) == (90, 360)
+    assert resolve_timeouts(45, 300) == (45, 300)
+    assert resolve_timeouts(0, -5) == (1, 1)
+    assert resolve_timeouts(None, None, {"local_gate_timeout_seconds": 60, "full_verify_timeout_seconds": 360}) == (60, 360)
+    assert resolve_timeouts(None, None, {"local_gate_timeout_seconds": 90}) == (90, 240), "Legacy state without full_verify_timeout_seconds should upgrade full to 240"
+    assert resolve_timeouts(None, None, {"local_gate_timeout_seconds": 300}) == (300, 300)
+    assert resolve_timeouts(None, 420, {"local_gate_timeout_seconds": 60, "full_verify_timeout_seconds": 360}) == (60, 420)
+    assert resolve_timeouts(30, None, {"local_gate_timeout_seconds": 60, "full_verify_timeout_seconds": 360}) == (30, 30)
+
+    # Reject explicit bool and non-finite floats (fail-fast ValueError)
+    for bad_pair in ((True, None), (False, None), (None, False), (None, True), (float("nan"), None), (None, float("inf"))):
+        try:
+            resolve_timeouts(*bad_pair)
+            raise AssertionError(f"Expected ValueError for {bad_pair!r}")
+        except ValueError:
+            pass
+    # Corrupted persisted state values safely fall back to defaults instead of crashing or coercing bool->1
+    assert resolve_timeouts(None, None, {"local_gate_timeout_seconds": float("nan"), "full_verify_timeout_seconds": float("inf")}) == (90, 240)
+    assert resolve_timeouts(None, None, {"local_gate_timeout_seconds": True, "full_verify_timeout_seconds": False}) == (90, 240)
+
+    hint_full = format_timeout("sh scripts/verify.sh", 240, ".handoff/t/logs/cmd.log", "(no output)")
+    assert "process.exit(0)" in hint_full and "updated_full_verify_commands" in hint_full and "full_verify_timeout_seconds" in hint_full and "summary" in hint_full, hint_full
+    hint_fast = format_timeout("npm run smoke", 90, ".handoff/t/logs/fast.log", "(no output)", timeout_arg_name="local_gate_timeout_seconds")
+    assert "快门禁命令" in hint_fast and "完整 `full_verify_commands` 列表" in hint_fast and "切勿仅回传修正后的快门禁子命令" in hint_fast and "local_gate_timeout_seconds" in hint_fast, hint_fast
+
+    # 36b: E2E auto-parallel gate: fast timeout=1s, full timeout=5s -> 1.5s full suite PASSES without spurious timeout,
+    # persists both timeouts in context_policy, and inherits them on P2 resume!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'v1'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(ws), check=True, capture_output=True)
+
+        fast_cmd = "python3 -c 'print(\"FAST_OK\")'"
+        slow_full_cmd = "python3 -c 'import time; time.sleep(1.5); print(\"FULL_SLOW_OK\")'"
+        w_cnt = [0]
+
+        class DecoupledTimeoutAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        w_cnt[0] += 1
+                        val = "v2" if w_cnt[0] == 1 else "v3"
+                        (ws / "app.py").write_text(f"def greet() -> str:\n    return '{val}'\n", encoding="utf-8")
+                        return {"round": w_cnt[0], "tests_passed": True, "impl_markdown": "", "summary": f"done {val}"}
+                    p2 = ["app.py:1 — minor style tweak"] if w_cnt[0] == 1 else []
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": p2, "markdown_report": "", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_b = _exec_workflow(
+            {
+                "requirement": "Update greet to v2",
+                "plan_content": "# Plan\n- AC-1: greet returns v2\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": [fast_cmd],
+                "full_verify_commands": [slow_full_cmd],
+                "tier": "M",
+                "profile": "balanced",
+                "local_gate_mode": "auto",
+                "local_gate_parallel_grace_seconds": 0.1,
+                "local_gate_timeout_seconds": 1,
+                "full_verify_timeout_seconds": 5,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            DecoupledTimeoutAgent,
+        )
+        assert any("[Local Gate R1 Try 1] running cmd 1/1 (timeout=1s):" in l for l in logs_b), logs_b
+        assert any("[Local Gate R1 Try 1 Full] running cmd 1/1 (timeout=5s):" in l for l in logs_b), logs_b
+        assert any("[Local Gate R1 Async] PASS" in l for l in logs_b), logs_b
+        assert not any("TIMEOUT" in l for l in logs_b), logs_b
+
+        active_ptr = json.loads((ws / ".handoff" / ".active-workflow.json").read_text(encoding="utf-8"))
+        tid_b = active_ptr["task_id"]
+        st_b = json.loads((ws / ".handoff" / tid_b / "state.json").read_text(encoding="utf-8"))
+        assert st_b["context_policy"]["local_gate_timeout_seconds"] == 1, st_b["context_policy"]
+        assert st_b["context_policy"]["full_verify_timeout_seconds"] == 5, st_b["context_policy"]
+
+        # P2 resume WITHOUT passing timeout args must inherit (1, 5)
+        _, logs_p2 = _exec_workflow(
+            {
+                "task_id": tid_b,
+                "p2_fix_all": True,
+                "local_gate_mode": "auto",
+                "local_gate_parallel_grace_seconds": 0.1,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            DecoupledTimeoutAgent,
+        )
+        assert any("[Local Gate R2 Try 1] running cmd 1/1 (timeout=1s):" in l for l in logs_p2), logs_p2
+        assert any("[Local Gate R2 Try 1 Full] running cmd 1/1 (timeout=5s):" in l for l in logs_p2), logs_p2
+        assert any("[Local Gate R2 Async] PASS" in l for l in logs_p2), logs_p2
+        assert not any("TIMEOUT" in l for l in logs_p2), logs_p2
+
+    # 36c: E2E serial mode uses full_verify_timeout_seconds (5s) for synchronous full suite
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'v1'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(ws), check=True, capture_output=True)
+
+        class SerialPassAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'v2'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "done"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_c = _exec_workflow(
+            {
+                "requirement": "Update greet serial",
+                "plan_content": "# Plan\n- AC-1: greet returns v2\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -c 'print(\"FAST_OK\")'"],
+                "full_verify_commands": ["python3 -c 'import time; time.sleep(1.5); print(\"SERIAL_FULL_OK\")'"],
+                "tier": "M",
+                "profile": "balanced",
+                "local_gate_mode": "serial",
+                "local_gate_timeout_seconds": 1,
+                "full_verify_timeout_seconds": 5,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            SerialPassAgent,
+        )
+        assert any("[Local Gate R1 Try 1] running cmd 1/1 (timeout=5s):" in l for l in logs_c), logs_c
+        assert any("[Local Gate R1] PASS" in l for l in logs_c), logs_c
+        assert not any("TIMEOUT" in l for l in logs_c), logs_c
+
+    # 36c2 (P2-1): E2E auto mode with fast == full (pre_runs_full_suite=True) also uses full_verify_timeout_seconds (5s)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'v1'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(ws), check=True, capture_output=True)
+
+        same_full_cmd = "python3 -c 'import time; time.sleep(1.5); print(\"AUTO_SAME_FULL_OK\")'"
+        _, logs_c2 = _exec_workflow(
+            {
+                "requirement": "Update greet auto fast==full",
+                "plan_content": "# Plan\n- AC-1: greet returns v2\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": [same_full_cmd],
+                "full_verify_commands": [same_full_cmd],
+                "tier": "M",
+                "profile": "balanced",
+                "local_gate_mode": "auto",
+                "local_gate_timeout_seconds": 1,
+                "full_verify_timeout_seconds": 5,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            SerialPassAgent,
+        )
+        assert any("[Local Gate R1 Try 1] running cmd 1/1 (timeout=5s):" in l for l in logs_c2), logs_c2
+        assert any("[Local Gate R1] PASS" in l for l in logs_c2), logs_c2
+        assert not any("TIMEOUT" in l for l in logs_c2), logs_c2
+
+    # 36f (P1-1 + P1-2): Fast gate times out (1s), Work Agent keeps code & returns full_verify_commands unchanged
+    # -> _sync_fast_verify_commands_on_adopt replaces stale fast_verify_cmds; 3-tuple curr_sig must NOT trigger ANTI-DEADLOCK STOP!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'v1'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(ws), check=True, capture_output=True)
+
+        slow_fast_cmd = "python3 -c 'import time; time.sleep(2.5)'"
+        valid_full_cmd = "python3 -c 'import time; time.sleep(1.5); print(\"FULL_SURVIVED_FAST_SYNC\")'"
+        fast_prompts: list[str] = []
+
+        class FastTimeoutSyncAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        if not fast_prompts:
+                            fast_prompts.append("r1")
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'v2'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "r1"}
+                        fast_prompts.append(prompt)
+                        return {
+                            "round": 1,
+                            "tests_passed": True,
+                            "impl_markdown": "",
+                            "summary": "keep full suite and drop stale fast cmd",
+                            "updated_full_verify_commands": [valid_full_cmd],
+                        }
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_f = _exec_workflow(
+            {
+                "requirement": "Fast gate timeout self-heal sync",
+                "plan_content": "# Plan\n- AC-1: greet returns v2\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": [slow_fast_cmd],
+                "full_verify_commands": [valid_full_cmd],
+                "tier": "M",
+                "profile": "balanced",
+                "local_gate_mode": "auto",
+                "local_gate_timeout_seconds": 1,
+                "full_verify_timeout_seconds": 5,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            FastTimeoutSyncAgent,
+        )
+        assert len(fast_prompts) == 2, fast_prompts
+        assert "快门禁命令" in fast_prompts[1] and "完整 `full_verify_commands` 列表" in fast_prompts[1], fast_prompts[1]
+        assert any("synced 1 fast_verify_commands" in l for l in logs_f), logs_f
+        assert not any("ANTI-DEADLOCK STOP" in l for l in logs_f), logs_f
+        assert any("[Local Gate R1 Try 2] running cmd 1/1 (timeout=5s):" in l for l in logs_f), logs_f
+        assert any("[Local Gate R1] PASS" in l for l in logs_f), logs_f
+
+    # 36d: E2E async full timeout hint surfaces both hang & slow-suite split guidance to Work Agent
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir).resolve()
+        _init_temp_git_repo(ws)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'v1'\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(ws), check=True, capture_output=True)
+
+        veto_prompts: list[str] = []
+
+        class VetoTimeoutHintAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.role = role
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        if not veto_prompts:
+                            veto_prompts.append("r1")
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'v2'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "r1"}
+                        veto_prompts.append(prompt)
+                        return {
+                            "round": 1,
+                            "tests_passed": True,
+                            "impl_markdown": "",
+                            "summary": "split full suite",
+                            "updated_full_verify_commands": ["python3 -c 'print(\"SPLIT_OK\")'"],
+                        }
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_d = _exec_workflow(
+            {
+                "requirement": "Test timeout hint",
+                "plan_content": "# Plan\n- AC-1: ok\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -c 'print(\"FAST_OK\")'"],
+                "full_verify_commands": ["python3 -c 'import time; time.sleep(3)'"],
+                "tier": "M",
+                "profile": "balanced",
+                "local_gate_mode": "auto",
+                "local_gate_parallel_grace_seconds": 0.1,
+                "local_gate_timeout_seconds": 1,
+                "full_verify_timeout_seconds": 1,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            VetoTimeoutHintAgent,
+        )
+        assert len(veto_prompts) == 2, veto_prompts
+        assert "full_verify_timeout_seconds" in veto_prompts[1] and "切勿仅在 `summary` 中口头说明" in veto_prompts[1], veto_prompts[1]
+        assert any("VETO RESOLVED (no code diff change; full_verify PASS) -> APPROVED" in l for l in logs_d), logs_d
+
+    # 36e: Doc sync check
+    for rel in ("docs/configuration.md", "skills/agy-pdd/references/workflow-reference.md"):
+        txt = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+        assert "full_verify_timeout_seconds" in txt, f"Missing full_verify_timeout_seconds in {rel}"
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -11545,6 +11891,9 @@ def main() -> None:
 
     run_workflow_p0_gate_sync_and_p1_maven_jdk_probe_tests()
     print("35. Workflow E2E (P0 fast_verify_commands sync on updated_full adoption + anti-regression; P1 Maven parent POM JDK probe & literal JAVA_HOME prefix): PASS")
+
+    run_workflow_full_verify_timeout_decoupling_tests()
+    print("36. Workflow E2E (full_verify_timeout_seconds decoupling, legacy compatibility, resume inheritance, parallel/serial gates & dual-branch timeout hint): PASS")
 
 
 if __name__ == "__main__":

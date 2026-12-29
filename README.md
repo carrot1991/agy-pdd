@@ -6,7 +6,7 @@
   <!-- plugin-badges:start -->
   <p>
     <a href="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml"><img src="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml/badge.svg" height="20" alt="CI Status" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.2.3-2563eb" height="20" alt="Release v2.2.3" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.3.0-2563eb" height="20" alt="Release v2.3.0" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
     <a href="scripts/agy_pdd_workflow.py"><img src="https://img.shields.io/badge/Python-3.10%2B%20Zero%20Deps-3776ab" height="20" alt="Python 3.10+ Zero Deps" /></a>
     <a href="#30-秒快速上手"><img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9" height="20" alt="Cross Platform" /></a>
@@ -248,11 +248,11 @@ python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py uninstall
 
 ## 最新动态
 
-### v2.2.3
+### v2.3.0
 
-- **根治规划→实施→评审“传话筒契约衰减”**：新增有界原始用户需求静态透传（`requirement_passthrough_max_chars=6000`，超长自动保留签名/常量/契约行），同步注入 Plan Critic、Work Agent 与双轴评审前缀（保持 Standards/Spec 字节对齐），并在 Planner 中禁止用 `(...)` 省略显式公开签名。实测 73 文件大仓迁移 `D-03` 三档由修复前 `0/3` 跃升至 **`3/3 PASS`**。
-- **档位快捷入口与防绕过闭环约束**：新增 `/agy-pdd-lean`、`/agy-pdd-economy`、`/agy-pdd-quality` 轻量快捷指令并强化主会话防绕过编排闭环硬约束，同时将架构、配置、基准与发版文档拆分至 `docs/`。
-- **高辨别度探针集（`D-01/D-02/D-03`）、多语言外仓重放与权威新基线**：新增 3 题高辨别度探针与 `extract-local-case` / `validate-cases` 多语言外仓重放引擎（支持 Java/Go/Python）；修复离线分析器父子会话 DAG 归并并升级多维评分器（Precision、LLM 独立召回、反弱化观测与 `P1→P0` 升格友好匹配）；固化 **`v2.2.2-discriminative`** 5 臂 13/13 全绿正式基线（新增 `baseline:neon-medium` 对照，`economy` / `lean` 较 `neon-medium` 分别省 `-16.1%` / `-28.1%` 且更快）。
+- **GitHub Release 通道零依赖自动更新机制**：新增零阻塞 `SessionStart` 后台更新检查钩子与独立更新器 `scripts/updater.py`，默认 `notify`（仅一次性提醒、绝不静默覆盖），支持按需开启 `auto` 或 `off`；通过 GitHub Release 通道拉取标准化产物与 `SHA256SUMS.txt`，内置 HTTPS 域名/重定向白名单、TarSlip/ZipSlip 防护、`knownTagCommits` 防 Tag 劫持、隔离暂存 + MCP 实时冒烟测试与原子替换；`scripts/install.py`（及 `install.sh` / `install.ps1`）新增 `update` / `config` 维护子命令，`scripts/release.py` 与 GitHub Actions 自动打包上传校验资产。
+- **工作流与门禁健壮性升级**：支持 B2 一键直达（单步传 `plan_content` 免手调前置 MCP）、解耦全量门禁超时 `full_verify_timeout_seconds`（240s）并增强双分支超时自愈提示、修复跨仓工作区解析与门禁自愈命令同步，并支持 Maven 父 POM JDK 探测与 `./mvnw` 校验。
+- **渐进披露重构、开源双语体系与跨平台 CI 加固**：主入口 `skills/agy-pdd/SKILL.md` 完成渐进披露瘦身并修复协议超限；完善中英文双语文档、`SECURITY.md` 与跨平台一键安装，修复 Windows CI 与浅克隆下的多项兼容问题。
 
 完整历史版本记录请查阅 **[CHANGELOG.md](CHANGELOG.md)**。
 

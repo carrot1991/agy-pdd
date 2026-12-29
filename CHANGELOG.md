@@ -9,6 +9,26 @@
 
 ## [Unreleased]
 
+## [v2.3.0] - 2026-12-29
+
+### 新增
+- **GitHub Release 通道零依赖自动更新机制**：参考 `agy-fast` 架构，采用纯 Python 3 标准库实现完整的“发布 → 探测 → 校验 → 原子更新”闭环：
+  - **零延迟 `SessionStart` 后台检查与一次性提醒**：新增 `scripts/session_start_update_hook.py` 并注册至 `hooks.json`（保留现有 `Stop` 门禁钩子），fail-open 绝不阻断会话启动并自动跳过子代理会话；按默认 4 小时间隔与 `lastCheckAttemptAt` 防抖分离式拉起后台检查，在下一次新会话开头通过 `systemMessage` 展示一次性升级或已自动更新通知；
+  - **安全优先三模式与 GitHub Release 通道**：新增 `scripts/updater.py`，默认 `notify`（仅提醒不覆盖），支持切换 `auto`（后台自动更新）或 `off`（彻底关闭，支持 `AGY_PDD_AUTO_UPDATE` 等环境变量覆盖）；通过 GitHub Releases API 探测最新正式 SemVer Release，优先下载标准化归档资产 `agy-pdd-v<ver>.tar.gz`（兼容回退官方 source tarball），严格校验 HTTPS 可信 GitHub 域名/重定向目标与 TarSlip/ZipSlip 防护；
+  - **防 Tag 劫持、`SHA256SUMS.txt` 校验、隔离暂存冒烟测试与原子替换**：持久化 `knownTagCommits` 硬拦截同版本 force re-tag（含 `--force`），支持恒定时间 `SHA256SUMS.txt` 摘要校验（`AGY_PDD_REQUIRE_CHECKSUMS=1` 可强制要求）；在隔离暂存目录验证 `plugin.json`、必需运行时文件及 `scripts/handoff_mcp_server.py` 真实 stdio JSON-RPC `initialize` + `tools/list` 冒烟测试，全部通过后按文件原子 `os.replace` 替换（`plugin.json` 最后提交）；自动保护 `symlink` / `git-dirty` / `dev-source` 不被静默覆盖，并支持多实例缓存隔离与并发排他锁防 TOCTOU；
+  - **CLI 维护子命令与发版资产流水线**：在 `scripts/install.py`（并透传至 `install.sh` / `install.ps1`）新增 `update`（`--check` / `--force` / `--prompt` / `--skip-version` / `--json`）与 `config`（`--auto-update` / `--interval` / `--repo` / `--reset`）子命令；增强 `scripts/release.py`（新增 `package` 子命令生成确定性 `agy-pdd-v<ver>.tar.gz` 与 `SHA256SUMS.txt`，`publish` 自动打包上传）与 `.github/workflows/release.yml` 自动发布 Release 资产。
+- **B2 一键直达、跨仓工作区解析与全量门禁超时解耦**：支持 `run_workflow` 单步直传 `plan_content` 自动完成 Phase 0 契约校验与 `01-plan-handoff.md` 落盘；修复跨仓工作区解析并新增本地门禁环境阻塞核验与跨轮记忆；解耦全量门禁超时参数 `full_verify_timeout_seconds`（默认 240s）并增强同步/异步双分支超时自愈提示。
+
+### 优化
+- **主入口 Skill 渐进披露重构与开源双语体验升级**：将 `skills/agy-pdd/SKILL.md` 深度参考内容下沉至 `references/workflow-reference.md` 并同步修复协议超限与配置漂移；完成全仓脱敏与中英文双语 `README.md` / `README.en.md`、`SECURITY.md`、`LICENSE` 及 `install.sh` / `install.ps1` / `scripts/install.py` 跨平台一键安装体系；优化子代理排障收敛、脏工作区回传裁剪与插件检索关键词。
+
+### 修复
+- **工作流门禁与 Maven 构建探测修复**：修复门禁自愈命令未同步至 `fast` 队列的问题，补齐 `./mvnw` 校验实现并支持 Maven 父 POM JDK 版本自动探测。
+- **跨平台 CI 与单测隔离修复**：修复 Windows CI 与浅克隆下的多处兼容问题（统一补丁 LF 换行、UTF-8 编码、cmd.exe 双引号剥离、顶层 `await` 语法编译参数、`fixture_repo` 字节码缓存污染、跨版本脚本导出与轨迹扫描权限分支）。
+
+### 工程化
+- **补齐自动更新离线单元测试套件**：新增 `benchmarks/tests/test_updater.py`，完整覆盖 GitHub Release API 探测、域名/重定向白名单、TarSlip/ZipSlip 防护、Tag 劫持拦截、`SHA256SUMS.txt` 校验、隔离暂存与 MCP 实时冒烟测试、原子替换、排他锁、`SessionStart` 钩子、`install.py` 及 `release.py` 全链路回归。
+
 ## [v2.2.3] - 2026-12-26
 
 ### 新增
@@ -208,7 +228,8 @@
 ### 新增
 - 重构为 Cache-First、Tier-Routed（S/M/L）、0-Token 本地门禁与 0-Token Python Gatekeeper 双轴评审闭环架构。
 
-[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.2.3...main
+[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.3.0...main
+[v2.3.0]: https://github.com/carrot1991/agy-pdd/compare/v2.2.3...v2.3.0
 [v2.2.3]: https://github.com/carrot1991/agy-pdd/compare/v2.2.2...v2.2.3
 [v2.2.2]: https://github.com/carrot1991/agy-pdd/compare/v2.2.1...v2.2.2
 [v2.2.1]: https://github.com/carrot1991/agy-pdd/compare/v2.2.0...v2.2.1

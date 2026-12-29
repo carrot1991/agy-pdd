@@ -6,7 +6,7 @@
   <!-- plugin-badges:start -->
   <p>
     <a href="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml"><img src="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml/badge.svg" height="20" alt="CI Status" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.2.3-2563eb" height="20" alt="Release v2.2.3" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.3.0-2563eb" height="20" alt="Release v2.3.0" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
     <a href="scripts/agy_pdd_workflow.py"><img src="https://img.shields.io/badge/Python-3.10%2B%20Zero%20Deps-3776ab" height="20" alt="Python 3.10+ Zero Deps" /></a>
     <a href="#quick-start"><img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9" height="20" alt="Cross Platform" /></a>
@@ -244,11 +244,11 @@ Yes. Phase 0 records a Git baseline and file-hash snapshot of pre-existing dirty
 
 ## What's New
 
-### v2.2.3
+### v2.3.0
 
-- **Eliminated Planning→Impl→Review "Telephone-Game Contract Decay"**: Added bounded original requirement passthrough (`requirement_passthrough_max_chars=6000`, preserving signatures/constants/contracts on long PRDs) injected uniformly into Plan Critic, Work Agent, and both review axes (preserving byte-identical static prefixes), plus planner prohibition on eliding explicit public signatures with `(...)`. Lifted the 73-file `D-03` migration from `0/3` to **`3/3 PASS`**.
-- **Profile Shortcut Skills & Anti-Bypass Guardrails**: Added lightweight `/agy-pdd-lean`, `/agy-pdd-economy`, and `/agy-pdd-quality` shortcuts, enforced orchestration-loop compliance, and modularized documentation under `docs/`.
-- **High-Discrimination Suite (`D-01/D-02/D-03`), Multi-Language External Replay & New Official Baselines**: Added 3 hard probe cases and `extract-local-case` / `validate-cases` (Java/Go/Python), upgraded multi-dimensional grading (blocking precision, independent LLM recall, anti-weakening checks), and published the **`v2.2.2-discriminative`** 5-arm 13/13 PASS baseline snapshot.
+- **Zero-Dependency GitHub Release Auto-Updater**: Added a non-blocking `SessionStart` background update hook and standalone `scripts/updater.py` (`notify` by default—never silently overwrites files—with opt-in `auto` and `off` modes); fetches official GitHub Release archives and `SHA256SUMS.txt` with HTTPS host/redirect allowlists, TarSlip/ZipSlip guards, `knownTagCommits` tag-hijack protection, isolated staging + live MCP stdio smoke tests, and atomic per-file swaps; added `update` / `config` subcommands to `scripts/install.py` (`install.sh` / `install.ps1`) and automated tarball + checksum publishing in `scripts/release.py` and GitHub Actions.
+- **Workflow & Gate Resilience Upgrades**: Added one-step B2 `plan_content` passthrough, decoupled `full_verify_timeout_seconds` (240s) with sync/async timeout recovery hints, fixed cross-repo workspace resolution and self-healing verify command sync, and added Maven parent-POM JDK detection + `./mvnw` support.
+- **Progressive-Disclosure Skill Refactor & Cross-Platform CI Hardening**: Streamlined `skills/agy-pdd/SKILL.md` with on-demand `references/workflow-reference.md`, finalized bilingual docs, `SECURITY.md`, and cross-platform installers, and resolved Windows CI and shallow-clone edge cases.
 
 See **[CHANGELOG.md](CHANGELOG.md)** for full release history.
 

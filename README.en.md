@@ -6,7 +6,7 @@
   <!-- plugin-badges:start -->
   <p>
     <a href="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml"><img src="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml/badge.svg" height="20" alt="CI Status" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.3.0-2563eb" height="20" alt="Release v2.3.0" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.3.1-2563eb" height="20" alt="Release v2.3.1" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
     <a href="scripts/agy_pdd_workflow.py"><img src="https://img.shields.io/badge/Python-3.10%2B%20Zero%20Deps-3776ab" height="20" alt="Python 3.10+ Zero Deps" /></a>
     <a href="#quick-start"><img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9" height="20" alt="Cross Platform" /></a>
@@ -243,6 +243,10 @@ Yes. Phase 0 records a Git baseline and file-hash snapshot of pre-existing dirty
 ---
 
 ## What's New
+
+### v2.3.1
+
+- **Fixed `SessionStart` Hook Protojson Schema & Added Anonymous Rate-Limit Fallback**: Updated `scripts/session_start_update_hook.py` to emit Antigravity's required nested `{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}` object; added automatic fallback on unauthenticated GitHub API 403/429 rate limits via trusted `github.com/.../releases/latest` redirects and non-interactive `git ls-remote --tags` (preserving full `knownTagCommits` anti-hijack protection and `SHA256SUMS.txt` verification without `GITHUB_TOKEN`).
 
 ### v2.3.0
 

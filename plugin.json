@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-pdd",
   "displayName": "AGY PDD（反重力拼多多）",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "反重力拼多多（快、好、省）：专为 Google Antigravity 打造的零依赖全自动研发闭环插件——S/M/L 分级路由、Prefix Cache 优先、0-Token 本地门禁、独立双轴 Code Review，实测最高省 59.3% Token、提速 37.3%。",
   "logo": "assets/logo.png",
   "suggestedPrompts": [

@@ -6,7 +6,7 @@ Behavior:
   - Skips subagent/child sessions immediately with `{}`.
   - Consumes any one-time pending update notification (background auto-update success,
     new release available, or protected install-type warning) and injects it via
-    `injectSteps[0].systemMessage`.
+    `injectSteps[0].systemMessage.systemMessage`.
   - If an update check is due (respecting `intervalHours` and `lastCheckAttemptAt`
     debounce), records `lastCheckAttemptAt` first and spawns a fully detached
     `scripts/updater.py --background` subprocess without waiting (0ms wait).
@@ -127,7 +127,7 @@ def handle_session_start(
         state["pendingNotification"] = None
         state_changed = True
         if msg:
-            output = {"injectSteps": [{"systemMessage": msg}]}
+            output = {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
     should_spawn = updater.is_check_due(state, config)
     if should_spawn:

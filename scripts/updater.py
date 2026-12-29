@@ -749,6 +749,142 @@ def parse_release_payload(payload: Any) -> dict[str, Any] | None:
     }
 
 
+def _is_rate_limit_error(exc: UpdateError) -> bool:
+    msg = str(exc)
+    return "GitHub HTTP 403" in msg or "GitHub HTTP 429" in msg
+
+
+def _is_not_found_error(exc: UpdateError) -> bool:
+    return "GitHub HTTP 404" in str(exc)
+
+
+def _resolve_trusted_redirect_url(url: str, timeout: int = 20) -> str:
+    """Resolve an HTTPS redirect chain on trusted GitHub hosts without downloading large bodies."""
+    validate_trusted_url(url)
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"{PLUGIN_NAME}-updater/1.0"},
+        method="HEAD",
+    )
+    opener = _build_http_opener()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else url
+            validate_trusted_url(final_url)
+            return final_url
+    except urllib.error.HTTPError as exc:
+        raise UpdateError(f"GitHub HTTP {exc.code} for {url}: {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise UpdateError(f"Network error for {url}: {exc.reason}") from exc
+
+
+def _fetch_latest_release_via_web_redirect(
+    owner: str,
+    repo: str,
+    timeout: int = 20,
+) -> dict[str, Any] | None:
+    """Rate-limit-free fallback using https://github.com/<owner>/<repo>/releases/latest redirect."""
+    latest_url = f"https://github.com/{owner}/{repo}/releases/latest"
+    final_url = _resolve_trusted_redirect_url(latest_url, timeout=timeout)
+    parsed = urllib.parse.urlparse(final_url)
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "github.com":
+        raise SecurityError(f"Unexpected redirect host for release latest: {final_url!r}")
+
+    path = parsed.path.rstrip("/")
+    expected_prefix = f"/{owner}/{repo}/releases"
+    if path.lower() == expected_prefix.lower():
+        return None
+    tag_prefix = f"{expected_prefix}/tag/"
+    if not path.lower().startswith(tag_prefix.lower()):
+        raise UpdateError(f"Unexpected release redirect URL: {final_url}")
+
+    raw_tag = path[len(tag_prefix) :].split("/", 1)[0]
+    tag_name = urllib.parse.unquote(raw_tag).strip()
+    if not tag_name or not is_valid_semver(tag_name):
+        raise UpdateError(f"Release tag from web redirect is not a valid SemVer: {tag_name!r}")
+
+    version = normalize_semver(tag_name)
+    encoded_tag = urllib.parse.quote(tag_name, safe="")
+    html_url = f"https://github.com/{owner}/{repo}/releases/tag/{encoded_tag}"
+    archive_name = _validate_archive_filename(f"{PLUGIN_NAME}-{tag_name}.tar.gz")
+    return {
+        "tag_name": tag_name,
+        "version": version,
+        "html_url": html_url,
+        "published_at": "",
+        "target_commitish": "",
+        "tarball_url": f"https://github.com/{owner}/{repo}/archive/refs/tags/{encoded_tag}.tar.gz",
+        "fallbackSource": "web-redirect",
+        "assets": [
+            {
+                "name": archive_name,
+                "browser_download_url": f"https://github.com/{owner}/{repo}/releases/download/{encoded_tag}/{archive_name}",
+                "size": 0,
+                "speculative": True,
+            },
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": f"https://github.com/{owner}/{repo}/releases/download/{encoded_tag}/SHA256SUMS.txt",
+                "size": 0,
+                "speculative": True,
+            },
+        ],
+    }
+
+
+def _resolve_tag_commit_via_git_ls_remote(
+    owner: str,
+    repo: str,
+    tag_name: str,
+    timeout: int = 10,
+) -> str:
+    """Resolve peeled tag commit SHA via non-interactive `git ls-remote` (no GitHub API rate limit)."""
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return ""
+    repo_url = f"https://github.com/{owner}/{repo}.git"
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    try:
+        res = subprocess.run(
+            [
+                git_bin,
+                "ls-remote",
+                "--tags",
+                "--",
+                repo_url,
+                f"refs/tags/{tag_name}",
+                f"refs/tags/{tag_name}^{{}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=max(3, min(timeout, 15)),
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if res.returncode != 0 or not res.stdout.strip():
+        return ""
+
+    peeled_sha = ""
+    direct_sha = ""
+    expected_direct = f"refs/tags/{tag_name}"
+    expected_peeled = f"refs/tags/{tag_name}^{{}}"
+    for raw_line in res.stdout.splitlines():
+        parts = raw_line.strip().split()
+        if len(parts) < 2:
+            continue
+        sha, ref = parts[0].strip().lower(), parts[1].strip()
+        if not COMMIT_SHA_RE.match(sha):
+            continue
+        if ref == expected_peeled:
+            peeled_sha = sha
+        elif ref == expected_direct:
+            direct_sha = sha
+    return peeled_sha or direct_sha
+
+
 def fetch_latest_release(
     owner: str,
     repo: str,
@@ -756,8 +892,20 @@ def fetch_latest_release(
     timeout: int = 20,
 ) -> dict[str, Any] | None:
     url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
-    payload = http_get_json(url, github_token=github_token, timeout=timeout)
-    return parse_release_payload(payload)
+    try:
+        payload = http_get_json(url, github_token=github_token, timeout=timeout)
+        return parse_release_payload(payload)
+    except SecurityError:
+        raise
+    except UpdateError as exc:
+        if not _is_rate_limit_error(exc):
+            raise
+        try:
+            return _fetch_latest_release_via_web_redirect(owner, repo, timeout=timeout)
+        except SecurityError:
+            raise
+        except UpdateError:
+            raise exc
 
 
 def resolve_tag_commit(
@@ -795,6 +943,10 @@ def resolve_tag_commit(
         raise
     except UpdateError:
         pass
+
+    ls_remote_sha = _resolve_tag_commit_via_git_ls_remote(owner, repo, tag_name, timeout=timeout)
+    if ls_remote_sha:
+        return ls_remote_sha
 
     if fallback_commitish and COMMIT_SHA_RE.match(fallback_commitish.strip()):
         return fallback_commitish.strip().lower()
@@ -877,22 +1029,30 @@ def select_release_assets(release: dict[str, Any], owner: str, repo: str) -> dic
         validate_trusted_url(dl_url)
         name = _validate_archive_filename(archive_asset["name"])
         kind = "zip" if name.endswith(".zip") else "tar"
+        encoded_tag = urllib.parse.quote(tag, safe="")
         return {
             "archiveUrl": dl_url,
             "archiveName": name,
             "archiveKind": kind,
             "isAsset": True,
+            "speculativeAsset": bool(archive_asset.get("speculative")),
+            "fallbackArchiveUrl": f"https://github.com/{owner}/{repo}/archive/refs/tags/{encoded_tag}.tar.gz",
             "checksumAsset": checksum_asset,
         }
 
     encoded_tag = urllib.parse.quote(tag, safe="")
-    fallback_url = f"https://api.github.com/repos/{owner}/{repo}/tarball/{encoded_tag}"
+    if release.get("fallbackSource") == "web-redirect":
+        fallback_url = f"https://github.com/{owner}/{repo}/archive/refs/tags/{encoded_tag}.tar.gz"
+    else:
+        fallback_url = f"https://api.github.com/repos/{owner}/{repo}/tarball/{encoded_tag}"
     validate_trusted_url(fallback_url)
     return {
         "archiveUrl": fallback_url,
         "archiveName": _validate_archive_filename(f"{PLUGIN_NAME}-{tag}.tar.gz"),
         "archiveKind": "tar",
         "isAsset": False,
+        "speculativeAsset": False,
+        "fallbackArchiveUrl": "",
         "checksumAsset": checksum_asset,
     }
 
@@ -1818,29 +1978,54 @@ def perform_update(
             try:
                 parsed_checksums: dict[str, Any] | None = None
                 if checksum_asset is not None:
-                    cs_bytes, _ = http_get_bytes(
-                        checksum_asset["browser_download_url"],
-                        max_bytes=MAX_CHECKSUM_BYTES,
-                        github_token=config["githubToken"],
-                    )
                     try:
-                        cs_text = cs_bytes.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        raise ChecksumError(f"SHA256SUMS.txt is not valid UTF-8: {exc}") from exc
-                    parsed_checksums = parse_sha256sums(cs_text)
-                    verify_checksum_metadata(
-                        parsed_checksums,
-                        expected_tag=release["tag_name"],
-                        expected_commit=state.get("latestCommit") or "",
-                    )
+                        cs_bytes, _ = http_get_bytes(
+                            checksum_asset["browser_download_url"],
+                            max_bytes=MAX_CHECKSUM_BYTES,
+                            github_token=config["githubToken"],
+                        )
+                    except UpdateError as exc:
+                        if checksum_asset.get("speculative") and _is_not_found_error(exc):
+                            if config["requireChecksums"]:
+                                raise ChecksumError(
+                                    f"Release {release['tag_name']} is missing SHA256SUMS.txt "
+                                    "(required by AGY_PDD_REQUIRE_CHECKSUMS)."
+                                ) from exc
+                            cs_bytes = b""
+                        else:
+                            raise
+                    if cs_bytes:
+                        try:
+                            cs_text = cs_bytes.decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            raise ChecksumError(f"SHA256SUMS.txt is not valid UTF-8: {exc}") from exc
+                        parsed_checksums = parse_sha256sums(cs_text)
+                        verify_checksum_metadata(
+                            parsed_checksums,
+                            expected_tag=release["tag_name"],
+                            expected_commit=state.get("latestCommit") or "",
+                        )
 
-                archive_bytes, _ = http_get_bytes(
-                    assets["archiveUrl"],
-                    max_bytes=MAX_ARCHIVE_BYTES,
-                    headers={"Accept": "application/octet-stream"} if assets["isAsset"] else None,
-                    github_token=config["githubToken"],
-                    timeout=60,
-                )
+                try:
+                    archive_bytes, _ = http_get_bytes(
+                        assets["archiveUrl"],
+                        max_bytes=MAX_ARCHIVE_BYTES,
+                        headers={"Accept": "application/octet-stream"} if assets["isAsset"] else None,
+                        github_token=config["githubToken"],
+                        timeout=60,
+                    )
+                except UpdateError as exc:
+                    fallback_archive_url = str(assets.get("fallbackArchiveUrl") or "").strip()
+                    if assets.get("speculativeAsset") and fallback_archive_url and _is_not_found_error(exc):
+                        validate_trusted_url(fallback_archive_url)
+                        archive_bytes, _ = http_get_bytes(
+                            fallback_archive_url,
+                            max_bytes=MAX_ARCHIVE_BYTES,
+                            github_token=config["githubToken"],
+                            timeout=60,
+                        )
+                    else:
+                        raise
                 safe_archive_name = _validate_archive_filename(assets["archiveName"])
                 archive_path = staging_dir / safe_archive_name
                 try:

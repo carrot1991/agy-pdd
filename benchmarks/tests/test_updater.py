@@ -368,6 +368,113 @@ class TestReleaseApiAndTagHijack(unittest.TestCase):
         with mock.patch.object(updater, "http_get_json", side_effect=lambda url, **_: responses[url]):
             self.assertEqual(updater.resolve_tag_commit("carrot1991", "agy-pdd", "v2.3.0"), COMMIT_A)
 
+    def test_fetch_latest_release_rate_limit_falls_back_to_web_redirect(self) -> None:
+        with (
+            mock.patch.object(
+                updater,
+                "http_get_json",
+                side_effect=updater.UpdateError("GitHub HTTP 403 for https://api.github.com/repos/carrot1991/agy-pdd/releases/latest: rate limit exceeded"),
+            ),
+            mock.patch.object(
+                updater,
+                "_resolve_trusted_redirect_url",
+                return_value="https://github.com/carrot1991/agy-pdd/releases/tag/v2.3.1",
+            ),
+        ):
+            rel = updater.fetch_latest_release("carrot1991", "agy-pdd")
+        self.assertIsNotNone(rel)
+        assert rel is not None
+        self.assertEqual(rel["tag_name"], "v2.3.1")
+        self.assertEqual(rel["version"], "2.3.1")
+        self.assertEqual(rel["fallbackSource"], "web-redirect")
+        asset_names = [a["name"] for a in rel["assets"]]
+        self.assertIn("agy-pdd-v2.3.1.tar.gz", asset_names)
+        self.assertIn("SHA256SUMS.txt", asset_names)
+
+    def test_resolve_tag_commit_falls_back_to_git_ls_remote_peeled_sha(self) -> None:
+        fake_res = subprocess.CompletedProcess(
+            args=["git", "ls-remote"],
+            returncode=0,
+            stdout=f"{'1' * 40}\trefs/tags/v2.3.1\n{COMMIT_A}\trefs/tags/v2.3.1^{{}}\n",
+            stderr="",
+        )
+        with (
+            mock.patch.object(
+                updater,
+                "http_get_json",
+                side_effect=updater.UpdateError("GitHub HTTP 403 for api: rate limit exceeded"),
+            ),
+            mock.patch("shutil.which", return_value="/usr/bin/git"),
+            mock.patch("subprocess.run", return_value=fake_res),
+        ):
+            self.assertEqual(updater.resolve_tag_commit("carrot1991", "agy-pdd", "v2.3.1"), COMMIT_A)
+
+    def test_speculative_web_fallback_handles_missing_assets_and_enforces_require_checksums(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            plugin_dir = tmp_path / "plugin"
+            cache_dir = tmp_path / "cache"
+            _build_minimal_plugin_tree(plugin_dir, version="2.3.0")
+
+            src_v231 = tmp_path / "src_v231"
+            _build_minimal_plugin_tree(src_v231, version="2.3.1")
+            tar_path = tmp_path / "agy-pdd-v2.3.1.tar.gz"
+            _make_tar_gz(src_v231, tar_path, prefix="agy-pdd-v2.3.1")
+            tar_bytes = tar_path.read_bytes()
+
+            rel = {
+                "tag_name": "v2.3.1",
+                "version": "2.3.1",
+                "html_url": "https://github.com/carrot1991/agy-pdd/releases/tag/v2.3.1",
+                "published_at": "",
+                "target_commitish": "",
+                "fallbackSource": "web-redirect",
+                "assets": [
+                    {
+                        "name": "agy-pdd-v2.3.1.tar.gz",
+                        "browser_download_url": "https://github.com/carrot1991/agy-pdd/releases/download/v2.3.1/agy-pdd-v2.3.1.tar.gz",
+                        "size": 0,
+                        "speculative": True,
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": "https://github.com/carrot1991/agy-pdd/releases/download/v2.3.1/SHA256SUMS.txt",
+                        "size": 0,
+                        "speculative": True,
+                    },
+                ],
+            }
+
+            def fake_get(url: str, **_kwargs: object) -> tuple[bytes, str]:
+                if url.endswith("/releases/download/v2.3.1/SHA256SUMS.txt"):
+                    raise updater.UpdateError(f"GitHub HTTP 404 for {url}: Not Found")
+                if url.endswith("/releases/download/v2.3.1/agy-pdd-v2.3.1.tar.gz"):
+                    raise updater.UpdateError(f"GitHub HTTP 404 for {url}: Not Found")
+                if url.endswith("/archive/refs/tags/v2.3.1.tar.gz"):
+                    return tar_bytes, url
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            # When AGY_PDD_REQUIRE_CHECKSUMS=1, missing speculative SHA256SUMS.txt fails closed
+            with (
+                mock.patch.dict(os.environ, {"AGY_PDD_REQUIRE_CHECKSUMS": "1"}, clear=False),
+                mock.patch.object(updater, "fetch_latest_release", return_value=rel),
+                mock.patch.object(updater, "resolve_tag_commit", return_value=COMMIT_A),
+                mock.patch.object(updater, "http_get_bytes", side_effect=fake_get),
+            ):
+                with self.assertRaises(updater.ChecksumError):
+                    updater.perform_update(plugin_dir=plugin_dir, cache_dir=cache_dir, run_smoke_test=False)
+
+            # Without AGY_PDD_REQUIRE_CHECKSUMS, missing speculative assets fall back to official source tarball
+            with (
+                mock.patch.dict(os.environ, {"AGY_PDD_REQUIRE_CHECKSUMS": "0"}, clear=False),
+                mock.patch.object(updater, "fetch_latest_release", return_value=rel),
+                mock.patch.object(updater, "resolve_tag_commit", return_value=COMMIT_A),
+                mock.patch.object(updater, "http_get_bytes", side_effect=fake_get),
+            ):
+                res = updater.perform_update(plugin_dir=plugin_dir, cache_dir=cache_dir, run_smoke_test=False)
+                self.assertEqual(res["status"], "updated")
+                self.assertEqual(updater.read_plugin_version(plugin_dir), "2.3.1")
+
     def test_tag_hijack_blocked_and_cap_at_24(self) -> None:
         state: dict = {"knownTagCommits": {}}
         for i in range(30):
@@ -821,7 +928,9 @@ class TestSessionStartHook(unittest.TestCase):
                 spawner=spawned.append,
             )
             self.assertIn("injectSteps", out1)
-            msg = out1["injectSteps"][0]["systemMessage"]
+            msg_obj = out1["injectSteps"][0]["systemMessage"]
+            self.assertIsInstance(msg_obj, dict)
+            msg = msg_obj["systemMessage"]
             self.assertIn("2.3.0", msg)
             self.assertIn("https://github.com/carrot1991/agy-pdd/releases/tag/v2.3.0", msg)
             self.assertEqual(len(spawned), 1)

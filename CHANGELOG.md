@@ -9,6 +9,13 @@
 
 ## [Unreleased]
 
+## [v2.3.1] - 2026-12-29
+
+### 修复
+- **修复 `SessionStart` 更新通知输出格式以严格符合 Antigravity protojson 契约**：`scripts/session_start_update_hook.py` 注入步骤由纯字符串 `{"systemMessage": "..."}` 修正为官方嵌套对象 `{"systemMessage": {"systemMessage": "..."}}`，确保新开会话能够正常反序列化并展示一次性升级/已自动更新提示。
+- **新增匿名 GitHub API 限流（403/429）无缝回退通道**：当未配置 `GITHUB_TOKEN` 且出口 IP 触发 `api.github.com` 限流时，`scripts/updater.py` 自动回退至可信 HTTPS `github.com/<owner>/<repo>/releases/latest` 重定向探测最新版本，并通过非交互式 `git ls-remote --tags` 解析真实 peeled commit SHA（完整保留 `knownTagCommits` 防劫持保护与 `SHA256SUMS.txt` 强制校验语义；缺失自定义资产时安全回退官方 source tarball）。
+- **补齐回归测试**：在 `benchmarks/tests/test_updater.py` 补齐 `SessionStart` 嵌套契约断言与匿名 403/429 Web 重定向、`git ls-remote` 及推测资产 404 回退单测（40/40 通过）。
+
 ## [v2.3.0] - 2026-12-29
 
 ### 新增
@@ -228,7 +235,8 @@
 ### 新增
 - 重构为 Cache-First、Tier-Routed（S/M/L）、0-Token 本地门禁与 0-Token Python Gatekeeper 双轴评审闭环架构。
 
-[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.3.0...main
+[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.3.1...main
+[v2.3.1]: https://github.com/carrot1991/agy-pdd/compare/v2.3.0...v2.3.1
 [v2.3.0]: https://github.com/carrot1991/agy-pdd/compare/v2.2.3...v2.3.0
 [v2.2.3]: https://github.com/carrot1991/agy-pdd/compare/v2.2.2...v2.2.3
 [v2.2.2]: https://github.com/carrot1991/agy-pdd/compare/v2.2.1...v2.2.2

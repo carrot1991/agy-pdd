@@ -6,7 +6,7 @@
   <!-- plugin-badges:start -->
   <p>
     <a href="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml"><img src="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml/badge.svg" height="20" alt="CI Status" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.3.0-2563eb" height="20" alt="Release v2.3.0" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.3.1-2563eb" height="20" alt="Release v2.3.1" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
     <a href="scripts/agy_pdd_workflow.py"><img src="https://img.shields.io/badge/Python-3.10%2B%20Zero%20Deps-3776ab" height="20" alt="Python 3.10+ Zero Deps" /></a>
     <a href="#30-秒快速上手"><img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9" height="20" alt="Cross Platform" /></a>
@@ -247,6 +247,10 @@ python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py uninstall
 ---
 
 ## 最新动态
+
+### v2.3.1
+
+- **修复 `SessionStart` 通知嵌套格式与匿名 API 限流回退**：修正 `scripts/session_start_update_hook.py` 输出为 Antigravity 官方 protojson 嵌套结构 `{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}`；新增 `api.github.com` 匿名 403/429 限流自动回退（通过可信 `github.com/.../releases/latest` 重定向与 `git ls-remote --tags` 无 Token 完成版本探测、peeled commit 防劫持与 `SHA256SUMS.txt` 校验）。
 
 ### v2.3.0
 

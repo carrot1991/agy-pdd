@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity Stop lifecycle hook enforcing the blocking review gate (v2.3.0).
+"""Antigravity Stop lifecycle hook enforcing the blocking review gate (v2.3.1).
 
 Reads camelCase JSON event context on stdin and writes JSON to stdout (exit 0).
 Prevents premature completion when the active workflow in `<cwd>/.handoff/.active-workflow.json`

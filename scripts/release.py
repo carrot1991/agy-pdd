@@ -8,7 +8,8 @@ Subcommands:
                         and optionally run `scripts/validate_plugin.py`.
   bump <target>         Bump version (major|minor|patch|X.Y.Z) across synced files & CHANGELOG.md.
   notes [tag]           Print extracted Markdown release notes for a tag (default: v<plugin.json version>).
-  publish               Validate, create/push annotated tag `vX.Y.Z`, and create/update Release
+  package [tag]         Build standardized release tarball (`agy-pdd-vX.Y.Z.tar.gz`) and `SHA256SUMS.txt`.
+  publish               Validate, create/push annotated tag `vX.Y.Z`, build assets, and create/update Release
                         on GitHub (default), GitLab, or both (`--target github|gitlab|all`).
   sync-gitlab-releases  Ensure all local `v*` git tags have matching GitLab Releases from CHANGELOG.md.
 """
@@ -17,12 +18,16 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import gzip
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,11 +35,19 @@ from pathlib import Path
 from typing import Any
 
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+from updater import RUNTIME_ITEMS, _sha256_file  # noqa: E402
+
+
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = PLUGIN_ROOT / "plugin.json"
 CHANGELOG_PATH = PLUGIN_ROOT / "CHANGELOG.md"
 LOCAL_RELEASE_ENV_PATH = Path.home() / ".config" / "agy-pdd" / "release.env"
 SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+DEFAULT_DIST_DIR = PLUGIN_ROOT / "dist"
+PACKAGE_IGNORE_NAMES = frozenset({"__pycache__", ".DS_Store", ".handoff"})
 
 # Files whose version markers are kept in lockstep with plugin.json
 SYNC_RULES: list[tuple[str, str, str]] = [
@@ -249,22 +262,204 @@ def github_api(
         return exc.code, parsed
 
 
+def collect_runtime_files(root: Path | None = None) -> list[Path]:
+    """Return sorted relative POSIX paths for all runtime files packaged into a release."""
+    base = root if root is not None else PLUGIN_ROOT
+    files: list[Path] = []
+    for rel in RUNTIME_ITEMS:
+        item = base / rel
+        if not item.exists() or item.is_symlink():
+            continue
+        if item.is_file():
+            files.append(Path(rel))
+            continue
+        if item.is_dir():
+            for dirpath, dirnames, filenames in os.walk(item):
+                dirnames[:] = sorted(d for d in dirnames if d not in PACKAGE_IGNORE_NAMES)
+                for fname in sorted(filenames):
+                    if fname in PACKAGE_IGNORE_NAMES or fname.endswith(".pyc"):
+                        continue
+                    full = Path(dirpath) / fname
+                    if full.is_symlink() or not full.is_file():
+                        continue
+                    files.append(full.relative_to(base))
+    return sorted(files, key=lambda p: p.as_posix())
+
+
+def get_commit_sha(ref: str = "HEAD", root: Path | None = None) -> str:
+    base = root if root is not None else PLUGIN_ROOT
+    res = subprocess.run(
+        ["git", "rev-parse", f"{ref}^{{commit}}"],
+        cwd=str(base),
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return ""
+    sha = res.stdout.strip().lower()
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
+
+
+def build_release_archive(tag: str, output_dir: Path | None = None, root: Path | None = None) -> Path:
+    """Create a deterministic `agy-pdd-<tag>.tar.gz` release archive containing runtime files."""
+    base = root if root is not None else PLUGIN_ROOT
+    out_dir = Path(output_dir) if output_dir is not None else DEFAULT_DIST_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    archive_name = f"agy-pdd-{tag}.tar.gz"
+    archive_path = out_dir / archive_name
+    prefix = f"agy-pdd-{tag}"
+    runtime_files = collect_runtime_files(base)
+
+    with archive_path.open("wb") as raw_fh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+            with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.GNU_FORMAT) as tf:
+                for rel in runtime_files:
+                    src = base / rel
+                    data = src.read_bytes()
+                    info = tarfile.TarInfo(name=f"{prefix}/{rel.as_posix()}")
+                    info.size = len(data)
+                    info.mtime = 0
+                    info.uid = 0
+                    info.gid = 0
+                    info.uname = ""
+                    info.gname = ""
+                    src_mode = stat.S_IMODE(src.stat().st_mode)
+                    info.mode = 0o755 if (src_mode & 0o111) else 0o644
+                    tf.addfile(info, fileobj=_BytesReader(data))
+
+    return archive_path
+
+
+class _BytesReader:
+    """Minimal seekable-less readable stream wrapper for tarfile.addfile."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._pos = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunk = self._data[self._pos :]
+            self._pos = len(self._data)
+            return chunk
+        chunk = self._data[self._pos : self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+
+def build_sha256sums(
+    tag: str,
+    commit_sha: str = "",
+    archive_path: Path | None = None,
+    output_dir: Path | None = None,
+    root: Path | None = None,
+) -> Path:
+    """Generate `SHA256SUMS.txt` with `# tag:` / `# commit:` metadata, archive, and runtime file digests."""
+    base = root if root is not None else PLUGIN_ROOT
+    out_dir = Path(output_dir) if output_dir is not None else DEFAULT_DIST_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines = [f"# tag: {tag}"]
+    resolved_commit = (
+        commit_sha.strip().lower()
+        if commit_sha
+        else (get_commit_sha(tag, root=base) or get_commit_sha("HEAD", root=base))
+    )
+    if resolved_commit:
+        if not re.fullmatch(r"[0-9a-f]{40}", resolved_commit):
+            raise SystemExit(f"Invalid commit SHA for SHA256SUMS.txt: {commit_sha!r}")
+        lines.append(f"# commit: {resolved_commit}")
+    if archive_path is not None and archive_path.is_file():
+        lines.append(f"{_sha256_file(archive_path)}  {archive_path.name}")
+    for rel in collect_runtime_files(base):
+        lines.append(f"{_sha256_file(base / rel)}  {rel.as_posix()}")
+    checksums_path = out_dir / "SHA256SUMS.txt"
+    checksums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return checksums_path
+
+
+def build_release_artifacts(
+    tag: str,
+    output_dir: Path | None = None,
+    commit_sha: str = "",
+    root: Path | None = None,
+) -> tuple[Path, Path]:
+    if not tag.startswith("v"):
+        tag = f"v{tag}"
+    archive_path = build_release_archive(tag, output_dir=output_dir, root=root)
+    checksums_path = build_sha256sums(
+        tag,
+        commit_sha=commit_sha,
+        archive_path=archive_path,
+        output_dir=output_dir,
+        root=root,
+    )
+    return archive_path, checksums_path
+
+
+def _upload_github_release_assets(
+    token: str,
+    repo_slug: str,
+    release_id: int,
+    asset_paths: list[Path],
+) -> None:
+    if not asset_paths:
+        return
+    _, existing_assets = github_api(token, "GET", f"/repos/{repo_slug}/releases/{release_id}/assets")
+    existing_by_name: dict[str, int] = {}
+    if isinstance(existing_assets, list):
+        for item in existing_assets:
+            if isinstance(item, dict) and item.get("name") and item.get("id"):
+                existing_by_name[str(item["name"])] = int(item["id"])
+
+    for asset_path in asset_paths:
+        name = asset_path.name
+        if name in existing_by_name:
+            old_id = existing_by_name[name]
+            d_status, d_body = github_api(token, "DELETE", f"/repos/{repo_slug}/releases/assets/{old_id}")
+            if d_status not in (200, 204):
+                raise SystemExit(f"Failed to replace existing release asset {name}: HTTP {d_status} {d_body}")
+
+        encoded_name = urllib.parse.quote(name, safe="")
+        upload_url = f"https://uploads.github.com/repos/{repo_slug}/releases/{release_id}/assets?name={encoded_name}"
+        content_type = "application/gzip" if name.endswith(".tar.gz") else "text/plain; charset=utf-8"
+        data = asset_path.read_bytes()
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": content_type,
+            "Content-Length": str(len(data)),
+            "User-Agent": "agy-pdd-release",
+        }
+        req = urllib.request.Request(upload_url, data=data, method="POST", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                if resp.status not in (200, 201):
+                    raise SystemExit(f"Failed to upload release asset {name}: HTTP {resp.status}")
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise SystemExit(f"Failed to upload release asset {name}: HTTP {exc.code} {body}") from exc
+
+
 def upsert_github_release(
     repo_slug: str,
     tag_name: str,
     description: str,
+    asset_paths: list[Path] | None = None,
     dry_run: bool = False,
 ) -> str:
     title = f"AGY PDD {tag_name}"
+    assets = [Path(p) for p in (asset_paths or []) if Path(p).is_file()]
     if dry_run:
-        return f"[dry-run] Would upsert GitHub release {tag_name} ({title}) on {repo_slug}"
+        asset_note = f" with assets {[p.name for p in assets]}" if assets else ""
+        return f"[dry-run] Would upsert GitHub release {tag_name} ({title}) on {repo_slug}{asset_note}"
 
     token = get_config_value("GITHUB_TOKEN") or get_config_value("GH_TOKEN")
     if token:
         encoded_tag = urllib.parse.quote(tag_name, safe="")
         status, existing = github_api(token, "GET", f"/repos/{repo_slug}/releases/tags/{encoded_tag}")
         if status == 200 and isinstance(existing, dict) and existing.get("id"):
-            rel_id = existing["id"]
+            rel_id = int(existing["id"])
             u_status, u_body = github_api(
                 token,
                 "PATCH",
@@ -273,7 +468,8 @@ def upsert_github_release(
             )
             if u_status not in (200, 201):
                 raise SystemExit(f"Failed to update GitHub release {tag_name}: HTTP {u_status} {u_body}")
-            return f"Updated GitHub release {tag_name}"
+            _upload_github_release_assets(token, repo_slug, rel_id, assets)
+            return f"Updated GitHub release {tag_name}" + (f" ({len(assets)} assets uploaded)" if assets else "")
 
         c_status, c_body = github_api(
             token,
@@ -281,9 +477,11 @@ def upsert_github_release(
             f"/repos/{repo_slug}/releases",
             {"tag_name": tag_name, "name": title, "body": description},
         )
-        if c_status not in (200, 201):
+        if c_status not in (200, 201) or not isinstance(c_body, dict) or not c_body.get("id"):
             raise SystemExit(f"Failed to create GitHub release {tag_name}: HTTP {c_status} {c_body}")
-        return f"Created GitHub release {tag_name}"
+        rel_id = int(c_body["id"])
+        _upload_github_release_assets(token, repo_slug, rel_id, assets)
+        return f"Created GitHub release {tag_name}" + (f" ({len(assets)} assets uploaded)" if assets else "")
 
     gh_bin = shutil.which("gh")
     if not gh_bin:
@@ -301,13 +499,28 @@ def upsert_github_release(
             cwd=str(PLUGIN_ROOT),
             check=True,
         )
+        if assets:
+            subprocess.run(
+                [gh_bin, "release", "upload", tag_name, *[str(p) for p in assets], "-R", repo_slug, "--clobber"],
+                cwd=str(PLUGIN_ROOT),
+                check=True,
+            )
         return f"Updated GitHub release {tag_name} via gh CLI"
 
-    subprocess.run(
-        [gh_bin, "release", "create", tag_name, "-R", repo_slug, "--title", title, "--notes", description],
-        cwd=str(PLUGIN_ROOT),
-        check=True,
-    )
+    create_cmd = [
+        gh_bin,
+        "release",
+        "create",
+        tag_name,
+        *[str(p) for p in assets],
+        "-R",
+        repo_slug,
+        "--title",
+        title,
+        "--notes",
+        description,
+    ]
+    subprocess.run(create_cmd, cwd=str(PLUGIN_ROOT), check=True)
     return f"Created GitHub release {tag_name} via gh CLI"
 
 
@@ -390,6 +603,35 @@ def cmd_check(args: argparse.Namespace) -> int:
         res = subprocess.run([sys.executable, str(PLUGIN_ROOT / "scripts" / "validate_plugin.py")], cwd=str(PLUGIN_ROOT))
         if res.returncode != 0:
             return res.returncode
+    return 0
+
+
+def cmd_package(args: argparse.Namespace) -> int:
+    ver = read_manifest_version()
+    tag = args.tag or f"v{ver}"
+    if not tag.startswith("v"):
+        tag = f"v{tag}"
+    out_dir = Path(args.output_dir) if args.output_dir else DEFAULT_DIST_DIR
+    archive_path, checksums_path = build_release_artifacts(
+        tag,
+        output_dir=out_dir,
+        commit_sha=args.commit or "",
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "tag": tag,
+                    "archive": str(archive_path),
+                    "checksums": str(checksums_path),
+                    "archiveSha256": _sha256_file(archive_path),
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"Built release archive: {archive_path}")
+        print(f"Generated checksums:   {checksums_path}")
     return 0
 
 
@@ -528,7 +770,32 @@ def cmd_publish(args: argparse.Namespace) -> int:
     if not args.skip_release_api:
         if "github" in targets:
             repo_slug = infer_github_repo_slug(args.remote)
-            print(upsert_github_release(repo_slug, tag, notes, dry_run=args.dry_run))
+            if args.skip_assets:
+                print(upsert_github_release(repo_slug, tag, notes, dry_run=args.dry_run))
+            elif args.output_dir:
+                out_dir = Path(args.output_dir)
+                archive_path, checksums_path = build_release_artifacts(tag, output_dir=out_dir)
+                print(
+                    upsert_github_release(
+                        repo_slug,
+                        tag,
+                        notes,
+                        asset_paths=[archive_path, checksums_path],
+                        dry_run=args.dry_run,
+                    )
+                )
+            else:
+                with tempfile.TemporaryDirectory(prefix="agy-pdd-release-") as tmp_dir:
+                    archive_path, checksums_path = build_release_artifacts(tag, output_dir=Path(tmp_dir))
+                    print(
+                        upsert_github_release(
+                            repo_slug,
+                            tag,
+                            notes,
+                            asset_paths=[archive_path, checksums_path],
+                            dry_run=args.dry_run,
+                        )
+                    )
         if "gitlab" in targets:
             _, project_path = infer_gitlab_project_url(args.gitlab_remote)
             base_url, token = load_gitlab_credentials(args.gitlab_remote)
@@ -580,11 +847,20 @@ def main() -> int:
     p_notes.add_argument("tag", nargs="?", default="", help="Tag name (default: v<plugin.json version>)")
     p_notes.set_defaults(func=cmd_notes)
 
+    p_pkg = sub.add_parser("package", help="Build standardized release archive and SHA256SUMS.txt")
+    p_pkg.add_argument("tag", nargs="?", default="", help="Tag name (default: v<plugin.json version>)")
+    p_pkg.add_argument("--output-dir", default="dist", help="Output directory for release artifacts (default: dist)")
+    p_pkg.add_argument("--commit", default="", help="Explicit commit SHA metadata for SHA256SUMS.txt")
+    p_pkg.add_argument("--json", action="store_true", help="Output artifact paths as JSON")
+    p_pkg.set_defaults(func=cmd_package)
+
     p_pub = sub.add_parser("publish", help="Validate, tag, push, and create/update Release")
     p_pub.add_argument("--version", default="", help="Override tag version (defaults to v<plugin.json version>)")
     p_pub.add_argument("--target", choices=("github", "gitlab", "all"), default="github", help="Release target(s)")
     p_pub.add_argument("--remote", default="origin", help="GitHub remote name (default: origin)")
     p_pub.add_argument("--gitlab-remote", default="gitlab", help="GitLab mirror remote name (default: gitlab)")
+    p_pub.add_argument("--output-dir", default="", help="Optional directory to keep built release assets")
+    p_pub.add_argument("--skip-assets", action="store_true", help="Do not build/upload tarball and SHA256SUMS.txt")
     p_pub.add_argument("--dry-run", action="store_true", help="Preview actions without mutating git or remotes")
     p_pub.add_argument("--skip-validate", action="store_true", help="Skip running scripts/validate_plugin.py")
     p_pub.add_argument("--skip-push", action="store_true", help="Do not run git push before creating Release")

@@ -53,37 +53,18 @@ jobs:
         run: |
           python3 scripts/release.py notes "$TAG_NAME" > /tmp/release-notes.md
 
-      - name: Generate SHA256SUMS.txt
+      - name: Build release archive and SHA256SUMS.txt
         run: |
-          python3 - <<'PY'
-          import hashlib
-          from pathlib import Path
-
-          files = sorted(
-              p for p in (
-                  list(Path(".").glob("*.json"))
-                  + [Path("install.sh"), Path("install.ps1"), Path("LICENSE")]
-                  + list(Path("scripts").glob("*.py"))
-                  + list(Path("agents").glob("*.md"))
-                  + list(Path("rules").glob("*.md"))
-                  + list(Path("skills").glob("*/SKILL.md"))
-              )
-              if p.is_file()
-          )
-          lines = []
-          for p in files:
-              digest = hashlib.sha256(p.read_bytes()).hexdigest()
-              lines.append(f"{digest}  {p.as_posix()}")
-          Path("SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-          print(f"Generated SHA256SUMS.txt for {len(lines)} files")
-          PY
+          python3 scripts/release.py package "$TAG_NAME" --output-dir dist --commit "${GITHUB_SHA}"
 
       - name: Publish or Update GitHub Release
         run: |
           TITLE="AGY PDD ${TAG_NAME}"
+          ARCHIVE="dist/agy-pdd-${TAG_NAME}.tar.gz"
+          CHECKSUMS="dist/SHA256SUMS.txt"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release edit "$TAG_NAME" --title "$TITLE" --notes-file /tmp/release-notes.md
-            gh release upload "$TAG_NAME" SHA256SUMS.txt --clobber
+            gh release upload "$TAG_NAME" "$ARCHIVE" "$CHECKSUMS" --clobber
           else
-            gh release create "$TAG_NAME" SHA256SUMS.txt --title "$TITLE" --notes-file /tmp/release-notes.md
+            gh release create "$TAG_NAME" "$ARCHIVE" "$CHECKSUMS" --title "$TITLE" --notes-file /tmp/release-notes.md
           fi

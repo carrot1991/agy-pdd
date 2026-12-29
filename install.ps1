@@ -9,13 +9,24 @@
 .EXAMPLE
   .\install.ps1 -Ref v2.2.3
   .\install.ps1 -Uninstall
+  .\install.ps1 update --check
+  .\install.ps1 update --prompt
+  .\install.ps1 config --auto-update notify
+
+.NOTES
+  Because [CmdletBinding()] enables PowerShell common parameters (-InformationAction /
+  -InformationVariable), use `.\install.ps1 update --prompt` instead of `-i`.
 #>
 
 [CmdletBinding()]
 param(
+  [Parameter(Position = 0)]
+  [string]$Command = "",
   [string]$Ref = "main",
   [switch]$Uninstall,
-  [switch]$SkipValidate
+  [switch]$SkipValidate,
+  [Parameter(ValueFromRemainingArguments = $true)]
+  [string[]]$RestArgs = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,6 +56,21 @@ foreach ($candidate in @("python", "python3", "py")) {
 }
 if (-not $PythonCmd) {
   throw "Python 3.10+ is required to install and run agy-pdd. Please install Python from https://www.python.org/downloads/."
+}
+
+if ($Command -in @("update", "config")) {
+  $ScriptDirFwd = if ($PSScriptRoot) { $PSScriptRoot } else { "" }
+  $InstallPy = $null
+  if ($ScriptDirFwd -and (Test-Path -LiteralPath (Join-Path $ScriptDirFwd "scripts\install.py"))) {
+    $InstallPy = Join-Path $ScriptDirFwd "scripts\install.py"
+  } elseif (Test-Path -LiteralPath (Join-Path $TargetDir "scripts\install.py")) {
+    $InstallPy = Join-Path $TargetDir "scripts\install.py"
+  }
+  if (-not $InstallPy) {
+    throw "scripts\install.py not found (run from checkout or install agy-pdd first)."
+  }
+  & $PythonCmd $InstallPy $Command @RestArgs
+  exit $LASTEXITCODE
 }
 
 $ExtraArgs = @()

@@ -120,3 +120,50 @@
 - **修复全部 P2**：传入 `p2_fix_all=True`（≤2 项默认自动降档 `Helium Medium` 锁模修复，增量复审后自动收尾）
 - **修复指定 P2**：传入 `p2_fix_items=["P2-1", "P2-3"]`
 - **跳过 P2 直接收尾**：传入 `closeout_only=True` 直达 Phase 6 自动提交、推送与清理
+
+---
+
+## GitHub Release 自动更新配置
+
+`agy-pdd` 内置零外部依赖（纯 Python 标准库）的 GitHub Release 自动更新机制：
+
+- **零延迟 `SessionStart` 钩子**：`hooks.json` 注册 `./scripts/session_start_update_hook.py`（全链路 fail-open，跳过子代理会话），仅消费一次性通知（通过 `injectSteps[0].systemMessage`），按检查间隔（默认 `4` 小时）与 `lastCheckAttemptAt` 防抖（`min(interval, 5 分钟)`）拉起完全分离的 `--background` 子进程并立即退出。
+- **三种更新模式**（默认 `notify`）：
+  - `notify`：后台仅检查 GitHub Release 新版本并记录状态，下次会话开头一次性提醒，绝不静默覆盖本地文件。
+  - `auto`：经安全校验 + 隔离暂存 + 实时 MCP stdio `initialize`/`tools/list` 冒烟测试后原子替换本地文件（`plugin.json` 最后提交）。对 `symlink`、`git-dirty`、`dev-source` 安装类型绝不静默覆盖。
+  - `off`：关闭全部后台更新检查。
+- **安全与完整性校验**：严格限制 HTTPS 可信 GitHub 域名（含重定向并剥离跨域 `Authorization`）、防御 TarSlip/ZipSlip 与软链接/设备文件、持久化 `knownTagCommits`（最多 24 条）防 Tag 劫持（`--force` 不可绕过），并支持 `SHA256SUMS.txt` 元数据（`# tag:`/`# commit:`）与 `hmac.compare_digest` 摘要校验。
+- **状态隔离**：默认目录 `~/.gemini/cache/agy-pdd`；非默认安装目录按规范化路径 SHA-256 前 16 位隔离到 `installs/<key>/`。
+
+### 维护命令
+
+```bash
+# 通过 install.py（或 ./install.sh / .\install.ps1 透传）
+python3 scripts/install.py update --check [--json]
+python3 scripts/install.py update --prompt          # 交互 [y]es/[n]o/[s]kip（PowerShell 请用 --prompt，避免 -i 与公共参数冲突）
+python3 scripts/install.py update --force [--skip-validate]
+python3 scripts/install.py update --skip-version 2.3.0
+python3 scripts/install.py update --skip-version none
+python3 scripts/install.py config
+python3 scripts/install.py config --auto-update notify|auto|off --interval 4 --repo https://github.com/carrot1991/agy-pdd
+python3 scripts/install.py config --reset
+
+# 或直接调用独立更新器脚本
+python3 scripts/updater.py --check --json
+python3 scripts/updater.py --skip-version 2.3.0
+python3 scripts/updater.py --clear-skip
+
+# 发版打包标准化归档与 SHA256SUMS.txt
+python3 scripts/release.py package v2.2.3 --output-dir dist
+```
+
+### 环境变量覆盖
+
+| 环境变量 | 说明 | 默认值 |
+|---|---|---|
+| `AGY_PDD_AUTO_UPDATE` | 更新模式：`notify` / `auto` / `off` | `notify` |
+| `AGY_PDD_UPDATE_INTERVAL_HOURS` | 后台检查间隔（小时） | `4` |
+| `AGY_PDD_REPO` | GitHub 仓库 URL 或 `owner/repo` | `https://github.com/carrot1991/agy-pdd` |
+| `AGY_PDD_CACHE_DIR` | 缓存与状态目录 | `~/.gemini/cache/agy-pdd` |
+| `AGY_PDD_REQUIRE_CHECKSUMS` | 设为 `1` 时强制要求 Release 附带并通过 `SHA256SUMS.txt` | `0` |
+| `GITHUB_TOKEN` | 可选，用于缓解 GitHub API 匿名限流（跨域重定向自动剥离） | 空 |

@@ -5,6 +5,8 @@
 # Local source install (symlink):
 #   ./install.sh
 # Options:
+#   update [args...]     Forward update subcommand to scripts/install.py
+#   config [args...]     Forward config subcommand to scripts/install.py
 #   --ref <branch|tag>   Install a specific branch or tag (default: main)
 #   --copy               Copy runtime files instead of symlinking when run from a local checkout
 #   --uninstall          Remove agy-pdd from ~/.gemini/config/plugins/agy-pdd
@@ -18,6 +20,29 @@ LEGACY_PLUGIN_NAME="plan-dev-review"
 GLOBAL_PLUGINS_DIR="${HOME}/.gemini/config/plugins"
 TARGET_PATH="${GLOBAL_PLUGINS_DIR}/${PLUGIN_NAME}"
 LEGACY_PATH="${GLOBAL_PLUGINS_DIR}/${LEGACY_PLUGIN_NAME}"
+
+# Forward maintenance subcommands (`update`, `config`) directly to scripts/install.py
+if [ $# -gt 0 ] && { [ "$1" = "update" ] || [ "$1" = "config" ]; }; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "Error: python3 (3.10+) is required to run agy-pdd." >&2
+    exit 1
+  fi
+  INSTALL_PY=""
+  if [ -n "${0:-}" ] && [ -f "$0" ]; then
+    CANDIDATE_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+    if [ -f "${CANDIDATE_DIR}/scripts/install.py" ]; then
+      INSTALL_PY="${CANDIDATE_DIR}/scripts/install.py"
+    fi
+  fi
+  if [ -z "$INSTALL_PY" ] && [ -f "${TARGET_PATH}/scripts/install.py" ]; then
+    INSTALL_PY="${TARGET_PATH}/scripts/install.py"
+  fi
+  if [ -z "$INSTALL_PY" ]; then
+    echo "Error: scripts/install.py not found (run from checkout or install agy-pdd first)." >&2
+    exit 1
+  fi
+  exec python3 "$INSTALL_PY" "$@"
+fi
 
 REF="main"
 UNINSTALL=0
@@ -41,7 +66,7 @@ while [ $# -gt 0 ]; do
       SKIP_VALIDATE=1
       ;;
     -h|--help)
-      sed -n '2,12p' "$0" 2>/dev/null || true
+      sed -n '2,14p' "$0" 2>/dev/null || true
       exit 0
       ;;
     *)

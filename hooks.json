@@ -8,5 +8,15 @@
         "timeout": 10
       }
     ]
+  },
+  "auto-update-check": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/session_start_update_hook.py",
+        "timeout": 5
+      }
+    ]
   }
 }

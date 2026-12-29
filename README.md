@@ -128,9 +128,14 @@ cd agy-pdd
 ./install.sh
 ```
 
-**随时更新或卸载：**
+**随时更新、配置或卸载：**
 ```bash
-python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py update
+# 检查并更新至最新 GitHub Release（默认仅通知提醒，安全优先）
+python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py update --check
+python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py update --prompt
+# 切换更新模式：notify（默认）/ auto / off
+python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py config --auto-update notify
+# 卸载
 python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py uninstall
 ```
 
@@ -212,7 +217,7 @@ python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py uninstall
 <details>
 <summary><strong>会上传我的源代码或收集遥测数据吗？</strong></summary>
 
-**完全不会。** AGY PDD 由纯 Python 标准库实现，零第三方依赖、零遥测、零外部网络请求（仅通过你本地的 Antigravity 运行时调用你自己的模型额度）。安全边界详见 [SECURITY.md](SECURITY.md)。
+**完全不会。** AGY PDD 由纯 Python 标准库实现，零第三方依赖、零遥测、绝不上传源代码（研发工作流本身完全本地运行，仅通过你本地的 Antigravity 运行时调用你自己的模型额度；后台 GitHub Release 更新检查仅访问公开 Release 元数据，默认 `notify` 只提醒不覆盖，也可随时 `install.py config --auto-update off` 关闭）。详见 **[参数配置与自动更新](docs/configuration.md#github-release-自动更新配置)** 与 [SECURITY.md](SECURITY.md)。
 
 </details>
 

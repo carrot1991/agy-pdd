@@ -126,9 +126,14 @@ cd agy-pdd
 ./install.sh
 ```
 
-**Update or Uninstall anytime:**
+**Update, Configure, or Uninstall anytime:**
 ```bash
-python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py update
+# Check and update via GitHub Releases (defaults to notify-only mode)
+python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py update --check
+python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py update --prompt
+# Configure auto-update mode: notify (default) | auto | off
+python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py config --auto-update notify
+# Uninstall
 python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py uninstall
 ```
 
@@ -210,7 +215,7 @@ AGY PDD is **language-agnostic** and verified across Python, Java (JDK 8/17), Go
 <details>
 <summary><strong>Does it send my code to external servers or require extra API keys?</strong></summary>
 
-**No.** AGY PDD is pure Python 3.10+ stdlib with zero third-party packages, zero telemetry, and zero external network calls. All model calls go strictly through your local Google Antigravity runtime. See [SECURITY.md](SECURITY.md) for details.
+**No.** AGY PDD is pure Python stdlib with zero third-party packages, zero telemetry, and never uploads your code. All workflow execution stays local through your Antigravity runtime; the background GitHub Release update check only reads public release metadata (default `notify` mode never overwrites files) and can be disabled anytime with `install.py config --auto-update off`. See **[Configuration & Auto-Update](docs/configuration.md#github-release-自动更新配置)** and [SECURITY.md](SECURITY.md).
 
 </details>
 

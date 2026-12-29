@@ -8,13 +8,13 @@ description: >-
 
 # AGY PDD 极致质量档快捷入口（`/agy-pdd-quality` → `profile="quality"`）
 
-本指令等价于显式指定 `profile="quality"` 的 `/agy-pdd` 全自动研发闭环，适用于核心架构重构、并发/安全/资金链路等高危或高标准研发任务（开启更充分规划预算、Tier L 并行 Scout + `Neon Medium` Plan Critic 挑刺、完整单测 Diff 原文审阅、固定 `Neon High` 双独立并行评审与高规格 P2 复审）。
+本指令等价于显式指定 `profile="quality"` 的 `/agy-pdd` 全自动研发闭环，适用于核心架构重构、并发/安全/资金链路等高危或高标准研发任务（开启更充裕规划预算、完整单测 Diff 原文审阅、高规格 P2 复审；Tier L 启用并行 Scout + `Neon High` Plan Critic 挑刺与固定 `Neon High` 双独立并行评审）。
 
 ## 档位锁定契约（必须遵守）
 
 - **固定传参**：无论从头规划、B2 一键直传 `plan_content`，还是续跑已有活跃任务，调用 `run_workflow`（或兼容通道的 `init_workflow`）时**必须显式传入 `"profile": "quality"`**（不得回退为 `"balanced"`；除非用户在本次输入中又明确覆盖了其他 `profile=...`）。
 - **严禁绕过闭环直改代码**：触发本指令即要求走完整闭环，**严禁**主会话直接用 `write_file`/`edit_file`/`apply_edits` 替代 `run_workflow` 实施；遇「先评审/评估，没问题就实施验证」类复合指令，评估通过后必须按下方 B2 直接传 `plan_content` 调 `run_workflow`，或直接调 `run_workflow` 从头启动。
-- **零额外回合直达**：常规通道 A 启动直接按本指引调用 `run_workflow`，**无需提前读取** `../agy-pdd/SKILL.md`；仅在需要查阅全量高级参数或通道 B/C 时才按需读取 [skills/agy-pdd/SKILL.md](../agy-pdd/SKILL.md)。
+- **零额外回合直达**：常规通道 A 启动直接按本指引调用 `run_workflow`，**无需提前读取** `../agy-pdd/SKILL.md`；仅在需要查阅全量高级参数或通道 B/C 时才按需读取 [workflow-reference.md](../agy-pdd/references/workflow-reference.md)（主入口见 [skills/agy-pdd/SKILL.md](../agy-pdd/SKILL.md)）。
 
 ## 快速执行步骤
 

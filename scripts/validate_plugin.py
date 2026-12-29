@@ -49,6 +49,19 @@ def _read_user_docs_text() -> str:
     return "\n\n".join(parts)
 
 
+def _read_main_skill_bundle_text() -> str:
+    """Return combined text of skills/agy-pdd/SKILL.md and its progressive-disclosure reference."""
+    parts: list[str] = []
+    for rel in (
+        "skills/agy-pdd/SKILL.md",
+        "skills/agy-pdd/references/workflow-reference.md",
+    ):
+        fp = PLUGIN_ROOT / rel
+        if fp.exists():
+            parts.append(fp.read_text(encoding="utf-8"))
+    return "\n\n".join(parts)
+
+
 def parse_frontmatter(md_path: Path) -> dict[str, str]:
     text = md_path.read_text(encoding="utf-8")
     if not text.startswith("---\n"):
@@ -132,6 +145,11 @@ def validate_structure() -> list[str]:
         for rule_md in rules_dir.glob("*.md"):
             if rule_md.name in ("AGENTS.md", "GEMINI.md"):
                 continue
+            if rule_md.stat().st_size >= 24_000:
+                errors.append(
+                    f"rules/{rule_md.name} must stay under Antigravity 24,000-byte per-file rule cap "
+                    f"(got {rule_md.stat().st_size} bytes)"
+                )
             fm = parse_frontmatter(rule_md)
             if fm.get("trigger") == "glob" and not fm.get("globs"):
                 errors.append(f"Rule {rule_md.name} uses trigger: glob without globs string")
@@ -414,14 +432,14 @@ def validate_structure() -> list[str]:
     readme_md = PLUGIN_ROOT / "README.md"
 
     skill_md = PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md"
+    skill_ref_md = PLUGIN_ROOT / "skills" / "agy-pdd" / "references" / "workflow-reference.md"
+    if not skill_ref_md.exists():
+        errors.append("Missing progressive-disclosure reference: skills/agy-pdd/references/workflow-reference.md")
     if skill_md.exists():
         skill_src = skill_md.read_text(encoding="utf-8")
-        if skill_md.stat().st_size >= 24 * 1024:
-            errors.append(f"skills/agy-pdd/SKILL.md must stay under 24KB (got {skill_md.stat().st_size} bytes)")
+        if skill_md.stat().st_size >= 16 * 1024:
+            errors.append(f"skills/agy-pdd/SKILL.md must stay lean under 16KB (got {skill_md.stat().st_size} bytes)")
         for s_tok in (
-            "initial_dirty_hashes",
-            "overlap_included_files",
-            "并发脏工作区重叠守卫",
             "git status --short",
             "use_slim_agents",
             "extra_constraints",
@@ -431,9 +449,18 @@ def validate_structure() -> list[str]:
             "/agy-pdd-economy",
             "/agy-pdd-quality",
             "严禁绕过编排闭环",
+            "references/workflow-reference.md",
         ):
             if s_tok not in skill_src:
                 errors.append(f"skills/agy-pdd/SKILL.md missing required token: {s_tok}")
+        skill_bundle_src = _read_main_skill_bundle_text()
+        for ref_tok in (
+            "initial_dirty_hashes",
+            "overlap_included_files",
+            "并发脏工作区重叠守卫",
+        ):
+            if ref_tok not in skill_bundle_src:
+                errors.append(f"skills/agy-pdd bundle missing required token: {ref_tok}")
 
     for prof in ("lean", "economy", "quality"):
         shortcut_name = f"agy-pdd-{prof}"
@@ -451,6 +478,7 @@ def validate_structure() -> list[str]:
             "scripts/agy_pdd_workflow.py",
             "use_slim_agents",
             "../agy-pdd/SKILL.md",
+            "../agy-pdd/references/workflow-reference.md",
             "严禁绕过闭环",
         ):
             if req_tok not in sc_src:
@@ -2552,10 +2580,10 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
     struct_item_b = "[Standards] `other.py:3` — Legacy polish | 证据: other | 修复标准: fix other"
     assert _dedup_fn([struct_item, struct_item_b]) == [struct_item, struct_item_b]
 
-    # Verify SKILL.md documents patch_bytes > 45KB dual-session auto-routing in both table and param description
-    skill_lines = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8").splitlines()
-    assert any("Phase 4 R1" in l and "patch_bytes > 45KB" in l for l in skill_lines), "SKILL.md routing table missing patch_bytes > 45KB"
-    assert any("force_dual_session_review" in l and "patch_bytes > 45KB" in l for l in skill_lines), "SKILL.md force_dual_session_review missing patch_bytes > 45KB"
+    # Verify agy-pdd skill bundle documents patch_bytes > 45KB dual-session auto-routing in both table and param description
+    skill_lines = _read_main_skill_bundle_text().splitlines()
+    assert any("Phase 4 R1" in l and "patch_bytes > 45KB" in l for l in skill_lines), "SKILL bundle routing table missing patch_bytes > 45KB"
+    assert any("force_dual_session_review" in l and "patch_bytes > 45KB" in l for l in skill_lines), "SKILL bundle force_dual_session_review missing patch_bytes > 45KB"
 
 
 def run_workflow_v212_prompt_and_metrics_tests() -> None:
@@ -3786,7 +3814,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
     impl_skill = (PLUGIN_ROOT / "skills" / "impl-handoff" / "SKILL.md").read_text(encoding="utf-8")
     rev_skill = (PLUGIN_ROOT / "skills" / "review-handoff" / "SKILL.md").read_text(encoding="utf-8")
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
-    agy_skill = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    agy_skill = _read_main_skill_bundle_text()
     readme_text = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
     docs_text = _read_user_docs_text()
 
@@ -4610,7 +4638,7 @@ def run_workflow_p2_delivery_opt_tests() -> None:
     code_impl_md = (PLUGIN_ROOT / "agents" / "code-implementer.md").read_text(encoding="utf-8")
     plan_rev_md = (PLUGIN_ROOT / "agents" / "planner-reviewer.md").read_text(encoding="utf-8")
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
-    agy_skill = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    agy_skill = _read_main_skill_bundle_text()
     docs_text = _read_user_docs_text()
 
     for label, txt in (
@@ -4623,7 +4651,7 @@ def run_workflow_p2_delivery_opt_tests() -> None:
         assert "严禁对 >800 行" in txt or "严禁对大文件（>800 行）" in txt or "全量读 >800 行" in txt, label
     assert "严禁重复执行已通过的全量测试/校验命令" in wf_src and "严禁重复执行已通过的全量测试/校验命令" in plan_rev_md
     for label, txt in (
-        ("skills/agy-pdd/SKILL.md", agy_skill),
+        ("SKILL bundle", agy_skill),
         ("rules/handoff-protocol.md", proto_md),
         ("README+docs", docs_text),
     ):
@@ -5132,11 +5160,11 @@ def run_workflow_v215_p0_p1_optimizations_tests() -> None:
 
     # 17i: Docs sync & plugin.json version untouched (2.1.4)
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
-    agy_skill = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    agy_skill = _read_main_skill_bundle_text()
     docs_text = _read_user_docs_text()
     for label, txt in (
         ("rules/handoff-protocol.md", proto_md),
-        ("skills/agy-pdd/SKILL.md", agy_skill),
+        ("SKILL bundle", agy_skill),
         ("README+docs", docs_text),
     ):
         assert "135000" in txt and "30000" in txt and "18000" in txt, label
@@ -5408,13 +5436,14 @@ def run_workflow_v216_routing_obs_p2_opt_tests() -> None:
 
     # 18c & 18g (AC-3, AC-7): Docs sync & version untouched
     skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    skill_bundle = _read_main_skill_bundle_text()
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
     docs_text = _read_user_docs_text()
     assert "B2 复用硬判定清单" in skill_md and "预计改动文件 `≤ 10` 个" in skill_md and "无需大规模全仓未知探索" in skill_md
     assert "> 150k" in skill_md and "/compact" in skill_md
     assert "AWAITING_P2_DECISION" in skill_md and "禁止再重复执行 `git status` / `git diff` / `git log`" in skill_md
     assert "PUSH_FAILED" in skill_md and "COMMIT_FAILED" in skill_md and "BLOCKED_SECRET_FILE" in skill_md
-    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README+docs", docs_text)):
+    for label, txt in (("SKILL bundle", skill_bundle), ("handoff-protocol.md", proto_md), ("README+docs", docs_text)):
         for tok in ("dual_session_min_files_prod_patch_bytes", "r1_single_turn_max_bytes", "r1_single_turn_max_prod_files", "p2_light_work_max_items"):
             assert tok in txt, (label, tok)
     assert re.match(r"^\d+\.\d+\.\d+", json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"])
@@ -5819,10 +5848,11 @@ def run_workflow_v217_prod_patch_tier_m_and_contract_tests() -> None:
         assert cp["r2_warm_single_turn_max_prod_bytes"] == 15000, cp
 
     skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    skill_bundle = _read_main_skill_bundle_text()
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
     docs_text = _read_user_docs_text()
     assert "命中 B2 复用时" in skill_md and "≤ 1 轮" in skill_md and "AC-1, AC-2" in skill_md
-    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README+docs", docs_text)):
+    for label, txt in (("SKILL bundle", skill_bundle), ("handoff-protocol.md", proto_md), ("README+docs", docs_text)):
         for tok in ("dual_session_raw_patch_bytes", "r1_tier_m_single_turn_max_prod_bytes", "r1_tier_m_single_turn_max_payload_tokens", "p2_light_work_localized_max_items"):
             assert tok in txt, (label, tok)
     assert cp["p2_light_work_localized_max_items"] == 4, cp
@@ -6357,13 +6387,13 @@ def run_workflow_v218_cache_routing_dedup_secret_tests() -> None:
             assert len(f_rs) == 1 and len(w_rs) == 0, (hdr, f_rs, w_rs)
 
     # 20e (AC-7): Docs & MCP parity check
-    skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    skill_bundle = _read_main_skill_bundle_text()
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
     docs_text = _read_user_docs_text()
-    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md), ("README+docs", docs_text)):
+    for label, txt in (("SKILL bundle", skill_bundle), ("handoff-protocol.md", proto_md), ("README+docs", docs_text)):
         for tok in ("cache_ttl_tiered", "dual_session_raw_min_prod_patch_bytes", "turn_t0"):
             assert tok in txt, (label, tok)
-    for label, txt in (("SKILL.md", skill_md), ("README+docs", docs_text)):
+    for label, txt in (("SKILL bundle", skill_bundle), ("README+docs", docs_text)):
         for tok in ("45000", "120000", "15000"):
             assert tok in txt, (label, tok)
     for tok in ("45k", "120k", "15k"):
@@ -6652,9 +6682,9 @@ def run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests() -> None:
                 os.environ["AGY_APP_DATA_DIR"] = old_env
 
     # 21e (AC-5): Doc parity check for new TTL tiers, R2 convergence, primary_implementer_model & run_session_ids
-    skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    skill_bundle = _read_main_skill_bundle_text()
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
-    for label, txt in (("SKILL.md", skill_md), ("handoff-protocol.md", proto_md)):
+    for label, txt in (("SKILL bundle", skill_bundle), ("handoff-protocol.md", proto_md)):
         for tok in ("240s", "210s", "150s", "r2_reboot_single_turn_max_prod_bytes", "primary_implementer_model", "run_session_ids"):
             assert tok in txt, (label, tok)
 
@@ -6928,7 +6958,8 @@ def run_workflow_v220_planner_r1_preinject_and_standards_budget_tests() -> None:
     # 22e (AC-6): Documentation parity check
     for rel_doc, tokens in (
         ("rules/handoff-protocol.md", ("standards_max_chars", "work_standards_max_chars", "recheck_standards_max_chars", "target_ranges", "_extract_target_range_excerpts")),
-        ("skills/agy-pdd/SKILL.md", ("standards_max_chars", "work_standards_max_chars", "recheck_standards_max_chars", "target_ranges")),
+        ("skills/agy-pdd/SKILL.md", ("target_ranges", "references/workflow-reference.md")),
+        ("skills/agy-pdd/references/workflow-reference.md", ("standards_max_chars", "work_standards_max_chars", "recheck_standards_max_chars", "target_ranges")),
         ("skills/plan-handoff/SKILL.md", ("target_ranges", "禁止预写大段完整实现代码", "禁止规划阶段执行耗时全量基线测试套件")),
         ("skills/impl-handoff/SKILL.md", ("work_standards_max_chars", "target_ranges", "已预注入范围禁止无界整文件重读")),
         ("agents/planner-reviewer.md", ("target_ranges", "禁止预写大段完整实现代码", "禁止规划阶段执行耗时全量基线测试套件")),
@@ -7550,7 +7581,7 @@ def run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests() -> Non
         assert tok in wf_src, tok
     for rel_doc, tokens in (
         ("rules/handoff-protocol.md", ("local_gate_mode", "local_gate_parallel_grace_seconds", "new_file_inline_max_chars", "prod_func_context_max_chars", "target_range_max_file_chars", "未注入的目标锚点清单")),
-        ("skills/agy-pdd/SKILL.md", ("local_gate_mode", "local_gate_parallel_grace_seconds", "new_file_inline_max_chars", "prod_func_context_max_chars", "target_range_context_lines", "target_range_max_total_chars")),
+        ("skills/agy-pdd/references/workflow-reference.md", ("local_gate_mode", "local_gate_parallel_grace_seconds", "new_file_inline_max_chars", "prod_func_context_max_chars", "target_range_context_lines", "target_range_max_total_chars")),
         ("skills/plan-handoff/SKILL.md", ("只读探索预算纪律", "> 400", "head -n 40", "7.5k")),
         ("skills/impl-handoff/SKILL.md", ("14k", "32k", "未注入的目标锚点清单")),
         ("skills/review-handoff/SKILL.md", ("COMPLETE", "24k", "生产变更函数完整上下文")),
@@ -7929,12 +7960,13 @@ def run_workflow_v222_cross_session_prefix_cache_tests() -> None:
 
     for rel_doc, tokens in (
         ("rules/handoff-protocol.md", ("cross_session_prefix_cache_ttl_seconds", "model_last_active_at", "skipped_warm_prefix_cache", "cold_start_cache", "prefix_cache_decisions")),
-        ("skills/agy-pdd/SKILL.md", ("cross_session_prefix_cache_ttl_seconds", "model_last_active_at", "cold_start_cache")),
+        ("skills/agy-pdd/references/workflow-reference.md", ("cross_session_prefix_cache_ttl_seconds", "model_last_active_at", "cold_start_cache")),
     ):
         txt = (PLUGIN_ROOT / rel_doc).read_text(encoding="utf-8")
         for tok in tokens:
             assert tok in txt, (rel_doc, tok)
-    assert (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").stat().st_size < 24 * 1024, "SKILL.md must stay under 24KB!"
+    assert (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").stat().st_size < 16 * 1024, "SKILL.md must stay lean under 16KB!"
+    assert (PLUGIN_ROOT / "rules" / "handoff-protocol.md").stat().st_size < 24_000, "handoff-protocol.md must stay under 24,000 bytes!"
 
 
 def run_workflow_git_baseline_overlap_tests() -> None:
@@ -10917,9 +10949,11 @@ def run_workflow_batch_triage_dirty_filter_and_b2_oneshot_tests() -> None:
         assert handoff_entries == [".active-workflow.json", sentinel_tid], f"Fail-Fast left orphan artifacts: {handoff_entries}"
         assert (ws / ".handoff" / ".active-workflow.json").read_text(encoding="utf-8") == sentinel_ptr_text
 
-    # 34f (AC-6): Entry skills & protocol docs parity + SKILL.md < 24KB strict budget
+    # 34f (AC-6): Entry skills & protocol docs parity + lean SKILL.md (<16KB) & rule (<24,000B) strict budgets
     main_skill = PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md"
-    assert main_skill.stat().st_size < 24 * 1024, f"SKILL.md exceeded 24KB: {main_skill.stat().st_size}B"
+    assert main_skill.stat().st_size < 16 * 1024, f"SKILL.md exceeded 16KB: {main_skill.stat().st_size}B"
+    proto_path = PLUGIN_ROOT / "rules" / "handoff-protocol.md"
+    assert proto_path.stat().st_size < 24_000, f"handoff-protocol.md exceeded 24,000B: {proto_path.stat().st_size}B"
     for rel_skill in (
         "skills/agy-pdd/SKILL.md",
         "skills/agy-pdd-lean/SKILL.md",
@@ -10928,10 +10962,11 @@ def run_workflow_batch_triage_dirty_filter_and_b2_oneshot_tests() -> None:
     ):
         stxt = (PLUGIN_ROOT / rel_skill).read_text(encoding="utf-8")
         assert "plan_content" in stxt, rel_skill
-    proto_txt = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
+    proto_txt = proto_path.read_text(encoding="utf-8")
     cfg_txt = (PLUGIN_ROOT / "docs" / "configuration.md").read_text(encoding="utf-8")
     assert "plan_content" in proto_txt and "isolated_dirty_count" in proto_txt
     assert "plan_content" in cfg_txt
+    assert "240s" in cfg_txt and "210s" in cfg_txt and "150s" in cfg_txt and "<80k:150s" not in cfg_txt, "docs/configuration.md cache_ttl_tiered drift detected"
 
 
 def run_workflow_p0_gate_sync_and_p1_maven_jdk_probe_tests() -> None:

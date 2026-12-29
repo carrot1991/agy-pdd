@@ -29,25 +29,38 @@
 
 | 分类 | 参数 | 默认值 | 说明 |
 |---|---|---|---|
-| **分级与策略** | `tier` | `"auto"` | `"auto"` / `"S"` / `"M"` / `"L"` |
+| **分级与策略** | `workspace_root` | `""` | 可选跨仓目标路径（兼容 `workspace_path`），优先于 `Cwd` 与 `WORKSPACES[0]`；跨仓时自动注入 `[Cross-Workspace Mode]` 子代理护栏 |
+| | `tier` | `"auto"` | `"auto"` / `"S"` / `"M"` / `"L"` |
 | | `profile` | `"balanced"` | `"balanced"` / `"economy"` / `"lean"`（极省主力档）/ `"quality"` |
 | | `use_slim_agents` | `"auto"` | 主 Agent 显式控制极简子 Agent（`True`/`False`/`"auto"`）；未传时续跑继承 `state.json`，新任务 `lean`/`economy` 默认 `True`、`balanced`/`quality` 默认 `False`，不可用自动 0-Token 回退 `self` |
 | | `extra_constraints` | `""` | 走极简子 Agent 时透传 1–2 句个人全局规则摘要（支持字符串或数组，持久化供续跑继承） |
 | | `blocking_policy` | `"P0+P1"` | `"P0+P1"`（默认）或 `"P0"` |
 | | `max_rounds` | `3` | 最大评审返工轮次（`lean` 档默认 `2`） |
+| | `inline_plan_mode` / `lean_review_policy` / `collect_p2` / `plan_max_chars` | 按 `profile` 默认 | `lean` 档默认 `"auto"` / `"auto"` / `False` / `2500`；非 `lean` 档默认 `"off"` / `"full"` / `True` / 按 Tier |
+| | `enable_scouts` / `enable_plan_critique` | 按 Tier/`profile` 默认 | `enable_scouts` 非 `lean` 且 Tier L 默认开启（命中 `<=60` 文件 0-Token 预检自动跳过）；`enable_plan_critique` 仅 `quality` + Tier L 默认开启 |
+| | `lean_skip_review_max_prod_files` / `lean_skip_review_max_prod_bytes` / `lean_dual_session_patch_bytes` | `3` / `15000` / `80000` | `lean` 档门禁直通免审最大生产文件数/字节数及双会话分流阈值 |
 | **断点与跳过** | `plan_content` | `""` | B2 一键直达（别名 `plan_markdown`）：在 `run_workflow` 中直传完整计划正文（必含 `AC-1, AC-2...`），配合可选 `planned_files`、`fast_verify_commands`/`full_verify_commands`/`verify_commands`、`target_ranges`、`callee_ranges`、`parallel_groups`、`title`，Phase 0 落盘前 Fail-Fast 校验并 0-Token 物化 `01-plan-handoff.md` 跳过规划（无需先调 `init_workflow` + `save_plan_handoff`） |
 | | `skip_plan` | `False` | 已有计划文件时跳过 Phase 1 |
 | | `skip_impl` | `False` | 已有代码改动时跳过 Phase 1 与首轮 Work Agent，直达本地门禁 + 双轴评审 |
 | **本地门禁与评审** | `run_local_gate` | `True` | 开启 Phase 3.5 确定性本地门禁 |
-| | `local_gate_timeout_seconds` | `90` | 单条门禁命令超时秒数（含实时进度日志、防死锁与命令自愈） |
+| | `local_gate_mode` | `"auto"` | `"auto"`（快门禁同步 + 额外全量超宽限与 Review 并行保 TTL，APPROVED 前汇合/VETO，CHANGES_REQUESTED 取消在途）/ `"serial"`（严格串行） |
+| | `local_gate_parallel_grace_seconds` | `10.0` | `local_gate_mode="auto"` 下额外全量命令的同步等待宽限秒数 |
+| | `local_gate_timeout_seconds` / `max_gate_retries` | `90` / `2` | 单条门禁命令超时秒数（含实时进度日志、防死锁与命令自愈）及连续门禁失败触发 Surgeon / 终止上限 |
+| | `enable_static_ast_gate` | `True` | Phase 3.5 0-Token 静态 AST 规范门禁（检查裸 `except:`、静默吞异常、未脱敏密钥输出；`skip_impl=True` 自动并入评审报告） |
+| | `enable_local_gate_env_blocker_memory` | `True` | 宿主机只读/外部环境阻塞经独立 Surgeon 核验后按指纹跨轮记忆，新增回归立即打回（`lean` 不免审） |
 | | `inline_diff_max_bytes` | `45000` | 内联 Diff 上限（超限时优先内联生产代码） |
+| | `new_file_inline_max_chars` | `24000` | 新增未跟踪文件防双重读阈值（`<=24k` 标 `COMPLETE` 完整内联禁重读，`>24k` 仅输出符号大纲索引） |
+| | `prod_func_context_max_chars` | `16000` | Phase 4 0-Token 生产变更函数完整体预注入预算（`<= 0` 关闭） |
 | | `callee_contract_max_chars` | `8000` | Phase 4 0-Token 同仓被调依赖契约预注入预算（AST 解析含 ABC 子类穿透，严格去重，`<= 0` 关闭） |
 | | `test_diff_inline_max_bytes` | `6000` | Phase 3.5 全量门禁通过时超大单测 Diff 摘要阈值（含 `skip`/`time.sleep`/删断言反弱化熔断回退原文，`<= 0` 关闭） |
 | | `cache_ttl_seconds` | `270` | 持久会话 TTL 上限秒数（`0` 强制立即过期） |
-| | `cache_ttl_tiered` | `True` | 默认开启按 `turn_t0` 计龄并按活跃上下文水位分段收紧 TTL（`<80k:150s` / `80k~120k:90s` / `>=120k:60s`） |
+| | `cache_ttl_tiered` | `True` | 默认开启以空闲间隔 `idle = now_ts - last_active_ts` 为主判据（日志附基于 `turn_t0` 的 `prefix_age`），按活跃上下文水位分段收紧有效 TTL（`<80k: 240s` / `80k–120k: 210s` / `>=120k: 150s`，受 `cache_ttl_seconds=270` 约束） |
+| | `cross_session_prefix_cache_ttl_seconds` | `180` | 跨会话同族系统前缀缓存保活/复用窗口秒数（不跨族、不降质、不覆盖显式指定；`<= 0` 关闭） |
 | | `context_watermark_tokens` | `140000` | 持久会话常规活跃上下文水位阈值（优先读取本地 `transcript.jsonl`） |
 | | `local_gate_fix_watermark_tokens` | `135000` | Phase 3.5 `LocalGateFix` 水位阈值（避开 `>150k` 缓存驱逐悬崖，不被 `140k` 覆盖） |
 | | `same_round_turn2_watermark_tokens` | `180000` | 单会话同轮 Turn 2 水位豁免阈值（跨轮仍按 `140000` 约束） |
+| | `single_session_review_max_tokens` | `35000` | 单会话双轴评审载荷估算 token 上限（超限自动拆双独立并行会话） |
+| | `force_dual_session_review` | `False` | 强制启用双独立会话并行评审（默认按补丁规模与文件数动态路由） |
 | | `dual_session_patch_bytes` | `45000` | **生产代码补丁** `prod_patch_bytes` 超阈值时自动分流双会话并行评审（排除测试与纯文档） |
 | | `dual_session_raw_patch_bytes` | `120000` | 总原始补丁 `patch_bytes`（含测试与文档）的高水位兜底分流阈值（需同时满足 `prod_patch_bytes >= dual_session_raw_min_prod_patch_bytes`；`<= 0` 关闭） |
 | | `dual_session_raw_min_prod_patch_bytes` | `15000` | 触发总补丁兜底分流所需的最小生产补丁字节数（设为 `0` 退化为无条件兜底） |
@@ -58,13 +71,15 @@
 | | `r1_tier_m_single_turn_max_prod_files` | `8` | Tier M（非 `quality`）R1 单 Turn 合并的最大生产文件数阈值 |
 | | `r1_tier_m_single_turn_max_prod_bytes` | `30000` | Tier M（非 `quality`）首轮 `prod_patch_bytes <= 30KB`、`prod_files <= 8` 且载荷 `<= 28k` 时走单 Turn 独立双轴合并（`<= 0` 关闭） |
 | | `r1_tier_m_single_turn_max_payload_tokens` | `28000` | Tier M R1 单 Turn 合并的最大载荷估算 token 阈值 |
+| | `r2_reboot_single_turn_max_prod_bytes` | `15000` | R2+ 双会话均过期且生产净增量 `<= 15KB` 时收敛为单 Turn 合并复审阈值（`<= 0` 关闭） |
 | | `r2_warm_single_turn_max_prod_bytes` | `15000` | R2+ 单会话双轴均需复审且生产增量 `<= 15KB` 时走热会话单 Turn 合并复审（仅单轴需复审时仍走 `Axis Skip`，`<= 0` 关闭） |
+| | `target_range_context_lines` / `target_range_max_file_chars` | `15` / `14000` | Work R1 `target_ranges` 0-Token 锚点预注入上下文行数与单文件字符上限 |
 | | `target_range_max_total_chars` | `38000` | Work R1 `target_ranges` 0-Token 预注入总字符预算（支持两阶段余量小文件 `COMPLETE` 合并） |
 | | `target_range_coalesce_max_lines` | `260` | 小型生产文件在预算余量内整文件合并并标注 `COMPLETE` 的行数上限（`<= 0` 关闭） |
 | | `work_callee_max_total_chars` | `10000` | Work R1 独立预算预注入只读依赖契约（合并 Planner `callee_ranges` 与 AST 同仓导入兜底，`<= 0` 关闭） |
 | | `p2_light_work_max_items` | `2` | 轻量 `p2_fix_mode` 续跑（选修 `<= 2` 项、非 `quality`、无显式覆盖）自动降档 `Helium Medium` 锁模（`<= 0` 关闭全部 P2 降档） |
 | | `p2_light_work_localized_max_items` | `4` | `3–4` 项单点微调 P2（精确行号、`<=30` 行跨度、生产文件 `<=3`、无重构/并发高危词）自动降档 `Helium Medium` 上限 |
-| | `recheck_standards_max_chars` | `4000` | 复审轻量化与 `p2_fix_mode` 冷启动前缀的紧凑规范摘要字符预算（低预算按文件配额裁剪，低优文档单行索引） |
+| | `standards_max_chars` / `work_standards_max_chars` / `recheck_standards_max_chars` | `18000` / `8000` / `4000` | 按角色分级的仓库规范摘要字符预算（Planner/Standards `18k`、Work R1 `8k`、Spec/复审/`p2_fix_mode` `4k`；低优文档恒为单行索引） |
 | | `requirement_passthrough_max_chars` | `6000` | 向 Plan Critic、Work Agent 与双轴评审前缀静态透传原始用户需求的字符预算（超长时自动保留后文显式签名/常量/契约行，防 Planner 缩写导致签名衰减，`<= 0` 关闭） |
 | **P2 与收尾** | `p2_fix_all` / `p2_fix_items` | `False` / `[]` | P2 顺手修复续跑闭环（支持 1-based 序号、`P2-N` 与文本匹配） |
 | | `p2_reviewer_model` | `""` | 可选覆盖 P2 复审 `p2_reviewer` 独立降档模型（默认按矩阵路由） |

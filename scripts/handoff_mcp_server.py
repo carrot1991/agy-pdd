@@ -76,6 +76,14 @@ DISPLAY_TO_CLI_MODEL: dict[str, str] = {
     "Orchestrator (Carbon)": "gemini-pro-orchestrator",
 }
 
+# Guard against ambiguous tier aliases that AGY may misroute to tiered fallback models
+TIER_ALIAS_TO_CLI_MODEL: dict[str, str] = {
+    "pro": "gemini-4-neon-high",
+    "flash": "gemini-helium-high",
+    "flash_lite": "gemini-helium-low",
+    "flash-lite": "gemini-helium-low",
+}
+
 # Tier x Profile model routing matrix (persistent Work Agent & Reviewer lock model/effort per session)
 TIER_MODEL_MATRIX: dict[str, dict[str, dict[str, str]]] = {
     "balanced": {
@@ -1956,8 +1964,8 @@ def build_cli_stage_command(
         "review_spec": "spec_reviewer",
     }
     role_key = stage_to_role[stage]
-    raw_model = model_override or models.get(role_key) or models.get("reviewer") or "gemini-4-neon-medium"
-    cli_model = DISPLAY_TO_CLI_MODEL.get(raw_model, raw_model)
+    raw_model = str(model_override or models.get(role_key) or models.get("reviewer") or "gemini-4-neon-medium").strip()
+    cli_model = DISPLAY_TO_CLI_MODEL.get(raw_model) or TIER_ALIAS_TO_CLI_MODEL.get(raw_model.lower(), raw_model)
 
     cmd = [agy_bin, "-p", prompt, "--output-format", "json", "--model", cli_model]
     if stage in ("plan", "scout"):

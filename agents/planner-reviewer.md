@@ -6,7 +6,6 @@ description: >-
   independent context isolation from Planner/Work Agent with cache-friendly incremental re-review.
 mainAgent: true
 subagent: true
-model: inherit
 commandExecutionPolicy: sandbox
 tools:
   - read_file

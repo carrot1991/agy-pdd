@@ -160,7 +160,12 @@ def validate_structure() -> list[str]:
             fm = parse_frontmatter(agent_md)
             if not fm.get("name") or not fm.get("description"):
                 errors.append(f"Agent {agent_md.name} missing name or description")
-            if fm.get("model") and fm["model"] not in ("inherit", "flash_lite", "flash", "pro"):
+            if fm.get("subagent") == "true" and "model" in fm:
+                errors.append(
+                    f"Subagent {agent_md.name} must omit frontmatter 'model:' "
+                    f"(got {fm['model']!r}) to avoid overriding caller explicit model or triggering tier-alias misrouting"
+                )
+            elif fm.get("model") and fm["model"] not in ("inherit", "flash_lite", "flash", "pro"):
                 errors.append(f"Agent {agent_md.name} has invalid model tier: {fm['model']!r}")
         for slim_name, expect_main, expect_sub in (
             ("pdd-lean-worker.md", "false", "true"),
@@ -222,6 +227,8 @@ def validate_structure() -> list[str]:
             "_deterministic_gatekeeper_merge",
             "_run_local_quality_gate",
             "TIER_MODEL_MATRIX",
+            "EXPLICIT_MODEL_FALLBACK_MAP",
+            "_normalize_explicit_model",
             "_resolve_workflow_model_tier",
             "_read_agent_tokens",
             "_collect_build_env_hint",
@@ -3221,9 +3228,10 @@ def run_workflow_v213_fixes_and_savings_tests() -> None:
 
         _exec_workflow({"task_id": tid, "skip_plan": True, "commit_mode": "template", "auto_cleanup": False}, ws, MsFallbackAgent, fake_tokens_used=fb_tok)
         st_msfb = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
-        assert st_msfb["metrics"]["phases"]["implementer"]["model"] == "flash"
-        assert st_msfb["metrics"]["by_model"]["flash"]["total_tokens"] == 1600
+        assert st_msfb["metrics"]["phases"]["implementer"]["model"] == "Gemini Helium (Medium)"
+        assert st_msfb["metrics"]["by_model"]["Gemini Helium (Medium)"]["total_tokens"] == 1600
         assert "Gemini Helium (High)" not in st_msfb["metrics"]["by_model"]
+        assert "flash" not in st_msfb["metrics"]["by_model"]
 
 
 def run_workflow_perf_and_cost_opt_tests() -> None:
@@ -6090,7 +6098,7 @@ def run_workflow_v218_cache_routing_dedup_secret_tests() -> None:
                 return _go()
 
         ns["agent"] = _ClockAgent
-        ns["_resolve_model_fallback"] = lambda m: "pro" if m == "Gemini Neon (High)" else None
+        ns["_resolve_model_fallback"] = lambda m: "Gemini Neon (Medium)" if m == "Gemini Neon (High)" else None
         s_fb = ManagedSession("R", "self", "Gemini Neon (High)", ttl_seconds=270, watermark_tokens=140_000)
         asyncio.run(s_fb.run_turn("w", "c", {"type": "object"}, "T1"))
         assert s_fb.last_turn_start_ts == 25.0 and s_fb.last_active_ts == 60.0, (s_fb.last_turn_start_ts, s_fb.last_active_ts)
@@ -11781,6 +11789,182 @@ def run_workflow_full_verify_timeout_decoupling_tests() -> None:
         assert "full_verify_timeout_seconds" in txt, f"Missing full_verify_timeout_seconds in {rel}"
 
 
+def run_workflow_explicit_model_routing_hardening_tests() -> None:
+    """Scenario 37: Explicit model routing hardening — never emit 'pro'/'flash'/'flash_lite' on
+    fallback, overrides, or CLI bridge; all subagent markdown definitions omit frontmatter 'model:'."""
+    workflow_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = workflow_path.read_text(encoding="utf-8")
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    ns: dict = {
+        "log": lambda *a: None,
+        "agent": None,
+        "tokens_used": lambda _h: {},
+    }
+    exec(compile(prefix_src, str(workflow_path), "exec"), ns)
+
+    DISPLAY_TO_CLI_MODEL = ns["DISPLAY_TO_CLI_MODEL"]
+    _resolve_model_fallback = ns["_resolve_model_fallback"]
+    _normalize_explicit_model = ns["_normalize_explicit_model"]
+    _extract_model_overrides = ns["_extract_model_overrides"]
+    forbidden_aliases = {"pro", "flash", "flash_lite", "flash-lite", "inherit"}
+
+    # 37a: Every explicit model, CLI ID & legacy alias falls back strictly to explicit models and terminates cleanly
+    for display_name, cli_id in DISPLAY_TO_CLI_MODEL.items():
+        cur = display_name
+        visited: set[str] = set()
+        for _ in range(10):
+            nxt = _resolve_model_fallback(cur)
+            if nxt is None:
+                break
+            assert nxt.lower() not in forbidden_aliases, (cur, nxt)
+            assert nxt in DISPLAY_TO_CLI_MODEL, (cur, nxt)
+            assert nxt not in visited, f"Cycle detected in fallback chain starting at {display_name}: {visited}"
+            visited.add(nxt)
+            cur = nxt
+        else:
+            raise AssertionError(f"Fallback chain did not terminate for {display_name}")
+        assert _resolve_model_fallback(cli_id) == _resolve_model_fallback(display_name), (cli_id, display_name)
+
+    assert _resolve_model_fallback("Gemini Neon (XHigh)") == "Gemini Neon (High)"
+    assert _resolve_model_fallback("Gemini Neon (High)") == "Gemini Neon (Medium)"
+    assert _resolve_model_fallback("Gemini Neon (Medium)") == "Gemini Helium (High)"
+    assert _resolve_model_fallback("Gemini Helium (High)") == "Gemini Helium (Medium)"
+    assert _resolve_model_fallback("Gemini Helium (Medium)") == "Gemini Helium (Low)"
+    assert _resolve_model_fallback("Gemini Helium (Low)") is None
+    assert _resolve_model_fallback("gemini-4-neon-high") == "Gemini Neon (Medium)"
+    assert _resolve_model_fallback("pro") == "Gemini Helium (High)"
+    assert _resolve_model_fallback("flash") == "Gemini Helium (Low)"
+    assert _resolve_model_fallback("flash_lite") is None
+    assert _resolve_model_fallback("inherit") is None
+    assert _resolve_model_fallback("") is None
+
+    # 37b: _normalize_explicit_model & _extract_model_overrides rewrite tier aliases while preserving explicit/inherit
+    assert _normalize_explicit_model("pro") == "Gemini Neon (High)"
+    assert _normalize_explicit_model(" PRO ") == "Gemini Neon (High)"
+    assert _normalize_explicit_model("flash") == "Gemini Helium (High)"
+    assert _normalize_explicit_model("flash_lite") == "Gemini Helium (Low)"
+    assert _normalize_explicit_model("flash-lite") == "Gemini Helium (Low)"
+    assert _normalize_explicit_model("inherit") == "inherit"
+    assert _normalize_explicit_model("Gemini Neon (Medium)") == "Gemini Neon (Medium)"
+
+    ovr = _extract_model_overrides({
+        "reviewer_model": "pro",
+        "implementer_model": " flash ",
+        "commit_model": "flash_lite",
+        "planner_model": "Gemini Neon (Medium)",
+        "scout_model": "inherit",
+    })
+    assert ovr["reviewer"] == "Gemini Neon (High)", ovr
+    assert ovr["standards_reviewer"] == "Gemini Neon (High)", ovr
+    assert ovr["spec_reviewer"] == "Gemini Neon (High)", ovr
+    assert ovr["implementer"] == "Gemini Helium (High)", ovr
+    assert ovr["committer"] == "Gemini Helium (Low)", ovr
+    assert ovr["planner"] == "Gemini Neon (Medium)", ovr
+    assert ovr["scout"] == "inherit", ovr
+
+    # 37c: handoff_mcp_server.build_cli_stage_command guards against 'pro'/'flash'/'flash_lite'
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_s37", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+    for alias, expect_cli in (
+        ("pro", "gemini-4-neon-high"),
+        ("flash", "gemini-helium-high"),
+        ("flash_lite", "gemini-helium-low"),
+        ("flash-lite", "gemini-helium-low"),
+    ):
+        cmd = mcp_mod.build_cli_stage_command("/usr/bin/agy", "review", "p", {"models": {}}, model_override=alias)
+        idx = cmd.index("--model")
+        assert cmd[idx + 1] == expect_cli, (alias, cmd)
+
+    # 37d: E2E workflow — alias overrides + Neon Reviewer quota error fallback never emit 'pro'/'flash'/'flash_lite'
+    with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
+        ws, rem = Path(tmpdir), Path(rem_tmp)
+        _init_temp_git_repo(ws)
+        subprocess.run(["git", "init", "--bare", "-q", str(rem)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(rem)], cwd=str(ws), check=True)
+        seen_agent_models: list[tuple[str, str]] = []
+        usage_map: dict[int, dict[str, int]] = {}
+        ctr = [0]
+
+        class ExplicitRoutingAgent:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                ctr[0] += 1
+                self.iid = ctr[0]
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+                self.conversation_id = f"s37-{self.iid}"
+                seen_agent_models.append((role, str(model)))
+                usage_map[self.iid] = {"input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100, "total_tokens": 1100}
+
+            def __await__(self):
+                async def _oneshot():
+                    return {
+                        "commit_type": "fix",
+                        "scope": "routing",
+                        "subject": "加固子代理显式模型路由与回退链",
+                        "body": "",
+                    }
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Reviewer" in self.role and self.model == "Gemini Neon (High)":
+                        raise RuntimeError("unsupported model quota exceeded")
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'explicit'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "ok", "summary": "ok"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "ok", "summary": "ok"},
+                    }
+                return _turn()
+
+        def _s37_tok(handle=None):
+            if handle is None:
+                return {k: sum(u[k] for u in usage_map.values()) for k in ("input_tokens", "cache_read_tokens", "output_tokens", "total_tokens")}
+            return dict(usage_map.get(getattr(handle, "iid", -1), {}))
+
+        _, logs_37 = _exec_workflow(
+            {
+                "requirement": "Verify explicit routing hardening",
+                "plan_content": "# Plan\n- AC-1: explicit routing only\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -c 'print(1)'"],
+                "full_verify_commands": ["python3 -c 'print(1)'"],
+                "tier": "M",
+                "profile": "balanced",
+                "reviewer_model": "pro",
+                "implementer_model": "flash",
+                "commit_model": "flash_lite",
+                "commit_mode": "llm",
+                "cross_session_prefix_cache_ttl_seconds": 0,
+                "auto_commit": True,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            ExplicitRoutingAgent,
+            fake_tokens_used=_s37_tok,
+        )
+        assert seen_agent_models, "Expected subagent invocations"
+        for role_lbl, mdl in seen_agent_models:
+            assert mdl.lower() not in forbidden_aliases, f"Disallowed generic alias {mdl!r} for {role_lbl}"
+            assert mdl in DISPLAY_TO_CLI_MODEL, f"Expected explicit model for {role_lbl}, got {mdl!r}"
+        assert any("Gemini Neon (High)" in m for r, m in seen_agent_models if "Reviewer" in r), seen_agent_models
+        assert any("Gemini Neon (Medium)" in m for r, m in seen_agent_models if "Reviewer" in r), seen_agent_models
+        assert any("Gemini Helium (High)" in m for r, m in seen_agent_models if "Work Agent" in r), seen_agent_models
+        assert any("Gemini Helium (Low)" in m for r, m in seen_agent_models if "Committer" in r), seen_agent_models
+        assert any("[Model Fallback]" in l and "Gemini Neon (High) -> Gemini Neon (Medium)" in l for l in logs_37), logs_37
+
+    # 37e: Every subagent definition omits frontmatter 'model:'
+    for sub_name in ("code-implementer.md", "planner-reviewer.md", "pdd-lean-worker.md", "pdd-lean-reviewer.md"):
+        sfm = parse_frontmatter(PLUGIN_ROOT / "agents" / sub_name)
+        assert "model" not in sfm, f"agents/{sub_name} must omit frontmatter 'model:', got {sfm.get('model')!r}"
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -11894,6 +12078,9 @@ def main() -> None:
 
     run_workflow_full_verify_timeout_decoupling_tests()
     print("36. Workflow E2E (full_verify_timeout_seconds decoupling, legacy compatibility, resume inheritance, parallel/serial gates & dual-branch timeout hint): PASS")
+
+    run_workflow_explicit_model_routing_hardening_tests()
+    print("37. Workflow E2E (explicit model routing hardening: zero 'pro'/'flash'/'flash_lite' on fallback/overrides/CLI bridge & subagent frontmatter guard): PASS")
 
 
 if __name__ == "__main__":

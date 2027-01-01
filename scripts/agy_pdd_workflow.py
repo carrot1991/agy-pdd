@@ -95,9 +95,10 @@ WORKFLOW_MODEL_TIERS = ("inherit", "flash_lite", "flash", "pro")
 # display model names (e.g. "Gemini Helium (High)" -> gemini-helium-high,
 # "Gemini Neon (Medium)" -> gemini-4-neon-medium, "Gemini Helium (Low)" -> gemini-helium-low)
 # when `type_name="self"` OR when a slim custom agent omits `model:` in its frontmatter.
-# IMPORTANT: Custom agents with `model: inherit` in frontmatter OVERRIDE `agent(..., model=...)`
-# back to the parent model, so slim custom agents MUST omit `model:` and default mode uses `"self"`.
-# `MODEL_TO_WORKFLOW_TIER` is retained for fallback downgrade & state observability.
+# IMPORTANT: Custom agents with `model:` in frontmatter OVERRIDE `agent(..., model=...)` / `invoke_subagent(Model=...)`
+# (and generic aliases like "pro"/"flash" may be misrouted by AGY to tiered fallback models),
+# so all subagents MUST omit `model:` and default mode uses `"self"` with explicit display names.
+# `MODEL_TO_WORKFLOW_TIER` is retained for state observability only; fallback uses `EXPLICIT_MODEL_FALLBACK_MAP`.
 SLIM_WORKER_AGENT = "pdd-lean-worker"
 SLIM_REVIEWER_AGENT = "pdd-lean-reviewer"
 _AGENT_RESOLUTION_ERROR_RE = re.compile(
@@ -124,11 +125,39 @@ MODEL_TO_WORKFLOW_TIER = {
     "Orchestrator (Carbon)": "pro",
 }
 
-# Kept as alias for backwards compatibility; also used for quota-downgrade fallback.
-MODEL_FALLBACK_TIER = MODEL_TO_WORKFLOW_TIER
+# Explicit model-to-model fallback chain: NEVER emit generic tier aliases ("pro"/"flash"/"flash_lite"),
+# which AGY may silently misroute to tiered models (e.g. "pro" -> helium-tiered-xhigh, "flash" -> hydrogen-tiered-high).
+EXPLICIT_MODEL_FALLBACK_MAP = {
+    "Gemini Neon (XHigh)": "Gemini Neon (High)",
+    "Gemini Neon (High)": "Gemini Neon (Medium)",
+    "Gemini Neon (Medium)": "Gemini Helium (High)",
+    "Gemini Neon (Low)": "Gemini Helium (High)",
+    "Gemini Carbon (High)": "Gemini Carbon (Medium)",
+    "Gemini Carbon (Medium)": "Gemini Helium (High)",
+    "Gemini Carbon (Low)": "Gemini Helium (High)",
+    "Orchestrator (Neon)": "Gemini Neon (High)",
+    "Orchestrator (Carbon)": "Gemini Carbon (High)",
+    "Gemini Helium (XHigh)": "Gemini Helium (High)",
+    "Gemini Helium (High)": "Gemini Helium (Medium)",
+    "Gemini Helium (Medium)": "Gemini Helium (Low)",
+    "Gemini Helium (Low)": None,
+    "Gemini Hydrogen (High)": "Gemini Hydrogen (Medium)",
+    "Gemini Hydrogen (Medium)": "Gemini Hydrogen (Low)",
+    "Gemini Hydrogen (Low)": "Gemini Helium (Low)",
+}
+
+TIER_ALIAS_TO_EXPLICIT_MODEL = {
+    "pro": "Gemini Neon (High)",
+    "flash": "Gemini Helium (High)",
+    "flash_lite": "Gemini Helium (Low)",
+    "flash-lite": "Gemini Helium (Low)",
+}
+
+# Kept as backwards-compatible aliases mapped strictly to explicit display models.
+MODEL_FALLBACK_TIER = EXPLICIT_MODEL_FALLBACK_MAP
 TIER_DOWNGRADE_MAP = {
-    "pro": "flash",
-    "flash": "flash_lite",
+    "pro": "Gemini Helium (High)",
+    "flash": "Gemini Helium (Low)",
 }
 
 TIER_MODEL_MATRIX = {
@@ -396,11 +425,26 @@ def _resolve_workflow_model_tier(model_spec: str) -> str:
     return "inherit"
 
 
+def _normalize_explicit_model(model_spec: str) -> str:
+    """Normalize ambiguous tier aliases ('pro'/'flash'/'flash_lite') to explicit display models."""
+    spec = (model_spec or "").strip()
+    if not spec:
+        return ""
+    return TIER_ALIAS_TO_EXPLICIT_MODEL.get(spec.lower(), spec)
+
+
 def _resolve_model_fallback(current_model: str) -> str | None:
-    """Resolve next fallback model: exact display name -> canonical tier -> downgraded tier."""
-    if current_model in MODEL_TO_WORKFLOW_TIER:
-        return MODEL_TO_WORKFLOW_TIER[current_model]
-    return TIER_DOWNGRADE_MAP.get(current_model.strip().lower())
+    """Resolve next explicit fallback model without ever emitting generic tier aliases ('pro'/'flash'/'flash_lite')."""
+    spec = (current_model or "").strip()
+    if not spec:
+        return None
+    if spec in EXPLICIT_MODEL_FALLBACK_MAP:
+        return EXPLICIT_MODEL_FALLBACK_MAP[spec]
+    lowered = spec.lower()
+    for display_name, cli_id in DISPLAY_TO_CLI_MODEL.items():
+        if lowered == display_name.lower() or lowered == cli_id.lower():
+            return EXPLICIT_MODEL_FALLBACK_MAP.get(display_name)
+    return TIER_DOWNGRADE_MAP.get(lowered)
 
 
 def _resolve_workflow_models(display_models: dict[str, str]) -> dict[str, str]:
@@ -729,6 +773,12 @@ def _record_session_id(sessions: dict, key: str, handle, multi: bool = False) ->
 
 
 def _extract_model_overrides(overrides: dict) -> dict[str, str]:
+    tier_alias_map = {
+        "pro": "Gemini Neon (High)",
+        "flash": "Gemini Helium (High)",
+        "flash_lite": "Gemini Helium (Low)",
+        "flash-lite": "Gemini Helium (Low)",
+    }
     alias_map = {
         "scout": overrides.get("scout_model"),
         "planner": overrides.get("planner_model"),
@@ -741,7 +791,15 @@ def _extract_model_overrides(overrides: dict) -> dict[str, str]:
         "spec_reviewer": overrides.get("spec_reviewer_model") or overrides.get("reviewer_model"),
         "committer": overrides.get("commit_model"),
     }
-    return {k: str(v) for k, v in alias_map.items() if v}
+    normalized: dict[str, str] = {}
+    for k, v in alias_map.items():
+        if not v:
+            continue
+        raw = str(v).strip()
+        if not raw:
+            continue
+        normalized[k] = tier_alias_map.get(raw.lower(), raw)
+    return normalized
 
 
 def _resolve_tier_models(tier_val: str, profile_val: str, overrides: dict) -> dict:
@@ -6725,10 +6783,10 @@ class ManagedSession:
         self.type_name = type_name
         self.resolve_type_name = resolve_type_name
         self.on_agent_fallback = on_agent_fallback
-        self.display_model = display_model or model
-        # Pass exact display model (or canonical tier) directly when using `type_name="self"`
-        # or slim custom agents that omit `model:` in frontmatter.
-        self.model = (model or "inherit").strip()
+        # Pass exact display model directly (normalizing any legacy tier alias) when using
+        # `type_name="self"` or slim custom agents that omit `model:` in frontmatter.
+        self.model = _normalize_explicit_model(model) or "inherit"
+        self.display_model = _normalize_explicit_model(display_model or model) or self.model
         self.ttl_seconds = ttl_seconds
         self.ttl_tiered = bool(ttl_tiered)
         self.ttl_context_tiers = ttl_context_tiers
@@ -6996,7 +7054,7 @@ closeout_only = bool(args.get("closeout_only", False))
 auto_commit = bool(args.get("auto_commit", True))
 auto_push = bool(args.get("auto_push", True))
 auto_cleanup = bool(args.get("auto_cleanup", True))
-commit_model_override = str(args.get("commit_model") or "").strip()
+commit_model_override = _normalize_explicit_model(str(args.get("commit_model") or ""))
 
 if closeout_only and p2_fix_mode:
     raise ValueError("Cannot combine closeout_only=True with p2_fix_all/p2_fix_items.")
@@ -7261,7 +7319,7 @@ lean_skip_review_max_prod_bytes = int(args.get("lean_skip_review_max_prod_bytes"
 lean_dual_session_patch_bytes = int(args.get("lean_dual_session_patch_bytes", 80_000))
 if closeout_only and isinstance(state.get("model_display_names"), dict):
     merged_models = dict(models)
-    merged_models.update({k: str(v) for k, v in state["model_display_names"].items() if v})
+    merged_models.update({k: _normalize_explicit_model(str(v)) for k, v in state["model_display_names"].items() if v})
     merged_models.update(_extract_model_overrides(args))
     models = merged_models
 wf_models = _resolve_workflow_models(models)
@@ -7359,13 +7417,14 @@ async def _await_oneshot_agent(
     role_kind: str,
 ):
     exec_type = _resolve_agent_type(role_kind)
+    exec_model = _normalize_explicit_model(model) or "inherit"
     handle = agent(
         prompt_text,
         schema=schema,
         role=role,
         type_name=exec_type,
         workspace="inherit",
-        model=model,
+        model=exec_model,
     )
     try:
         res = await handle
@@ -7379,7 +7438,7 @@ async def _await_oneshot_agent(
                 role=f"{role} [Fallback:self]",
                 type_name="self",
                 workspace="inherit",
-                model=model,
+                model=exec_model,
             )
             res = await fb_handle
             return fb_handle, res

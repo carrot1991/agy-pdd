@@ -1268,18 +1268,145 @@ def _hash_workspace_file(ws: Path, rel_path: str) -> str:
         return "unreadable"
 
 
+def _normalize_task_file_list(items: list[str] | set[str] | None) -> list[str]:
+    """Normalize planned/owned file path lists, stripping optional new:/create: prefixes."""
+    out: set[str] = set()
+    for item in items or []:
+        raw = str(item or "").strip()
+        low = raw.lower()
+        if low.startswith("new:"):
+            raw = raw[4:].strip()
+        elif low.startswith("create:"):
+            raw = raw[7:].strip()
+        norm = _normalize_rel_path(raw)
+        if norm and not _is_ignored_git_path(norm):
+            out.add(norm)
+    return sorted(out)
+
+
+def _snapshot_workspace_dirty_hashes(ws: Path) -> dict[str, str]:
+    """Snapshot normalized dirty/untracked workspace file paths to SHA-256 content fingerprints."""
+    paths: set[str] = set()
+    rc_s, porcelain = _run_git(ws, ["status", "--porcelain", "-uall"])
+    if rc_s == 0 and porcelain:
+        for p in _parse_porcelain_paths(porcelain):
+            np = _normalize_rel_path(p)
+            if np and not _is_ignored_git_path(np):
+                paths.add(np)
+    rc_ut, untracked_raw = _run_git(ws, ["ls-files", "--others", "--exclude-standard"])
+    if rc_ut == 0 and untracked_raw:
+        for line in untracked_raw.splitlines():
+            np = _normalize_rel_path(line)
+            if np and not _is_ignored_git_path(np):
+                paths.add(np)
+    return {p: _hash_workspace_file(ws, p) for p in sorted(paths)}
+
+
+def _collect_sibling_task_claims(ws: Path, current_task_id: str | None = None) -> dict[str, list[str]]:
+    """Scan active sibling .handoff/*/state.json dirs and map claimed paths -> sorted sibling task IDs."""
+    hroot = ws / ".handoff"
+    if not hroot.is_dir():
+        return {}
+    cur_tid = str(current_task_id or "").strip()
+    claim_map: dict[str, set[str]] = {}
+    try:
+        children = sorted(hroot.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {}
+    for child in children:
+        if not child.is_dir():
+            continue
+        if cur_tid and child.name == cur_tid:
+            continue
+        st_path = child / "state.json"
+        if not st_path.is_file():
+            continue
+        try:
+            sib_state = json.loads(st_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(sib_state, dict):
+            continue
+        sib_tid = str(sib_state.get("task_id") or child.name).strip() or child.name
+        if cur_tid and sib_tid == cur_tid:
+            continue
+        closeout = sib_state.get("closeout")
+        if isinstance(closeout, dict) and closeout.get("committed") is True:
+            continue
+        plan_contract = sib_state.get("plan_contract")
+        raw_sib_planned = plan_contract.get("planned_files") if isinstance(plan_contract, dict) else []
+        sib_planned = raw_sib_planned if isinstance(raw_sib_planned, list) else []
+        raw_sib_owned = sib_state.get("owned_files")
+        sib_owned = raw_sib_owned if isinstance(raw_sib_owned, list) else []
+        for p in _normalize_task_file_list([*sib_planned, *sib_owned]):
+            claim_map.setdefault(p, set()).add(child.name)
+    return {p: sorted(tids) for p, tids in sorted(claim_map.items())}
+
+
+def _resolve_concurrent_isolation(
+    ws: Path,
+    candidate_paths: list[str],
+    *,
+    current_task_id: str | None = None,
+    planned_files: list[str] | set[str] | None = None,
+    owned_files: list[str] | set[str] | None = None,
+    owned_file_hashes: dict[str, str] | None = None,
+) -> dict:
+    """Isolate sibling/external concurrent files and detect shared conflicts or post-window tampering."""
+    sibling_claims = _collect_sibling_task_claims(ws, current_task_id)
+    planned_set = set(_normalize_task_file_list(planned_files))
+    tracking_enabled = owned_files is not None
+    owned_set = set(_normalize_task_file_list(owned_files)) if tracking_enabled else set()
+    current_scope_set = planned_set | owned_set
+
+    sibling_excluded: set[str] = set()
+    sibling_excluded_map: dict[str, list[str]] = {}
+    external_excluded: set[str] = set()
+    sibling_conflicts: set[str] = set()
+    sibling_conflict_map: dict[str, list[str]] = {}
+
+    for raw_p in candidate_paths:
+        norm_p = _normalize_rel_path(raw_p)
+        if not norm_p:
+            continue
+        sib_owners = sibling_claims.get(norm_p)
+        in_current_scope = norm_p in current_scope_set
+        if sib_owners:
+            if in_current_scope:
+                sibling_conflicts.add(norm_p)
+                sibling_conflict_map[norm_p] = list(sib_owners)
+            else:
+                sibling_excluded.add(norm_p)
+                sibling_excluded_map[norm_p] = list(sib_owners)
+        elif tracking_enabled and not in_current_scope:
+            external_excluded.add(norm_p)
+
+    externally_modified: list[str] = []
+    if isinstance(owned_file_hashes, dict) and owned_file_hashes:
+        for raw_p, expected_hash in sorted(owned_file_hashes.items()):
+            norm_p = _normalize_rel_path(raw_p)
+            if not norm_p or not isinstance(expected_hash, str):
+                continue
+            if _hash_workspace_file(ws, norm_p) != expected_hash:
+                externally_modified.append(norm_p)
+
+    return {
+        "sibling_claims": sibling_claims,
+        "sibling_excluded_files": sorted(sibling_excluded),
+        "sibling_excluded_map": {k: sibling_excluded_map[k] for k in sorted(sibling_excluded_map)},
+        "external_excluded_files": sorted(external_excluded),
+        "sibling_conflict_files": sorted(sibling_conflicts),
+        "sibling_conflict_map": {k: sibling_conflict_map[k] for k in sorted(sibling_conflict_map)},
+        "externally_modified_task_files": sorted(set(externally_modified)),
+    }
+
+
 def _collect_known_task_files(state: dict | None) -> list[str]:
-    """Collect normalized task file paths from plan_contract.planned_files and last_impl.changed_files."""
+    """Collect normalized task file paths from planned_files, owned_files, and last_impl.changed_files."""
     if not isinstance(state, dict):
         return []
-    known: set[str] = set()
-    for item in (state.get("plan_contract") or {}).get("planned_files") or []:
-        raw = str(item or "").strip()
-        if raw.startswith("new:"):
-            raw = raw[4:].strip()
-        norm = _normalize_rel_path(raw)
-        if norm:
-            known.add(norm)
+    known: set[str] = set(_normalize_task_file_list((state.get("plan_contract") or {}).get("planned_files")))
+    known.update(_normalize_task_file_list(state.get("owned_files")))
     for item in (state.get("last_impl") or {}).get("changed_files") or []:
         norm = _normalize_rel_path(str(item or ""))
         if norm:
@@ -3397,6 +3524,11 @@ def _capture_task_diff_bundle(
     new_file_inline_max_chars: int = 24000,
     git_baseline: dict | None = None,
     known_task_files: list[str] | set[str] | None = None,
+    *,
+    current_task_id: str | None = None,
+    planned_files: list[str] | set[str] | None = None,
+    owned_files: list[str] | set[str] | None = None,
+    owned_file_hashes: dict[str, str] | None = None,
 ) -> dict:
     """Capture staged + unstaged + newly untracked net changes with -U6 function-aware context."""
     initial_list = list(
@@ -3428,14 +3560,33 @@ def _capture_task_diff_bundle(
     overlap_included = list(overlap_info["overlap_included_files"])
     overlap_set = set(overlap_included)
 
-    task_paths = [
+    baseline_task_paths = [
         p for p in all_paths
         if not _is_initial_dirty(p, initial_list) or _normalize_rel_path(p) in overlap_set
     ]
-    untracked = [
+    baseline_untracked = [
         f for f in all_untracked
         if not _is_initial_dirty(f, initial_list) or _normalize_rel_path(f) in overlap_set
     ]
+
+    concurrent_info = _resolve_concurrent_isolation(
+        ws,
+        [*baseline_task_paths, *baseline_untracked],
+        current_task_id=current_task_id,
+        planned_files=planned_files,
+        owned_files=owned_files,
+        owned_file_hashes=owned_file_hashes,
+    )
+    excluded_set = set(concurrent_info["sibling_excluded_files"]) | set(concurrent_info["external_excluded_files"])
+    task_paths = [p for p in baseline_task_paths if _normalize_rel_path(p) not in excluded_set]
+    untracked = [f for f in baseline_untracked if _normalize_rel_path(f) not in excluded_set]
+    filtered_overlap_included = [
+        p for p in overlap_included if _normalize_rel_path(p) not in excluded_set
+    ]
+    filtered_overlap_reasons = {
+        k: v for k, v in (overlap_info.get("overlap_reasons") or {}).items()
+        if _normalize_rel_path(k) not in excluded_set
+    }
 
     task_path_set = {
         _normalize_rel_path(p) for p in [*task_paths, *untracked] if _normalize_rel_path(p)
@@ -3445,11 +3596,18 @@ def _capture_task_diff_bundle(
         if any(_normalize_rel_path(p) in task_path_set for p in _extract_porcelain_entry_paths(line))
     ]
     isolated_dirty_count = max(0, len(raw_status_lines) - len(task_status_lines))
-    if task_status_lines and isolated_dirty_count > 0:
-        filtered_status_text = (
-            "\n".join(task_status_lines)
-            + f"\n# (+{isolated_dirty_count} pre-existing dirty file(s) isolated by git_baseline)"
-        )
+    sib_excl_cnt = len(concurrent_info["sibling_excluded_files"])
+    ext_excl_cnt = len(concurrent_info["external_excluded_files"])
+    base_excl_cnt = max(0, isolated_dirty_count - sib_excl_cnt - ext_excl_cnt)
+    iso_notes: list[str] = []
+    if base_excl_cnt > 0:
+        iso_notes.append(f"{base_excl_cnt} pre-existing dirty file(s) isolated by git_baseline")
+    if sib_excl_cnt > 0:
+        iso_notes.append(f"{sib_excl_cnt} sibling task file(s) isolated")
+    if ext_excl_cnt > 0:
+        iso_notes.append(f"{ext_excl_cnt} external concurrent file(s) isolated")
+    if task_status_lines and iso_notes:
+        filtered_status_text = "\n".join(task_status_lines) + "\n# (+" + "; ".join(iso_notes) + ")"
     else:
         filtered_status_text = "\n".join(task_status_lines)
 
@@ -3536,8 +3694,14 @@ def _capture_task_diff_bundle(
         "patch_bytes": len(full_patch.encode("utf-8")),
         "file_patches": file_patches,
         "head_drifted": bool(overlap_info["head_drifted"]),
-        "overlap_included_files": overlap_included,
-        "overlap_reasons": dict(overlap_info["overlap_reasons"]),
+        "overlap_included_files": filtered_overlap_included,
+        "overlap_reasons": filtered_overlap_reasons,
+        "sibling_excluded_files": list(concurrent_info["sibling_excluded_files"]),
+        "sibling_excluded_map": dict(concurrent_info["sibling_excluded_map"]),
+        "external_excluded_files": list(concurrent_info["external_excluded_files"]),
+        "sibling_conflict_files": list(concurrent_info["sibling_conflict_files"]),
+        "sibling_conflict_map": dict(concurrent_info["sibling_conflict_map"]),
+        "externally_modified_task_files": list(concurrent_info["externally_modified_task_files"]),
     }
 
 
@@ -5757,6 +5921,34 @@ def _write_impl_handoff(
         appendix.append(f"\n### `git diff --cached --stat` (Staged)\n```text\n{diff_bundle['staged_diff_stat']}\n```")
     if diff_bundle.get("untracked_files"):
         appendix.append("\n### 新增未跟踪文件\n" + "\n".join(f"- `{f}`" for f in diff_bundle["untracked_files"]))
+    if diff_bundle.get("sibling_excluded_files"):
+        sib_map = diff_bundle.get("sibling_excluded_map") or {}
+        appendix.append(
+            "\n### 已隔离活跃兄弟任务文件\n"
+            + "\n".join(
+                f"- `{f}` (sibling={sib_map.get(f, [])})"
+                for f in diff_bundle["sibling_excluded_files"]
+            )
+        )
+    if diff_bundle.get("external_excluded_files"):
+        appendix.append(
+            "\n### 已隔离外部并发文件（Work 窗口外写入）\n"
+            + "\n".join(f"- `{f}`" for f in diff_bundle["external_excluded_files"])
+        )
+    if diff_bundle.get("sibling_conflict_files"):
+        conf_map = diff_bundle.get("sibling_conflict_map") or {}
+        appendix.append(
+            "\n### ⚠️ 并发共享冲突文件\n"
+            + "\n".join(
+                f"- `{f}` (sibling={conf_map.get(f, [])})"
+                for f in diff_bundle["sibling_conflict_files"]
+            )
+        )
+    if diff_bundle.get("externally_modified_task_files"):
+        appendix.append(
+            "\n### ⚠️ Work 窗口外被篡改的本任务文件\n"
+            + "\n".join(f"- `{f}`" for f in diff_bundle["externally_modified_task_files"])
+        )
     if gate_res:
         appendix.append(f"\n### Phase 3.5 本地确定性门禁\n- **Passed**: `{gate_res['passed']}`")
         if gate_res.get("env_blocker_only"):
@@ -7907,16 +8099,32 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
         initial_dirty,
         git_baseline=git_baseline,
         known_task_files=_collect_known_task_files(state),
+        current_task_id=task_id,
+        planned_files=(state.get("plan_contract") or {}).get("planned_files") or [],
+        owned_files=state.get("owned_files"),
+        owned_file_hashes=state.get("owned_file_hashes"),
     )
     task_files = list(diff_bundle_c.get("changed_files") or [])
     untracked_files = list(diff_bundle_c.get("untracked_files") or [])
     overlap_included = list(diff_bundle_c.get("overlap_included_files") or [])
     overlap_reasons = dict(diff_bundle_c.get("overlap_reasons") or {})
+    sibling_excluded_files = list(diff_bundle_c.get("sibling_excluded_files") or [])
+    sibling_excluded_map = dict(diff_bundle_c.get("sibling_excluded_map") or {})
+    external_excluded_files = list(diff_bundle_c.get("external_excluded_files") or [])
+    sibling_conflict_files = list(diff_bundle_c.get("sibling_conflict_files") or [])
+    sibling_conflict_map = dict(diff_bundle_c.get("sibling_conflict_map") or {})
+    externally_modified_files = list(diff_bundle_c.get("externally_modified_task_files") or [])
+    conflict_files = sorted(set([*sibling_conflict_files, *externally_modified_files]))
+    sibling_tasks = sorted({t for tids in sibling_conflict_map.values() for t in tids})
     if overlap_included:
         log(
             f"[Closeout] included overlap dirty file(s): {overlap_included} "
             f"(reasons={overlap_reasons}, head_drifted={bool(diff_bundle_c.get('head_drifted'))})"
         )
+    if sibling_excluded_files:
+        log(f"[Closeout] isolated sibling task file(s): {sibling_excluded_files} (map={sibling_excluded_map})")
+    if external_excluded_files:
+        log(f"[Closeout] isolated external concurrent file(s): {external_excluded_files}")
     closeout_meta = {
         "branch": str(diff_bundle_c.get("branch") or "").strip(),
         "changed_files": list(task_files),
@@ -7924,7 +8132,43 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
         "head_drifted": bool(diff_bundle_c.get("head_drifted", False)),
         "overlap_included_files": overlap_included,
         "overlap_reasons": overlap_reasons,
+        "sibling_excluded_files": sibling_excluded_files,
+        "sibling_excluded_map": sibling_excluded_map,
+        "external_excluded_files": external_excluded_files,
     }
+
+    if sibling_conflict_files or externally_modified_files:
+        err_parts: list[str] = []
+        if sibling_conflict_files:
+            err_parts.append(
+                f"shared file conflict with active sibling task(s) {sibling_tasks}: {', '.join(sibling_conflict_files)}"
+            )
+        if externally_modified_files:
+            err_parts.append(
+                f"task owned file(s) modified outside Work window: {', '.join(externally_modified_files)}"
+            )
+        res = {
+            "status": "BLOCKED_CONCURRENT_CONFLICT",
+            "conflict_files": conflict_files,
+            "sibling_tasks": sibling_tasks,
+            "sibling_conflict_files": sibling_conflict_files,
+            "sibling_conflict_map": sibling_conflict_map,
+            "externally_modified_files": externally_modified_files,
+            "committed": False,
+            "commit_sha": "",
+            "push_status": "SKIPPED_BLOCKED",
+            "cleaned": False,
+            "error": "Refusing to commit due to concurrent conflict: " + "; ".join(err_parts),
+            **closeout_meta,
+            "updated_at": _utc_now(),
+        }
+        state["closeout"] = res
+        _persist_state(workspace_root, task_id, state)
+        log(
+            f"[Closeout BLOCKED_CONCURRENT_CONFLICT] conflict_files={conflict_files} "
+            f"sibling_tasks={sibling_tasks} externally_modified_files={externally_modified_files}"
+        )
+        return res
 
     if not task_files:
         clean_info = _cleanup_task_handoff(workspace_root, task_id) if auto_cleanup else {"cleaned": False}
@@ -8656,6 +8900,130 @@ try:
         on_agent_fallback=_trigger_slim_agent_fallback,
     )
 
+    def _record_work_window_ownership(
+        pre_hashes: dict[str, str],
+        post_hashes: dict[str, str],
+        window_label: str = "",
+        *,
+        preserve_disk_state: bool = False,
+        pre_sibling_claims: dict[str, list[str]] | None = None,
+    ) -> dict:
+        """Diff pre/post dirty hashes, skip sibling-exclusive paths, and persist owned_files + owned_file_hashes."""
+        changed_paths: list[str] = []
+        skipped_committed_clean: list[str] = []
+        post_disk_hashes: dict[str, str] = {}
+        for p in sorted(set(pre_hashes) | set(post_hashes)):
+            if pre_hashes.get(p) == post_hashes.get(p):
+                continue
+            # If a previously dirty file vanished from post_hashes solely because another
+            # session committed it cleanly with identical on-disk content, do not claim it.
+            if p in pre_hashes and p not in post_hashes:
+                cur_hash = _hash_workspace_file(workspace_root, p)
+                post_disk_hashes[p] = cur_hash
+                if cur_hash == pre_hashes[p]:
+                    skipped_committed_clean.append(p)
+                    continue
+            changed_paths.append(p)
+        if preserve_disk_state and not changed_paths:
+            return {"window_mutated": [], "added_owned": [], "skipped_sibling": []}
+        sibling_claims: dict[str, list[str]] = {}
+        post_sibling_claims = _collect_sibling_task_claims(workspace_root, task_id)
+        for src in (pre_sibling_claims or {}, post_sibling_claims):
+            for k, tids in src.items():
+                nk = _normalize_rel_path(str(k or ""))
+                if not nk:
+                    continue
+                bucket = sibling_claims.setdefault(nk, [])
+                for tid in tids:
+                    if tid not in bucket:
+                        bucket.append(tid)
+        planned_set = set(_normalize_task_file_list(planned_files))
+        planned_set.update(_normalize_task_file_list((state.get("plan_contract") or {}).get("planned_files")))
+        existing_owned = state.get("owned_files")
+        if (not isinstance(existing_owned, list)) and (not changed_paths):
+            return {"window_mutated": [], "added_owned": [], "skipped_sibling": []}
+        owned_set = set(_normalize_task_file_list(existing_owned)) if isinstance(existing_owned, list) else set()
+        owned_hashes: dict[str, str] = {}
+        if isinstance(state.get("owned_file_hashes"), dict):
+            for k, v in state["owned_file_hashes"].items():
+                nk = _normalize_rel_path(str(k or ""))
+                if nk and isinstance(v, str):
+                    owned_hashes[nk] = v
+
+        added: list[str] = []
+        skipped_sibling: list[str] = []
+        for p in changed_paths:
+            if p in sibling_claims and p not in planned_set and p not in owned_set:
+                skipped_sibling.append(p)
+                continue
+            if p not in owned_set:
+                added.append(p)
+            owned_set.add(p)
+            owned_hashes[p] = (
+                post_hashes[p]
+                if p in post_hashes
+                else post_disk_hashes.get(p, _hash_workspace_file(workspace_root, p))
+            )
+
+        state["owned_files"] = sorted(owned_set)
+        state["owned_file_hashes"] = {k: owned_hashes[k] for k in sorted(owned_hashes)}
+        if preserve_disk_state and state_path.exists():
+            try:
+                disk_state = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(disk_state, dict):
+                    disk_state["owned_files"] = list(state["owned_files"])
+                    disk_state["owned_file_hashes"] = dict(state["owned_file_hashes"])
+                    _persist_state(workspace_root, task_id, disk_state)
+                else:
+                    _persist_state(workspace_root, task_id, state)
+            except Exception:
+                _persist_state(workspace_root, task_id, state)
+        else:
+            _persist_state(workspace_root, task_id, state)
+        if added or skipped_sibling or skipped_committed_clean:
+            log(
+                f"[Ownership {window_label or 'Work'}] owned={len(state['owned_files'])} "
+                f"(+{len(added)}: {added[:10]})"
+                + (f" skipped_sibling={skipped_sibling[:10]}" if skipped_sibling else "")
+                + (f" skipped_committed_clean={skipped_committed_clean[:10]}" if skipped_committed_clean else "")
+            )
+        return {
+            "window_mutated": changed_paths,
+            "added_owned": added,
+            "skipped_sibling": skipped_sibling,
+        }
+
+    async def _run_work_turn_tracked(
+        warm_prompt: str,
+        cold_prompt: str,
+        schema: dict,
+        turn_label: str,
+        watermark_override: int | None = None,
+    ) -> tuple[dict, str]:
+        pre_hashes = _snapshot_workspace_dirty_hashes(workspace_root)
+        pre_sibling_claims = _collect_sibling_task_claims(workspace_root, task_id)
+        failed = False
+        try:
+            return await work_session.run_turn(
+                warm_prompt,
+                cold_prompt,
+                schema,
+                turn_label,
+                watermark_override=watermark_override,
+            )
+        except Exception:
+            failed = True
+            raise
+        finally:
+            post_hashes = _snapshot_workspace_dirty_hashes(workspace_root)
+            _record_work_window_ownership(
+                pre_hashes,
+                post_hashes,
+                turn_label,
+                preserve_disk_state=failed,
+                pre_sibling_claims=pre_sibling_claims,
+            )
+
     start_round = 1
     if p2_fix_mode:
         start_round = int((state.get("last_review") or {}).get("round") or state.get("round") or 1) + 1
@@ -8736,7 +9104,23 @@ try:
                     role_kind="worker",
                 )
 
-            grp_pairs = await parallel(parallel_groups, _run_group_item)
+            pre_par_hashes = _snapshot_workspace_dirty_hashes(workspace_root)
+            pre_par_sibling_claims = _collect_sibling_task_claims(workspace_root, task_id)
+            par_failed = False
+            try:
+                grp_pairs = await parallel(parallel_groups, _run_group_item)
+            except Exception:
+                par_failed = True
+                raise
+            finally:
+                post_par_hashes = _snapshot_workspace_dirty_hashes(workspace_root)
+                _record_work_window_ownership(
+                    pre_par_hashes,
+                    post_par_hashes,
+                    "Parallel Impl",
+                    preserve_disk_state=par_failed,
+                    pre_sibling_claims=pre_par_sibling_claims,
+                )
             grp_handles = [p[0] for p in grp_pairs]
             grp_results = [p[1] for p in grp_pairs]
             _record_model_activity(model_last_active_at, par_exec_model)
@@ -8811,6 +9195,10 @@ try:
                 new_file_inline_max_chars=new_file_inline_max_chars,
                 git_baseline=git_baseline,
                 known_task_files=_collect_known_task_files(state),
+                current_task_id=task_id,
+                planned_files=(state.get("plan_contract") or {}).get("planned_files") or [],
+                owned_files=state.get("owned_files"),
+                owned_file_hashes=state.get("owned_file_hashes"),
             )
             if prev_diff_bundle.get("overlap_included_files"):
                 log(
@@ -8869,7 +9257,7 @@ try:
 2. {_render_verify_instruction_fix()}（若确认失败严格属于与本次改动无关的宿主机缺失环境/只读挂载/外部服务阻塞且严禁弱化断言，可在可选字段 `env_blockers` 写明简短原因，将由独立 Surgeon 核验。）
 3. 结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`。
 4. 返回 JSON 结构结果（{f'`round={start_round}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else f'`round={start_round}`、`tests_passed`、`impl_markdown` 逐条写明所选 P2 修复证据、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，`commit_type`、`scope`、`subject` ≤72 字符、`body`；**禁止仅描述本轮 P2 局部补丁**；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
-            impl_res, _ = await work_session.run_turn(p2_fix_prompt, p2_fix_prompt, active_impl_schema, f"P2 Fix R{start_round}")
+            impl_res, _ = await _run_work_turn_tracked(p2_fix_prompt, p2_fix_prompt, active_impl_schema, f"P2 Fix R{start_round}")
             log(f"[P2 Fix Started] task_id={task_id} start_round={start_round} selected_count={len(selected_p2_items)}")
         elif skip_impl:
             phase("2-3. Skip Initial Work Agent Implementation (Resume at Phase 3.5 Local Gate)")
@@ -8949,7 +9337,7 @@ try:
 3. 保持上下文紧凑与排障收敛：多点只读探查优先同轮并行 `read_file` 或合并单条组合 shell 命令（禁逐轮单条 `grep`/`javap`）；新写单测前先一次性查清同模块 Fixture 与依赖签名；测试通过时只保留最后 20 行摘要，失败时先一次性读全未截断报错栈（如 Surefire XML / `-DtrimStackTrace=false`）收齐根因再批量修复重跑（严禁仅为看栈重复跑构建）；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（{'`round=1`、`tests_passed`、`summary` ≤120 字，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else '`round=1`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。{work_contract_self_check}"""
 
-            impl_res, _ = await work_session.run_turn(impl_r1_prompt, impl_r1_prompt, active_impl_schema, "Implement R1")
+            impl_res, _ = await _run_work_turn_tracked(impl_r1_prompt, impl_r1_prompt, active_impl_schema, "Implement R1")
 
 
     def _update_failed_verify_sigs_from_gate(g_res: dict) -> None:
@@ -9216,7 +9604,21 @@ try:
                 new_file_inline_max_chars=new_file_inline_max_chars,
                 git_baseline=git_baseline,
                 known_task_files=_collect_known_task_files(state),
+                current_task_id=task_id,
+                planned_files=(state.get("plan_contract") or {}).get("planned_files") or [],
+                owned_files=state.get("owned_files"),
+                owned_file_hashes=state.get("owned_file_hashes"),
             )
+            if diff_bundle.get("sibling_excluded_files"):
+                log(
+                    f"[Local Gate R{round_num}] isolated sibling task file(s): "
+                    f"{diff_bundle['sibling_excluded_files']} (map={diff_bundle.get('sibling_excluded_map')})"
+                )
+            if diff_bundle.get("external_excluded_files"):
+                log(
+                    f"[Local Gate R{round_num}] isolated external concurrent file(s): "
+                    f"{diff_bundle['external_excluded_files']}"
+                )
             if diff_bundle.get("overlap_included_files"):
                 log(
                     f"[Local Gate R{round_num}] included overlap dirty file(s): "
@@ -9493,7 +9895,7 @@ try:
                 prev_impl_summary=str(latest_impl.get("summary") or ""),
             )
 
-            latest_impl, _ = await work_session.run_turn(
+            latest_impl, _ = await _run_work_turn_tracked(
                 warm_gate_fix,
                 cold_gate_fix,
                 active_impl_schema,
@@ -10727,7 +11129,7 @@ try:
                     warm_veto_fix, cold_veto_fix = _build_local_gate_fix_prompts(
                         round_num, veto_failure_text, "", diff_bundle
                     )
-                    veto_impl_res, _ = await work_session.run_turn(
+                    veto_impl_res, _ = await _run_work_turn_tracked(
                         warm_veto_fix,
                         cold_veto_fix,
                         active_impl_schema,
@@ -11166,7 +11568,7 @@ try:
                             diff_bundle,
                             prev_impl_summary=str(impl_res.get("summary") or ""),
                         )
-                        veto_impl_res, _ = await work_session.run_turn(
+                        veto_impl_res, _ = await _run_work_turn_tracked(
                             warm_veto_fix,
                             cold_veto_fix,
                             active_impl_schema,
@@ -11354,7 +11756,7 @@ try:
 ---
 {warm_fix_prompt}"""
 
-        impl_res, _ = await work_session.run_turn(warm_fix_prompt, cold_fix_prompt, active_impl_schema, f"Fix R{next_round}")
+        impl_res, _ = await _run_work_turn_tracked(warm_fix_prompt, cold_fix_prompt, active_impl_schema, f"Fix R{next_round}")
         impl_res, diff_bundle, gate_res, impl_handoff_rel, active_full_gate_task = await _ensure_local_gate_and_handoff(
             next_round,
             impl_res,
@@ -11637,6 +12039,11 @@ try:
         + (f", error={closeout_result['error']}" if closeout_result.get("error") else "")
         + (f", push_error={closeout_result['push_error']}" if closeout_result.get("push_error") else "")
         + (f", secret_files={closeout_result['secret_files']}" if closeout_result.get("secret_files") else "")
+        + (f", conflict_files={closeout_result['conflict_files']}" if closeout_result.get("conflict_files") else "")
+        + (f", sibling_tasks={closeout_result['sibling_tasks']}" if closeout_result.get("sibling_tasks") else "")
+        + (f", externally_modified_files={closeout_result['externally_modified_files']}" if closeout_result.get("externally_modified_files") else "")
+        + (f", sibling_excluded_files={closeout_result['sibling_excluded_files']}" if closeout_result.get("sibling_excluded_files") else "")
+        + (f", external_excluded_files={closeout_result['external_excluded_files']}" if closeout_result.get("external_excluded_files") else "")
     )
 
     obs_parts = [f"calls={total_calls}", f"cold_start_in={cold_start_in}"]

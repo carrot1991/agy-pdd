@@ -81,9 +81,9 @@ description: >-
 - **常规评审 `P0=0 && P1=0 && P2=0`**：自动触发 Phase 6（优先 0-Token 复用 `suggested_commit`，缺失按档位回退 `0-token-template` 或 1-shot `Helium Low` → 密钥守卫 & `git_baseline` 隔离提交 → 自动 `git push [-u]` → 仅 commit 成功后清理 `.handoff/<task-id>/`）。
 - **常规评审 `P0=0 && P1=0 && P2>0`**：**暂停收尾**，保留 `.handoff/<task-id>/` 与 `.active-workflow.json`（状态 `AWAITING_P2_DECISION`），向用户展示编号 P2 清单（`P2-1`、`P2-2`...）并提供三选一：① 修复全部（`p2_fix_all=True`）、② 修复指定（`p2_fix_items=[...]`）、③ 跳过直接收尾（`closeout_only=True`）。
 - **最终汇总汇报（严禁重复执行冗余 shell 校验）**：
-  - 当 `Local Gate PASS` 且 `closeout_status` 为 `AWAITING_P2_DECISION` 或 `COMPLETED` 时，主会话应直接基于 `FINAL_SUMMARY` / `CLOSEOUT_RESULT` / 评审报告汇总汇报，**禁止再重复执行 `git status` / `git diff` / `git log` 或重跑已通过测试命令**（仅在以下情形例外：① `PUSH_FAILED` / `COMMIT_FAILED` / `BLOCKED_SECRET_FILE`；② 本次启动时工作区非干净 / 存在 `initial_dirty_files`，须先执行轻量 `git status --short` 核对重叠与遗留改动；③ 用户明确要求演示）。
+  - 当 `Local Gate PASS` 且 `closeout_status` 为 `AWAITING_P2_DECISION` 或 `COMPLETED` 时，主会话应直接基于 `FINAL_SUMMARY` / `CLOSEOUT_RESULT` / 评审报告汇总汇报，**禁止再重复执行 `git status` / `git diff` / `git log` 或重跑已通过测试命令**（仅在以下情形例外：① `PUSH_FAILED` / `COMMIT_FAILED` / `BLOCKED_SECRET_FILE` / `BLOCKED_CONCURRENT_CONFLICT`；② 本次启动时工作区非干净 / 存在 `initial_dirty_files`，须先执行轻量 `git status --short` 核对重叠与遗留改动；③ 用户明确要求演示）。
   - 汇报必含：
     - 任务 ID、Tier/Profile、分支与变更文件概览（`branch` / `changed_files`）、评审模式、最终状态（`APPROVED` / `ESCALATED`）、总轮次与重启次数；
     - 双轴最终结论（Standards 轴 / Spec 轴 P0 与 P1 数量）；
-    - Phase 6 收尾结果（`closeout_status`、`commit_sha`、`push_status`、`cleaned`；若 `PUSH_FAILED` 明确标注「已提交未推送」及错误详情；若 `COMMIT_FAILED`/`BLOCKED_SECRET_FILE` 提示现场已保留）；
+    - Phase 6 收尾结果（`closeout_status`、`commit_sha`、`push_status`、`cleaned`；若 `PUSH_FAILED` 明确标注「已提交未推送」及错误详情；若 `COMMIT_FAILED`/`BLOCKED_SECRET_FILE` 提示现场已保留；若 `BLOCKED_CONCURRENT_CONFLICT` 明确列出 `conflict_files`、`sibling_tasks`、`externally_modified_files` 并提示已保留 `.handoff/` 现场等待人工消解；若存在 `sibling_excluded_files`/`external_excluded_files` 简述已隔离文件）；
     - 若尚存待决 P2 建议，逐条编号列出等待用户决策。

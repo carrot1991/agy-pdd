@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -6679,6 +6680,9 @@ def run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests() -> None:
             st_p2["status"] = "APPROVED"
             st_p2["model_display_names"]["implementer"] = "Gemini Helium (Medium)"
             st_p2["primary_implementer_model"] = "Gemini Helium (High)"
+            # Drop prior Work-window ownership hashes since this synthetic check edits app.py directly outside Work Agent
+            st_p2.pop("owned_files", None)
+            st_p2.pop("owned_file_hashes", None)
             (tdir / "state.json").write_text(json.dumps(st_p2, ensure_ascii=False), encoding="utf-8")
             fin_res = mcp_mod.tool_finalize_workflow({"workspace_path": str(ws), "task_id": tid, "auto_commit": True, "auto_push": False, "auto_cleanup": False})
             assert fin_res["committed"] is True
@@ -11965,6 +11969,631 @@ def run_workflow_explicit_model_routing_hardening_tests() -> None:
         assert "model" not in sfm, f"agents/{sub_name} must omit frontmatter 'model:', got {sfm.get('model')!r}"
 
 
+def run_workflow_concurrent_session_isolation_tests() -> None:
+    """Test 38: Concurrent same-repo session isolation, owned_files/hashes tracking, & BLOCKED_CONCURRENT_CONFLICT."""
+    import hashlib
+    import importlib.util
+
+    workflow_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = workflow_path.read_text(encoding="utf-8")
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    wf_ns: dict = {
+        "log": lambda *a: None,
+        "agent": None,
+        "tokens_used": lambda _h: {},
+    }
+    exec(compile(prefix_src, str(workflow_path), "exec"), wf_ns)
+    _collect_sibling_task_claims = wf_ns["_collect_sibling_task_claims"]
+    _capture_task_diff_bundle = wf_ns["_capture_task_diff_bundle"]
+    _hash_workspace_file = wf_ns["_hash_workspace_file"]
+    _snapshot_workspace_dirty_hashes = wf_ns["_snapshot_workspace_dirty_hashes"]
+
+    def _read_state(ws: Path, tid: str) -> dict:
+        return json.loads((ws / ".handoff" / tid / "state.json").read_text(encoding="utf-8"))
+
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_s38", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+
+    def _write_sibling_state(ws: Path, tid: str, planned: list[str], owned: list[str] | None = None, committed: bool = False) -> None:
+        sdir = ws / ".handoff" / tid
+        sdir.mkdir(parents=True, exist_ok=True)
+        st = {
+            "task_id": tid,
+            "status": "APPROVED" if committed else "IMPLEMENTING",
+            "plan_contract": {"planned_files": list(planned)},
+        }
+        if owned is not None:
+            st["owned_files"] = list(owned)
+        if committed:
+            st["closeout"] = {"status": "COMPLETED", "committed": True}
+        (sdir / "state.json").write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 38a: Work window ownership tracking + sibling isolation + external concurrent isolation + unplanned helper kept
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n", encoding="utf-8")
+        subprocess.run(["git", "add", "go.mod"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "chore: add go.mod"], cwd=str(ws), check=True)
+
+        # Pre-existing dirty file untouched by task
+        (ws / "pre_dirty.txt").write_text("pre-existing dirty\n", encoding="utf-8")
+
+        # Active sibling + completed sibling (completed must be ignored)
+        _write_sibling_state(ws, "sibling-data-03", planned=["sibling_new.py"], owned=["sibling_owned.py"], committed=False)
+        _write_sibling_state(ws, "done-sibling", planned=["done_sib.py"], owned=["done_sib_owned.py"], committed=True)
+        claims = _collect_sibling_task_claims(ws, "task-a")
+        assert claims == {
+            "sibling_new.py": ["sibling-data-03"],
+            "sibling_owned.py": ["sibling-data-03"],
+        }, claims
+
+        rev_prompts_38a: list[str] = []
+
+        class IsoAgent38a:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+                self.conversation_id = f"s38a-{id(self)}"
+
+            def __await__(self):
+                async def _oneshot():
+                    return {"commit_type": "feat", "scope": "iso", "subject": "隔离并发会话文件改动", "body": ""}
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        # Task's own planned + unplanned helper file
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'task-a'\n", encoding="utf-8")
+                        (ws / "helper.py").write_text("def helper() -> int:\n    return 42\n", encoding="utf-8")
+                        # Sibling writes its files DURING our Work window (including staging one in shared index)
+                        (ws / "sibling_new.py").write_text("SIB = 1\n", encoding="utf-8")
+                        (ws / "sibling_owned.py").write_text("SIB = 2\n", encoding="utf-8")
+                        subprocess.run(["git", "add", "sibling_new.py"], cwd=str(ws), check=True)
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "implemented task-a"}
+                    rev_prompts_38a.append(prompt)
+                    # Non-PDD external concurrent session writes file OUTSIDE Work window
+                    (ws / "ext_outside.py").write_text("EXT = 99\n", encoding="utf-8")
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_38a = _exec_workflow(
+            {
+                "task_id": "task-a-iso",
+                "requirement": "Implement task A with concurrent sibling isolation",
+                "plan_content": "# Plan\n- AC-1: isolate sibling and external files\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -c 'print(1)'"],
+                "full_verify_commands": ["python3 -c 'print(1)'"],
+                "tier": "M",
+                "profile": "balanced",
+                "auto_commit": True,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            IsoAgent38a,
+        )
+        state_38a = _read_state(ws, "task-a-iso")
+        assert state_38a["owned_files"] == ["app.py", "helper.py"], state_38a.get("owned_files")
+        assert sorted(state_38a["owned_file_hashes"].keys()) == ["app.py", "helper.py"], state_38a.get("owned_file_hashes")
+        assert state_38a["owned_file_hashes"]["app.py"] == hashlib.sha256((ws / "app.py").read_bytes()).hexdigest()
+        assert state_38a["last_impl"]["changed_files"] == ["app.py", "helper.py"], state_38a["last_impl"]["changed_files"]
+        co_38a = state_38a["closeout"]
+        assert co_38a["status"] == "COMPLETED", co_38a
+        assert co_38a["committed"] is True, co_38a
+        assert sorted(co_38a["sibling_excluded_files"]) == ["sibling_new.py", "sibling_owned.py"], co_38a
+        assert co_38a["external_excluded_files"] == ["ext_outside.py"], co_38a
+        committed_38a = subprocess.run(
+            ["git", "show", "--name-only", "--pretty=format:", "HEAD"],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        committed_38a = sorted(f.strip() for f in committed_38a if f.strip())
+        assert committed_38a == ["app.py", "helper.py"], committed_38a
+        # Sibling, external, and pre-dirty files remain untouched on disk; sibling_new.py stays staged
+        assert (ws / "sibling_new.py").read_text(encoding="utf-8") == "SIB = 1\n"
+        assert (ws / "sibling_owned.py").read_text(encoding="utf-8") == "SIB = 2\n"
+        assert (ws / "ext_outside.py").read_text(encoding="utf-8") == "EXT = 99\n"
+        assert (ws / "pre_dirty.txt").read_text(encoding="utf-8") == "pre-existing dirty\n"
+        cached_after_38a = subprocess.run(
+            ["git", "diff", "--cached", "--name-only"],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        assert "sibling_new.py" in cached_after_38a, cached_after_38a
+        assert rev_prompts_38a and "sibling_new.py" not in rev_prompts_38a[0], rev_prompts_38a[0][:600]
+        assert any("isolated sibling task file(s)" in l for l in logs_38a), logs_38a
+        assert any("isolated external concurrent file(s)" in l for l in logs_38a), logs_38a
+
+    # 38b: LocalGateFix window updates owned_files & owned_file_hashes without false tampering block
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        work_calls_38b = [0]
+
+        class GateFixAgent38b:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+                self.conversation_id = f"s38b-{id(self)}"
+
+            def __await__(self):
+                async def _oneshot():
+                    return {"commit_type": "fix", "scope": "gate", "subject": "修复本地门禁并更新归属哈希", "body": ""}
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        work_calls_38b[0] += 1
+                        if work_calls_38b[0] == 1:
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'broken'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "r1"}
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'fixed'\n", encoding="utf-8")
+                        (ws / "gate_fix_note.txt").write_text("fixed\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "gate fixed"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                    }
+                return _turn()
+
+        _exec_workflow(
+            {
+                "task_id": "task-b-gatefix",
+                "requirement": "Verify LocalGateFix window ownership update",
+                "plan_content": "# Plan\n- AC-1: pass gate after bounce-back\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -c \"import app; assert app.greet() == 'fixed'\""],
+                "full_verify_commands": ["python3 -c \"import app; assert app.greet() == 'fixed'\""],
+                "tier": "M",
+                "profile": "balanced",
+                "auto_commit": True,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            GateFixAgent38b,
+        )
+        state_38b = _read_state(ws, "task-b-gatefix")
+        assert work_calls_38b[0] == 2, work_calls_38b
+        assert state_38b["owned_files"] == ["app.py", "gate_fix_note.txt"], state_38b["owned_files"]
+        assert state_38b["owned_file_hashes"]["app.py"] == _hash_workspace_file(ws, "app.py")
+        assert state_38b["closeout"]["status"] == "COMPLETED", state_38b["closeout"]
+
+    # 38c: AWAITING_P2_DECISION -> P2 Fix updates hashes; closeout_only isolates external file & blocks tampering
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+
+        class P2PauseAgent38c:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+                self.conversation_id = f"s38c-{id(self)}"
+
+            def __await__(self):
+                async def _oneshot():
+                    return {"commit_type": "feat", "scope": "p2", "subject": "完成P2续跑隔离校验", "body": ""}
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        content = "def greet() -> str:\n    return 'p2-fixed'\n" if "P2 顺手修复" in prompt else "def greet() -> str:\n    return 'v1'\n"
+                        (ws / "app.py").write_text(content, encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "ok"}
+                    is_p2_rev = "P2 修复复审" in prompt or "p2_fix" in prompt.lower() or "选定" in prompt
+                    return {
+                        "standards": {
+                            "axis": "standards",
+                            "passed": True,
+                            "p0_issues": [],
+                            "p1_issues": [],
+                            "p2_issues": [] if is_p2_rev else ["app.py:1 optional docstring"],
+                            "markdown_report": "",
+                            "summary": "ok",
+                        },
+                        "spec": {
+                            "axis": "spec",
+                            "passed": True,
+                            "p0_issues": [],
+                            "p1_issues": [],
+                            "p2_issues": [],
+                            "markdown_report": "",
+                            "summary": "ok",
+                        },
+                    }
+                return _turn()
+
+        _exec_workflow(
+            {
+                "task_id": "task-c-p2",
+                "requirement": "Verify P2 pause inheritance and tampering block",
+                "plan_content": "# Plan\n- AC-1: greet\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -c 'print(1)'"],
+                "full_verify_commands": ["python3 -c 'print(1)'"],
+                "tier": "M",
+                "profile": "balanced",
+                "auto_commit": True,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            P2PauseAgent38c,
+        )
+        st_paused = _read_state(ws, "task-c-p2")
+        assert st_paused["closeout"]["status"] == "AWAITING_P2_DECISION", st_paused["closeout"]
+        assert st_paused["owned_files"] == ["app.py"]
+        pre_p2_hash = st_paused["owned_file_hashes"]["app.py"]
+
+        # P2 Fix continuation (p2_fix_all=True) must update owned_file_hashes
+        _exec_workflow(
+            {
+                "task_id": "task-c-p2",
+                "p2_fix_all": True,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            P2PauseAgent38c,
+        )
+        st_after_p2 = _read_state(ws, "task-c-p2")
+        assert st_after_p2["owned_files"] == ["app.py"], st_after_p2["owned_files"]
+        post_p2_hash = st_after_p2["owned_file_hashes"]["app.py"]
+        assert post_p2_hash != pre_p2_hash, (pre_p2_hash, post_p2_hash)
+        assert post_p2_hash == _hash_workspace_file(ws, "app.py")
+        assert "p2-fixed" in (ws / "app.py").read_text(encoding="utf-8")
+
+        # External file appears during P2 pause -> closeout_only isolates it
+        (ws / "p2_pause_ext.py").write_text("OTHER = True\n", encoding="utf-8")
+        # Tamper owned file -> closeout_only MUST hard-block with BLOCKED_CONCURRENT_CONFLICT
+        orig_app = (ws / "app.py").read_text(encoding="utf-8")
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'tampered'\n", encoding="utf-8")
+        _, logs_blocked = _exec_workflow(
+            {
+                "task_id": "task-c-p2",
+                "closeout_only": True,
+                "auto_commit": True,
+                "auto_push": False,
+                "auto_cleanup": True,
+            },
+            ws,
+            P2PauseAgent38c,
+        )
+        st_blocked = _read_state(ws, "task-c-p2")
+        assert st_blocked["closeout"]["status"] == "BLOCKED_CONCURRENT_CONFLICT", st_blocked["closeout"]
+        assert st_blocked["closeout"]["committed"] is False
+        assert st_blocked["closeout"]["push_status"] == "SKIPPED_BLOCKED"
+        assert st_blocked["closeout"]["cleaned"] is False
+        assert st_blocked["closeout"]["externally_modified_files"] == ["app.py"], st_blocked["closeout"]
+        assert st_blocked["closeout"]["external_excluded_files"] == ["p2_pause_ext.py"], st_blocked["closeout"]
+        assert (ws / ".handoff" / "task-c-p2" / "state.json").is_file()
+        assert any("BLOCKED_CONCURRENT_CONFLICT" in l and "externally_modified_files=['app.py']" in l for l in logs_blocked), logs_blocked
+
+        # Restore original content -> closeout_only succeeds and excludes p2_pause_ext.py
+        (ws / "app.py").write_text(orig_app, encoding="utf-8")
+        _exec_workflow(
+            {
+                "task_id": "task-c-p2",
+                "closeout_only": True,
+                "auto_commit": True,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            P2PauseAgent38c,
+        )
+        st_p2_done = _read_state(ws, "task-c-p2")
+        assert st_p2_done["closeout"]["status"] == "COMPLETED", st_p2_done["closeout"]
+        assert st_p2_done["closeout"]["external_excluded_files"] == ["p2_pause_ext.py"]
+        committed_38c = subprocess.run(
+            ["git", "show", "--name-only", "--pretty=format:", "HEAD"],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        assert [f.strip() for f in committed_38c if f.strip()] == ["app.py"], committed_38c
+        assert (ws / "p2_pause_ext.py").exists()
+
+    # 38d: Shared file conflict (go.mod) -> BLOCKED_CONCURRENT_CONFLICT in BOTH Workflow & MCP finalize_workflow
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n", encoding="utf-8")
+        subprocess.run(["git", "add", "go.mod"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "chore: add go.mod"], cwd=str(ws), check=True)
+        _write_sibling_state(ws, "sibling-gomod", planned=["go.mod", "sib_only.py"], committed=False)
+
+        class SharedConflictAgent38d:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+                self.conversation_id = f"s38d-{id(self)}"
+
+            def __await__(self):
+                async def _oneshot():
+                    return {"commit_type": "feat", "scope": "mod", "subject": "更新依赖", "body": ""}
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'conflict'\n", encoding="utf-8")
+                        (ws / "go.mod").write_text("module example.com/demo\n\ngo 1.23\n", encoding="utf-8")
+                        (ws / "sib_only.py").write_text("SIB_ONLY = 1\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "edited go.mod"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_conf = _exec_workflow(
+            {
+                "task_id": "task-d-conflict",
+                "requirement": "Update app and go.mod",
+                "plan_content": "# Plan\n- AC-1: update go.mod\n",
+                "planned_files": ["app.py", "go.mod"],
+                "fast_verify_commands": ["python3 -c 'print(1)'"],
+                "full_verify_commands": ["python3 -c 'print(1)'"],
+                "tier": "M",
+                "profile": "balanced",
+                "auto_commit": True,
+                "auto_push": False,
+                "auto_cleanup": True,
+            },
+            ws,
+            SharedConflictAgent38d,
+        )
+        st_conf = _read_state(ws, "task-d-conflict")
+        co_conf = st_conf["closeout"]
+        assert co_conf["status"] == "BLOCKED_CONCURRENT_CONFLICT", co_conf
+        assert co_conf["committed"] is False
+        assert co_conf["push_status"] == "SKIPPED_BLOCKED"
+        assert co_conf["cleaned"] is False
+        assert co_conf["conflict_files"] == ["go.mod"], co_conf
+        assert co_conf["sibling_tasks"] == ["sibling-gomod"], co_conf
+        assert co_conf["sibling_excluded_files"] == ["sib_only.py"], co_conf
+        assert (ws / ".handoff" / "task-d-conflict" / "state.json").is_file()
+        assert any("conflict_files=['go.mod']" in l and "sibling_tasks=['sibling-gomod']" in l for l in logs_conf), logs_conf
+
+        # Verify MCP tool_finalize_workflow blocks identically
+        mcp_res_conf = mcp_mod.tool_finalize_workflow({
+            "workspace_path": str(ws),
+            "task_id": "task-d-conflict",
+            "auto_commit": True,
+            "auto_push": False,
+            "auto_cleanup": True,
+        })
+        assert mcp_res_conf["ok"] is False, mcp_res_conf
+        assert mcp_res_conf["status"] == "BLOCKED_CONCURRENT_CONFLICT", mcp_res_conf
+        assert mcp_res_conf["committed"] is False
+        assert mcp_res_conf["push_status"] == "SKIPPED_BLOCKED"
+        assert mcp_res_conf["cleaned"] is False
+        assert mcp_res_conf["conflict_files"] == ["go.mod"], mcp_res_conf
+        assert mcp_res_conf["sibling_tasks"] == ["sibling-gomod"], mcp_res_conf
+        assert mcp_res_conf["sibling_excluded_files"] == ["sib_only.py"], mcp_res_conf
+        assert (ws / ".handoff" / "task-d-conflict" / "state.json").is_file()
+
+    # 38e: MCP capture_git_summary & tool_finalize_workflow: sibling/external isolation, legacy mode, revert tampering
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        base = mcp_mod.capture_git_baseline(ws)
+        _write_sibling_state(ws, "sib-mcp", planned=["sib.py"], committed=False)
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'mcp-ok'\n", encoding="utf-8")
+        (ws / "sib.py").write_text("SIB = 1\n", encoding="utf-8")
+        (ws / "ext.py").write_text("EXT = 1\n", encoding="utf-8")
+        h_app = _hash_workspace_file(ws, "app.py")
+
+        # Legacy mode (owned_files=None): sibling excluded, non-sibling normal file KEPT
+        gs_legacy = mcp_mod.capture_git_summary(
+            ws,
+            initial_dirty_files=base["initial_dirty_files"],
+            git_baseline=base,
+            current_task_id="mcp-t1",
+            planned_files=["app.py"],
+            owned_files=None,
+        )
+        assert gs_legacy["sibling_excluded_files"] == ["sib.py"], gs_legacy
+        assert gs_legacy["external_excluded_files"] == [], gs_legacy
+        assert sorted(gs_legacy["changed_files"]) == ["app.py", "ext.py"], gs_legacy
+
+        # Tracked mode (owned_files=["app.py"]): sibling & external both isolated
+        gs_tracked = mcp_mod.capture_git_summary(
+            ws,
+            initial_dirty_files=base["initial_dirty_files"],
+            git_baseline=base,
+            current_task_id="mcp-t1",
+            planned_files=["app.py"],
+            owned_files=["app.py"],
+            owned_file_hashes={"app.py": h_app},
+        )
+        assert gs_tracked["sibling_excluded_files"] == ["sib.py"], gs_tracked
+        assert gs_tracked["external_excluded_files"] == ["ext.py"], gs_tracked
+        assert gs_tracked["changed_files"] == ["app.py"], gs_tracked
+        assert gs_tracked["externally_modified_task_files"] == [], gs_tracked
+
+        # External revert of owned file makes task_files empty -> STILL BLOCKED_CONCURRENT_CONFLICT
+        orig_head_app = subprocess.run(
+            ["git", "show", "HEAD:app.py"], cwd=str(ws), capture_output=True, text=True, check=True
+        ).stdout
+        (ws / "app.py").write_text(orig_head_app, encoding="utf-8")
+        t1_dir = ws / ".handoff" / "mcp-t1"
+        t1_dir.mkdir(parents=True, exist_ok=True)
+        (t1_dir / "state.json").write_text(
+            json.dumps({
+                "task_id": "mcp-t1",
+                "status": "APPROVED",
+                "git_baseline": base,
+                "plan_contract": {"planned_files": ["app.py"]},
+                "owned_files": ["app.py"],
+                "owned_file_hashes": {"app.py": h_app},
+            }),
+            encoding="utf-8",
+        )
+        res_revert_blk = mcp_mod.tool_finalize_workflow({
+            "workspace_path": str(ws),
+            "task_id": "mcp-t1",
+            "auto_commit": True,
+            "auto_push": False,
+            "auto_cleanup": True,
+        })
+        assert res_revert_blk["ok"] is False, res_revert_blk
+        assert res_revert_blk["status"] == "BLOCKED_CONCURRENT_CONFLICT", res_revert_blk
+        assert res_revert_blk["externally_modified_files"] == ["app.py"], res_revert_blk
+        assert res_revert_blk["cleaned"] is False
+        assert (t1_dir / "state.json").is_file()
+
+        # Restore owned content -> MCP finalize commits ONLY app.py and leaves sib.py & ext.py untouched
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'mcp-ok'\n", encoding="utf-8")
+        res_mcp_ok = mcp_mod.tool_finalize_workflow({
+            "workspace_path": str(ws),
+            "task_id": "mcp-t1",
+            "auto_commit": True,
+            "auto_push": False,
+            "auto_cleanup": True,
+        })
+        assert res_mcp_ok["ok"] is True, res_mcp_ok
+        assert res_mcp_ok["status"] == "COMPLETED", res_mcp_ok
+        assert res_mcp_ok["committed"] is True
+        assert res_mcp_ok["committed_files"] == ["app.py"], res_mcp_ok
+        assert res_mcp_ok["sibling_excluded_files"] == ["sib.py"]
+        assert res_mcp_ok["external_excluded_files"] == ["ext.py"]
+        assert (ws / "sib.py").exists() and (ws / "ext.py").exists()
+
+    # 38f: Direct diff bundle check matches MCP for _snapshot_workspace_dirty_hashes
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "new_a.py").write_text("A = 1\n", encoding="utf-8")
+        snap = _snapshot_workspace_dirty_hashes(ws)
+        assert snap == {
+            "new_a.py": _hash_workspace_file(ws, "new_a.py"),
+            "pre_dirty.txt": _hash_workspace_file(ws, "pre_dirty.txt"),
+        }, snap
+        db = _capture_task_diff_bundle(
+            ws,
+            ["pre_dirty.txt"],
+            current_task_id="db-t1",
+            planned_files=[],
+            owned_files=[],
+            owned_file_hashes={},
+        )
+        assert db["external_excluded_files"] == ["new_a.py"], db
+        assert db["changed_files"] == [], db
+
+    # 38g: Concurrent sibling commit + cleanup during Work window must NOT claim pre-dirty/sibling files
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        # Pre-dirty external file (no sibling .handoff) committed cleanly mid-Work with identical content
+        (ws / "ext_pre_dirty.py").write_text("EXT = 1\n", encoding="utf-8")
+        # Active sibling whose pre-dirty file gets edited, committed cleanly, and .handoff deleted mid-Work
+        (ws / "sib_mid_clean.py").write_text("SIB_MID = 1\n", encoding="utf-8")
+        _write_sibling_state(ws, "sib-mid-commit", planned=["sib_mid_clean.py"], owned=["sib_mid_clean.py"], committed=False)
+        # Active sibling whose new file stays dirty while .handoff is deleted mid-Work
+        _write_sibling_state(ws, "sib-mid-dirty", planned=["sib_mid_dirty.py"], owned=[], committed=False)
+
+        class MidCommitAgent38g:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+                self.conversation_id = f"s38g-{id(self)}"
+
+            def __await__(self):
+                async def _oneshot():
+                    return {"commit_type": "feat", "scope": "iso", "subject": "防止并发提交误认领文件", "body": ""}
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        # 1) External session commits pre-dirty file cleanly with unchanged content
+                        subprocess.run(["git", "add", "ext_pre_dirty.py"], cwd=str(ws), check=True)
+                        subprocess.run(["git", "commit", "-q", "-m", "chore: external clean commit"], cwd=str(ws), check=True)
+                        # 2) Sibling edits its pre-dirty file, commits it cleanly, and deletes .handoff/<sibling>/
+                        (ws / "sib_mid_clean.py").write_text("SIB_MID = 2\n", encoding="utf-8")
+                        subprocess.run(["git", "add", "sib_mid_clean.py"], cwd=str(ws), check=True)
+                        subprocess.run(["git", "commit", "-q", "-m", "feat: sibling mid commit"], cwd=str(ws), check=True)
+                        shutil.rmtree(ws / ".handoff" / "sib-mid-commit")
+                        # 3) Second sibling writes a dirty file and removes .handoff/<sibling>/ before our turn ends
+                        (ws / "sib_mid_dirty.py").write_text("SIB_DIRTY = 1\n", encoding="utf-8")
+                        shutil.rmtree(ws / ".handoff" / "sib-mid-dirty")
+                        # 4) Our task modifies its own planned file
+                        (ws / "app.py").write_text("def greet() -> str:\n    return 'task-38g'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "implemented 38g"}
+                    # Touch ext_pre_dirty.py and sib_mid_clean.py again post-Work; must NOT trigger false tampering block
+                    (ws / "ext_pre_dirty.py").write_text("EXT = 99\n", encoding="utf-8")
+                    (ws / "sib_mid_clean.py").write_text("SIB_MID = 99\n", encoding="utf-8")
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_38g = _exec_workflow(
+            {
+                "task_id": "task-38g-mid-commit",
+                "requirement": "Do not falsely claim files committed and cleaned up by sibling mid-Work",
+                "plan_content": "# Plan\n- AC-1: ignore mid-window clean commits and cleaned siblings\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -c 'print(1)'"],
+                "full_verify_commands": ["python3 -c 'print(1)'"],
+                "tier": "M",
+                "profile": "balanced",
+                "auto_commit": True,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            MidCommitAgent38g,
+        )
+        state_38g = _read_state(ws, "task-38g-mid-commit")
+        assert state_38g["owned_files"] == ["app.py"], state_38g.get("owned_files")
+        assert list(state_38g["owned_file_hashes"].keys()) == ["app.py"], state_38g.get("owned_file_hashes")
+        co_38g = state_38g["closeout"]
+        assert co_38g["status"] == "COMPLETED", co_38g
+        assert co_38g["committed"] is True, co_38g
+        committed_38g = subprocess.run(
+            ["git", "show", "--name-only", "--pretty=format:", "HEAD"],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        committed_38g = sorted(f.strip() for f in committed_38g if f.strip())
+        assert committed_38g == ["app.py"], committed_38g
+        assert sorted(co_38g["external_excluded_files"]) == [
+            "ext_pre_dirty.py",
+            "sib_mid_clean.py",
+            "sib_mid_dirty.py",
+        ], co_38g
+        assert any("skipped_committed_clean=" in l and "ext_pre_dirty.py" in l for l in logs_38g), logs_38g
+        assert any("skipped_sibling=" in l and "sib_mid_clean.py" in l and "sib_mid_dirty.py" in l for l in logs_38g), logs_38g
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -12081,6 +12710,9 @@ def main() -> None:
 
     run_workflow_explicit_model_routing_hardening_tests()
     print("37. Workflow E2E (explicit model routing hardening: zero 'pro'/'flash'/'flash_lite' on fallback/overrides/CLI bridge & subagent frontmatter guard): PASS")
+
+    run_workflow_concurrent_session_isolation_tests()
+    print("38. Workflow E2E (concurrent session isolation: owned_files/hashes, sibling & external exclusion, P2/LocalGateFix inheritance, BLOCKED_CONCURRENT_CONFLICT & MCP finalize): PASS")
 
 
 if __name__ == "__main__":

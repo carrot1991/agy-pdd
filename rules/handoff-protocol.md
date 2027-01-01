@@ -11,7 +11,7 @@ description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, a
 1. **文件命名与目录约定**：
    - `01-plan-handoff.md`（规划）、`02-impl-handoff-r<round>.md`（实施，`r1`/`r2`...）、`03-review-r<round>.md`（动态工作流由 0-Token Gatekeeper 确定性渲染）。
    - `diffs/r<round>.patch`、`diffs/r<round>.snapshot.json`（用于 R2+ 真实按文件增量 Diff）、`logs/gate-r<round>-*.log`。
-   - `state.json`（记录 `tier`、`profile`、`blocking_policy`、`models`、`git_baseline`、`plan_contract`、`last_review`，禁止手工破坏 JSON 结构）。
+   - `state.json`（记录 `tier`、`profile`、`blocking_policy`、`models`、`git_baseline`、`owned_files`/`owned_file_hashes`、`plan_contract`、`last_review`，禁止手工破坏 JSON 结构）。
 
 2. **任务分级（Tier）与缓存/窗口策略**：
    - **分级与档位**：按复杂度分 `S` / `M`（默认）/ `L`，支持 `economy` / `balanced`（默认）/ `lean`（单桶锁模、0-Token 预注单会话 `Plan-Then-Act`、单 Turn 快审/条件门禁直通、高危并发/安全信号自动熔断升级、`collect_p2=False`、`max_rounds=2`、Phase 6 `0-token-template`）/ `quality`。
@@ -33,7 +33,7 @@ description: Standardized Handoff, Tiered Routing, Cache-First Context Budget, a
 4. **Phase 6 极省收尾与 Git 安全规范**：
    - **自动触发**：常规 `APPROVED` 且 `P0=P1=P2=0` 自动收尾；`P2>0` 暂停保留现场（`AWAITING_P2_DECISION`）供三选一；P2 修复复审通过直通 Phase 6。
    - **`suggested_commit` 0-Token 复用**：Work Agent 通过 `IMPL_SCHEMA.suggested_commit` 产出中文 Conventional Commit；`p2_fix_mode` 透传前序摘要与建议，要求返回合并概括全任务的完整提交信息（缺失/非法时保底保留前序）；Phase 6 在 `commit_mode="auto"` 下优先 `0-token-work-agent`（含 `closeout_only`），否则按档回退 `0-token-template` 或 1-shot Committer LLM。
-   - **基线隔离、重叠守卫与清理时机**：基于 `git_baseline`（`base_head`、`initial_dirty_files`、`initial_dirty_hashes`）持续隔离未触碰脏文件；初始脏文件被二次修改（哈希变化）或 `HEAD` 漂移后重叠文件被重新修改时自动纳入评审/密钥守卫/暂存并记录 `overlap_included_files`（无关暂存存在时用 `git commit --only`）。命中 `.env`、`credentials.json`、`*.pem`/`*.key`、`id_rsa`/`id_ed25519`、`*secret*` 立即阻断并保留 `.handoff/`；严禁 `--force`、`--no-verify`、`--amend` 或改 `git config`。仅在 commit 成功后（或无改动/非 Git 仓且 `auto_cleanup=True`）清理 `.handoff/<task-id>/` 与 `.active-workflow.json`；pre-commit 失败保留现场，commit 成功但 push 失败不回滚并照常清理。
+   - **基线隔离、并发会话互防、重叠守卫与清理时机**：基于 `git_baseline`（`base_head`、`initial_dirty_files`、`initial_dirty_hashes`）持续隔离未触碰脏文件；Work Agent 各执行窗口（R1/并行/LocalGateFix/VetoFix/Fix/P2 Fix）前后采集内容哈希快照并持久化 `owned_files` 与 `owned_file_hashes`（支持跨轮及 `AWAITING_P2_DECISION`/`closeout_only` 续跑继承）。Workflow 与 MCP 同步扫描活跃兄弟任务 `.handoff/*/state.json`（过滤当前任务及 `closeout.committed == True`），自动排除仅归属兄弟任务的文件（`sibling_excluded_files`），并在已启用 `owned_files` 追踪时隔离窗口外写入的无 `.handoff` 外部并发文件（`external_excluded_files`）；若发现本任务与活跃兄弟任务共享修改冲突文件（`sibling_conflict_files`）或本任务 `owned_files` 在窗口外被外部改写导致哈希漂移（`externally_modified_task_files`），Phase 6 与 MCP `finalize_workflow` 立即返回 `BLOCKED_CONCURRENT_CONFLICT`（`committed=False`、`push_status="SKIPPED_BLOCKED"`、`cleaned=False`）并保留 `.handoff/<task-id>/` 现场与诊断信息。初始脏文件被二次修改（哈希变化）或 `HEAD` 漂移后重叠文件被重新修改时自动纳入评审/密钥守卫/暂存并记录 `overlap_included_files`（无关暂存存在时用 `git commit --only`）。命中 `.env`、`credentials.json`、`*.pem`/`*.key`、`id_rsa`/`id_ed25519`、`*secret*` 立即阻断并保留 `.handoff/`；严禁 `--force`、`--no-verify`、`--amend` 或改 `git config`。仅在 commit 成功后（或无改动/非 Git 仓且 `auto_cleanup=True`）清理 `.handoff/<task-id>/` 与 `.active-workflow.json`；pre-commit 失败保留现场，commit 成功但 push 失败不回滚并照常清理。
 
 5. **文档完整性要求**：
    - **规划 Handoff**：目标背景、改动文件清单（新建标 `new:`）、接口/数据契约、分步清单、编号验收标准（`AC-1`, `AC-2`...）、可执行 `fast_verify_commands`/`full_verify_commands`、非目标与风险（L 级可选非重叠 `parallel_groups`）。

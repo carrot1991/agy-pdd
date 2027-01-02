@@ -833,12 +833,19 @@ def _exec_workflow(
         ns["tokens_used"] = fake_tokens_used
     exec(compile(wrapper_mod, str(workflow_path), "exec"), ns)
     prev_cwd = os.getcwd()
+    prev_tel = os.environ.get("AGY_PDD_TELEMETRY_DIR")
     target_cwd = cwd_override if cwd_override is not None else ws
     os.chdir(str(target_cwd))
+    if not wf_args.get("telemetry_dir") and prev_tel is None:
+        os.environ["AGY_PDD_TELEMETRY_DIR"] = str(Path(tempfile.gettempdir()) / "agy-pdd-validate-telemetry")
     try:
         asyncio.run(ns["_run_wf"]())
     finally:
         os.chdir(prev_cwd)
+        if prev_tel is None:
+            os.environ.pop("AGY_PDD_TELEMETRY_DIR", None)
+        else:
+            os.environ["AGY_PDD_TELEMETRY_DIR"] = prev_tel
     return phases, logs
 
 
@@ -13938,6 +13945,7 @@ def main(argv: list[str] | None = None) -> None:
         (run_workflow_concurrent_session_isolation_tests, "38. Workflow E2E (concurrent session isolation: owned_files/hashes, sibling & external exclusion, P2/LocalGateFix inheritance, BLOCKED_CONCURRENT_CONFLICT & MCP finalize): PASS"),
         (run_workflow_audit_12sessions_5opts_tests, "39. Workflow E2E (12-session audit 5 opts: SKILL path, local gate override, Surgeon sibling guard & transient retry, cleaned untracked & equivalent shared parity, slim Prefix Cache Guard bypass & auto_fix_p2_max_items): PASS"),
         (run_workflow_audit_12sessions_2b_3b_l3_l4_l5_tests, "40. Workflow E2E (12-session audit 2B+3B+L3+L4+L5: localized P2 auto-fix & parallel reviewer reuse, Tier M same-session Plan-Then-Act & RO guard, batch/no-reread & gate failure ±30L excerpts, L4 Pre-Flight, TTL 600/540/480 & 200K wm & 75KB dual): PASS"),
+        (run_observability_3layer_tests, "41. Observability 3-Layer E2E (events.jsonl + live-status.json + runs.jsonl ledger, Webhook/cmd NotificationDispatcher, MCP observability & HTML dashboard): PASS"),
     ]
     total = len(checks)
     parser = argparse.ArgumentParser(description="Validate agy-pdd plugin structure and run E2E regression suite.")
@@ -13955,6 +13963,200 @@ def main(argv: list[str] | None = None) -> None:
         fn, label = checks[idx - 1]
         fn()
         print(label, flush=True)
+
+
+def run_observability_3layer_tests() -> None:
+    """Scenario 36: 3-Layer Observability (events.jsonl + live-status.json + runs.jsonl ledger,
+    decoupled NotificationDispatcher webhook/cmd/redaction, MCP get_workflow_observability &
+    render_observability_dashboard HTML + conversation:// links + CLI)."""
+    import shlex
+    import shutil
+
+    obs_script = PLUGIN_ROOT / "scripts" / "observability.py"
+    assert obs_script.is_file(), "Missing scripts/observability.py"
+    spec_obs = importlib.util.spec_from_file_location("agy_pdd_obs_test", obs_script)
+    assert spec_obs is not None and spec_obs.loader is not None
+    obs_mod = importlib.util.module_from_spec(spec_obs)
+    spec_obs.loader.exec_module(obs_mod)
+
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec_mcp = importlib.util.spec_from_file_location("handoff_mcp_obs_test", mcp_script)
+    assert spec_mcp is not None and spec_mcp.loader is not None
+    mcp_mod = importlib.util.module_from_spec(spec_mcp)
+    spec_mcp.loader.exec_module(mcp_mod)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir) / "repo"
+        ws.mkdir(parents=True, exist_ok=True)
+        tel_dir = Path(tmpdir) / "telemetry"
+        tid = "20261229-obs-test"
+        tdir = ws / ".handoff" / tid
+
+        # 1) Layer 2: NotificationDispatcher off-by-default, vendor payload formats & safe notify_cmd env delivery
+        disp_off = obs_mod.NotificationDispatcher()
+        assert not disp_off.enabled
+        assert disp_off.dispatch("workflow_end", "t", "m")["sent"] is False
+
+        dt_payload = obs_mod.build_webhook_payload("https://oapi.dingtalk.com/robot/send?access_token=x", "T", "M", "workflow_end", {"api_key": "secret123"})
+        assert dt_payload["msgtype"] == "markdown" and "markdown" in dt_payload
+        wc_payload = obs_mod.build_webhook_payload("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x", "T", "M", "workflow_end", {})
+        assert wc_payload["msgtype"] == "markdown" and "content" in wc_payload["markdown"]
+        fs_payload = obs_mod.build_webhook_payload("https://open.feishu.cn/open-apis/bot/v2/hook/x", "T", "M", "workflow_end", {})
+        assert fs_payload["msgtype"] == "text"
+        gen_payload = obs_mod.build_webhook_payload("https://example.invalid/hook", "T", "M", "workflow_end", {"api_key": "topsecret", "ok": 1})
+        assert gen_payload["payload"]["api_key"] == "***REDACTED***"
+        assert gen_payload["payload"]["ok"] == 1
+
+        out_marker = Path(tmpdir) / "notify_env.json"
+        cmd_str = (
+            f"{shlex.quote(sys.executable)} -c "
+            + shlex.quote(
+                f"import json, os, pathlib; pathlib.Path({str(out_marker)!r}).write_text("
+                "json.dumps({'ev': os.environ.get('AGY_PDD_EVENT'), 'tid': os.environ.get('AGY_PDD_TASK_ID'), "
+                "'st': os.environ.get('AGY_PDD_STATUS')}))"
+            )
+        )
+        disp_cmd = obs_mod.NotificationDispatcher(notify_cmd=cmd_str, notify_events=["workflow_end"])
+        assert disp_cmd.enabled
+        skipped = disp_cmd.dispatch("plan_done", "Plan", "Done", task_id=tid, status="PLAN")
+        assert not skipped["sent"]
+        sent = disp_cmd.dispatch("workflow_end", "Done", "All green", task_id=tid, status="COMPLETED")
+        assert sent["sent"] is True
+        marker_data = json.loads(out_marker.read_text(encoding="utf-8"))
+        assert marker_data == {"ev": "workflow_end", "tid": tid, "st": "COMPLETED"}
+
+        # 2) Layer 1: ObservabilityRecorder writes events.jsonl, live-status.json, and survives .handoff/ cleanup via runs.jsonl
+        rec = obs_mod.ObservabilityRecorder(
+            task_id=tid,
+            task_dir=tdir,
+            workspace_root=ws,
+            tier="M",
+            profile="balanced",
+            telemetry_dir=tel_dir,
+            dispatcher=disp_cmd,
+        )
+        rec.record_phase("0. Pre-Flight")
+        rec.emit("gate_result", round_num=1, data={"passed": False, "failures": 1, "token": "should-redact"})
+        rec.emit("surgeon_escalated", round_num=1, data={"model": "Gemini Neon (High)"})
+        rec.emit("review_verdict", round_num=1, data={"verdict": "APPROVED", "p0": 0, "p1": 0, "p2": 0})
+        assert rec.events_path.is_file()
+        assert rec.live_status_path.is_file()
+        live = json.loads(rec.live_status_path.read_text(encoding="utf-8"))
+        assert live["gate_fails"] == 1 and live["surgeon_calls"] == 1 and live["last_event"] == "review_verdict"
+        evs_on_disk = obs_mod.read_events_jsonl(rec.events_path)
+        assert evs_on_disk[1]["data"]["token"] == "***REDACTED***"
+
+        # Verify global live registry discovers active run WITHOUT workspace_path/task_id (sidebar global entrypoint)
+        global_panel = mcp_mod.tool_open_observability_panel({"telemetry_dir": str(tel_dir)})
+        assert global_panel["ok"] is True
+        assert global_panel["task_id"] == tid
+        assert len(global_panel["active_runs"]) == 1
+        assert global_panel["events_count"] == 4
+
+        fake_state = {
+            "task_id": tid,
+            "title": "Observability Test Task",
+            "tier": "M",
+            "profile": "balanced",
+            "status": "APPROVED",
+            "round": 1,
+            "sessions": {
+                "planner_session_id": "11111111-aaaa-bbbb-cccc-000000000001",
+                "implementer_session_ids": ["22222222-aaaa-bbbb-cccc-000000000002"],
+                "reviewer_session_ids": ["33333333-aaaa-bbbb-cccc-000000000003"],
+            },
+            "metrics": {
+                "total_duration_seconds": 42.5,
+                "work_reboots": 1,
+                "review_reboots": 0,
+                "calls": 18,
+                "eff_in": 120000,
+                "cold_start_in": 15000,
+                "workflow_total": {"new_input_tokens": 30000, "cache_read_tokens": 900000, "output_tokens": 4500},
+                "change_summary": {"branch": "feat/observability", "changed_file_count": 3},
+                "by_model": {
+                    "Gemini Helium (High)": {"new_input_tokens": 20000, "cache_read_tokens": 850000, "output_tokens": 3000, "eff_in": 105000},
+                    "Gemini Neon (High)": {"new_input_tokens": 10000, "cache_read_tokens": 50000, "output_tokens": 1500, "eff_in": 15000},
+                },
+            },
+        }
+        archived = rec.archive_run(
+            state=fake_state,
+            closeout_result={"status": "COMPLETED", "commit_sha": "abc1234", "push_status": "PUSHED", "cleaned": True},
+            final_review={"verdict": "APPROVED", "p0_count": 0, "p1_count": 0, "p2_count": 0},
+            review_mode="single-session-two-turn",
+        )
+        assert archived is not None and archived["cache_hit_rate"] == 96.8
+
+        # Simulate Phase 6 cleanup deleting .handoff/<task-id>/
+        shutil.rmtree(tdir)
+        assert not tdir.exists()
+
+        # 3) Layer 3: MCP read-only observability tools, MCP App resources/entrypoints & settings.json persistence
+        tool_names = {t["name"] for t in mcp_mod.TOOLS}
+        assert "open_observability_panel" in tool_names
+        assert "save_observability_settings" in tool_names
+        assert "test_observability_notification" in tool_names
+        assert "get_workflow_observability" in tool_names
+        assert "render_observability_dashboard" in tool_names
+
+        panel_tool = next(t for t in mcp_mod.TOOLS if t["name"] == "open_observability_panel")
+        assert panel_tool["_meta"]["ui"]["resourceUri"] == "ui://agy-pdd/observability.html"
+        ep_types = {ep["type"] for ep in panel_tool["_meta"]["com.google.antigravity/ui"]["entrypoints"]}
+        assert ep_types == {"aux_pane", "global"}
+        app_asset = PLUGIN_ROOT / "assets" / "observability-app.html"
+        assert app_asset.is_file() and app_asset.stat().st_size > 10000
+        app_html = mcp_mod._load_observability_app_html()
+        assert "AGY PDD 观测与设置" in app_html
+
+        save_res = mcp_mod.tool_save_observability_settings({
+            "telemetry_dir": str(tel_dir),
+            "notify_macos": True,
+            "notify_webhook_url": "https://example.invalid/hook",
+            "notify_events": ["workflow_end", "gate_fail"],
+        })
+        assert save_res["ok"] is True
+        reloaded_cfg = obs_mod.load_settings(tel_dir)
+        assert reloaded_cfg["notify_macos"] is True
+        assert reloaded_cfg["notify_webhook_url"] == "https://example.invalid/hook"
+        assert set(reloaded_cfg["notify_events"]) == {"workflow_end", "gate_fail"}
+
+        panel_res = mcp_mod.tool_open_observability_panel({
+            "workspace_path": str(ws),
+            "task_id": tid,
+            "telemetry_dir": str(tel_dir),
+        })
+        assert panel_res["ok"] is True
+        assert panel_res["settings"]["notify_macos"] is True
+
+        obs_res = mcp_mod.tool_get_workflow_observability({
+            "workspace_path": str(ws),
+            "task_id": tid,
+            "telemetry_dir": str(tel_dir),
+        })
+        assert obs_res["ok"] is True
+        assert obs_res["events_count"] == 4
+        assert obs_res["ledger_summary"]["total_runs"] == 1
+        assert obs_res["ledger_summary"]["overall_cache_hit_rate"] == 96.8
+        uris = {s["uri"] for s in obs_res["session_links"]}
+        assert "conversation://11111111-aaaa-bbbb-cccc-000000000001" in uris
+        assert "conversation://22222222-aaaa-bbbb-cccc-000000000002" in uris
+        assert "conversation://33333333-aaaa-bbbb-cccc-000000000003" in uris
+
+        dash_path = Path(tmpdir) / "custom-dashboard.html"
+        dash_res = mcp_mod.tool_render_observability_dashboard({
+            "workspace_path": str(ws),
+            "task_id": tid,
+            "telemetry_dir": str(tel_dir),
+            "output_path": str(dash_path),
+        })
+        assert dash_res["ok"] is True
+        assert dash_path.is_file()
+        html_text = dash_path.read_text(encoding="utf-8")
+        assert "AGY PDD Observability" in html_text
+        assert "conversation://22222222-aaaa-bbbb-cccc-000000000002" in html_text
+        assert "Gemini Helium (High)" in html_text
+        assert "abc1234" in html_text
 
 
 if __name__ == "__main__":

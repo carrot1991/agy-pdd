@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -26,6 +27,46 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+PLUGIN_DATA_DIR: Path | None = None
+OBSERVABILITY_APP_URI = "ui://agy-pdd/observability.html"
+OBSERVABILITY_APP_MIME = "text/html;profile=mcp-app"
+
+
+def _load_observability_module():
+    obs_path = Path(__file__).resolve().parent / "observability.py"
+    if not obs_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("agy_pdd_observability_mcp", str(obs_path))
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_mcp_telemetry_dir(explicit_dir: str = "") -> Path:
+    obs_mod = _load_observability_module()
+    if obs_mod is not None:
+        return obs_mod.resolve_telemetry_dir(explicit_dir)
+    if explicit_dir:
+        return Path(explicit_dir).expanduser().resolve()
+    return (Path.home() / ".gemini" / "config" / "plugin-data" / "agy-pdd" / "telemetry").resolve()
+
+
+def _load_observability_app_html() -> str:
+    override = (os.environ.get("AGY_PDD_OBS_APP_HTML") or "").strip()
+    if override:
+        p = Path(override).expanduser()
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+    asset = Path(__file__).resolve().parent.parent / "assets" / "observability-app.html"
+    if asset.is_file():
+        return asset.read_text(encoding="utf-8")
+    return "<!doctype html><html><body><p>AGY PDD Observability UI asset missing.</p></body></html>"
 
 
 def _load_plugin_version() -> str:
@@ -2657,10 +2698,221 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
         "committed_files": task_files,
         **overlap_meta,
     }
+    try:
+        obs_mod = _load_observability_module()
+        if obs_mod is not None:
+            tdir_tel = _resolve_mcp_telemetry_dir(str(args.get("telemetry_dir") or ""))
+            ev_list = obs_mod.read_events_jsonl(tdir / "events.jsonl") if tdir.exists() else []
+            rec = obs_mod.build_run_ledger_record(
+                run_id=f"{tid}@mcp-finalize",
+                task_id=tid,
+                workspace_root=workspace,
+                state=state,
+                closeout_result=res,
+                final_review=state.get("last_review") if isinstance(state.get("last_review"), dict) else {},
+                events=ev_list,
+            )
+            obs_mod.append_run_ledger(tdir_tel, rec, events=ev_list)
+    except Exception:
+        pass
     if not auto_cleanup:
         state["closeout"] = {**res, "updated_at": utc_now_iso()}
         state["updated_at"] = utc_now_iso()
         write_json(state_path, state)
+    return res
+
+
+def tool_get_workflow_observability(args: dict[str, Any]) -> dict[str, Any]:
+    obs_mod = _load_observability_module()
+    if obs_mod is None:
+        return {"ok": False, "error": "observability module unavailable"}
+    explicit_ws = str(args.get("workspace_path") or "").strip()
+    workspace = resolve_workspace(explicit_ws or None)
+    tdir_tel = _resolve_mcp_telemetry_dir(str(args.get("telemetry_dir") or ""))
+    requested_tid = str(args.get("task_id") or "").strip()
+    events_limit = int(args.get("events_limit", 100))
+    runs_limit = int(args.get("runs_limit", 20))
+
+    active_runs = obs_mod.list_active_runs(tdir_tel)
+    live_status: dict[str, Any] | None = None
+    events: list[dict[str, Any]] = []
+    state_obj: dict[str, Any] | None = None
+    resolved_tid = requested_tid
+
+    if not resolved_tid:
+        # 1) Try local workspace active pointer first if explicit workspace or local .handoff exists
+        try:
+            resolved_tid = resolve_task_id(workspace, None)
+        except Exception:
+            resolved_tid = ""
+        # 2) If opened globally (no workspace_path) and no local .handoff, auto-pick latest active run across workspaces
+        if not resolved_tid and active_runs:
+            top_active = active_runs[0]
+            resolved_tid = str(top_active.get("task_id") or "")
+            live_status = top_active
+            act_ws = str(top_active.get("workspace_path") or "").strip()
+            if act_ws and Path(act_ws).is_dir():
+                workspace = Path(act_ws).resolve()
+
+    if resolved_tid:
+        tdir_task = task_dir(workspace, resolved_tid)
+        sp = tdir_task / "state.json"
+        if sp.is_file():
+            try:
+                state_obj = read_json(sp)
+            except Exception:
+                state_obj = None
+        lsp = tdir_task / "live-status.json"
+        if lsp.is_file():
+            try:
+                live_status = read_json(lsp)
+            except Exception:
+                pass
+        if live_status is None:
+            for ar in active_runs:
+                if ar.get("task_id") == resolved_tid:
+                    live_status = ar
+                    break
+        ev_file = tdir_task / "events.jsonl"
+        if ev_file.is_file():
+            events = obs_mod.read_events_jsonl(ev_file, limit=events_limit)
+        else:
+            safe_id = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in resolved_tid)
+            events = obs_mod.read_events_jsonl(tdir_tel / "events" / f"{safe_id}.jsonl", limit=events_limit)
+
+    ledger_summary = obs_mod.query_runs_ledger(
+        tdir_tel,
+        workspace=str(workspace) if bool(args.get("workspace_only", False)) else "",
+        profile=str(args.get("profile") or ""),
+        tier=str(args.get("tier") or ""),
+        limit=runs_limit,
+    )
+    # 3) If still no resolved_tid (no active run), fall back to the most recent archived run so panel is populated
+    if not resolved_tid and (ledger_summary.get("recent_runs") or []):
+        latest = ledger_summary["recent_runs"][0]
+        resolved_tid = str(latest.get("task_id") or "")
+        if resolved_tid:
+            safe_id = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in resolved_tid)
+            events = obs_mod.read_events_jsonl(tdir_tel / "events" / f"{safe_id}.jsonl", limit=events_limit)
+
+    sessions_src = (state_obj or {}).get("sessions")
+    if not sessions_src and resolved_tid:
+        for r in ledger_summary.get("recent_runs") or []:
+            if r.get("task_id") == resolved_tid:
+                sessions_src = r.get("sessions")
+                break
+    session_links = obs_mod.collect_session_links(sessions_src)
+
+    return {
+        "ok": True,
+        "task_id": resolved_tid,
+        "workspace_path": str(workspace),
+        "telemetry_dir": str(tdir_tel),
+        "active_runs": active_runs,
+        "live_status": live_status,
+        "session_links": session_links,
+        "events_count": len(events),
+        "events": events,
+        "ledger_summary": ledger_summary,
+        "settings": obs_mod.load_settings(tdir_tel),
+    }
+
+
+def tool_open_observability_panel(args: dict[str, Any]) -> dict[str, Any]:
+    """Entrypoint tool for Antigravity MCP App (aux_pane & global sidebar)."""
+    return tool_get_workflow_observability(args or {})
+
+
+def tool_save_observability_settings(args: dict[str, Any]) -> dict[str, Any]:
+    """App-only tool called from the MCP App Settings tab to persist Layer 1/2 config."""
+    obs_mod = _load_observability_module()
+    if obs_mod is None:
+        return {"ok": False, "error": "observability module unavailable"}
+    tdir_tel = _resolve_mcp_telemetry_dir(str((args or {}).get("telemetry_dir") or ""))
+    saved = obs_mod.save_settings(args or {}, telemetry_dir=tdir_tel)
+    return {
+        "ok": True,
+        "telemetry_dir": str(tdir_tel),
+        "settings": saved,
+    }
+
+
+def tool_test_observability_notification(args: dict[str, Any]) -> dict[str, Any]:
+    """App-only tool called from the MCP App Settings tab to test notification channels."""
+    obs_mod = _load_observability_module()
+    if obs_mod is None:
+        return {"ok": False, "error": "observability module unavailable"}
+    tdir_tel = _resolve_mcp_telemetry_dir(str((args or {}).get("telemetry_dir") or ""))
+    cfg = obs_mod.load_settings(tdir_tel)
+    a = args or {}
+    disp = obs_mod.NotificationDispatcher(
+        webhook_url=str(a.get("notify_webhook_url") if a.get("notify_webhook_url") is not None else cfg.get("notify_webhook_url", "")),
+        notify_macos=bool(a.get("notify_macos") if a.get("notify_macos") is not None else cfg.get("notify_macos", False)),
+        notify_cmd=str(a.get("notify_cmd") if a.get("notify_cmd") is not None else cfg.get("notify_cmd", "")),
+        notify_events=["all"],
+        timeout_seconds=float(a.get("notify_timeout_seconds") or cfg.get("notify_timeout_seconds", 5.0)),
+    )
+    if not disp.enabled:
+        return {
+            "ok": True,
+            "sent": False,
+            "channels": [],
+            "message": "未开启任何通知通道（请先勾选 macOS 通知或填写 Webhook / 自定义命令）",
+        }
+    res = disp.dispatch(
+        "workflow_end",
+        "AGY PDD 测试通知",
+        "这是一条来自 AGY PDD 观测与设置面板的测试消息。",
+        task_id="test-notification",
+        status="TEST",
+        payload={"test": True},
+    )
+    return {"ok": True, **res}
+
+
+def tool_render_observability_dashboard(args: dict[str, Any]) -> dict[str, Any]:
+    obs_mod = _load_observability_module()
+    if obs_mod is None:
+        return {"ok": False, "error": "observability module unavailable"}
+    obs_data = tool_get_workflow_observability(args)
+    if not obs_data.get("ok"):
+        return obs_data
+    tdir_tel = Path(obs_data["telemetry_dir"])
+    summary = obs_data["ledger_summary"]
+    resolved_tid = str(obs_data.get("task_id") or "")
+    current_task: dict[str, Any] | None = None
+    if resolved_tid:
+        for r in summary.get("recent_runs") or []:
+            if r.get("task_id") == resolved_tid:
+                current_task = r
+                break
+    if current_task is None and obs_data.get("live_status"):
+        current_task = dict(obs_data["live_status"])
+    html_doc = obs_mod.render_observability_dashboard_html(
+        current_task=current_task,
+        events=obs_data.get("events") or [],
+        ledger_summary=summary,
+    )
+    explicit_out = str(args.get("output_path") or "").strip()
+    if explicit_out:
+        out_path = Path(explicit_out).expanduser().resolve()
+    else:
+        fname = f"dashboard-{resolved_tid}.html" if resolved_tid else "dashboard.html"
+        safe_fname = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in fname)
+        out_path = (tdir_tel / safe_fname).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html_doc, encoding="utf-8")
+    res: dict[str, Any] = {
+        "ok": True,
+        "task_id": resolved_tid,
+        "dashboard_path": str(out_path),
+        "session_links": obs_data.get("session_links") or [],
+        "total_runs": summary.get("total_runs", 0),
+        "overall_cache_hit_rate": summary.get("overall_cache_hit_rate", 0.0),
+        "total_eff_in": summary.get("total_eff_in", 0),
+    }
+    if bool(args.get("include_html", False)):
+        res["html"] = html_doc
     return res
 
 
@@ -2853,6 +3105,94 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "open_observability_panel",
+        "title": "AGY PDD 观测",
+        "description": "Open the interactive AGY PDD Observability & Notification Settings UI panel in Antigravity (side pane or full-page sidebar).",
+        "_meta": {
+            "ui": {"resourceUri": OBSERVABILITY_APP_URI},
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "AGY PDD 观测与设置"},
+                    {"type": "global", "title": "AGY PDD 观测"},
+                ]
+            },
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_path": {"type": "string"},
+                "task_id": {"type": "string"},
+                "telemetry_dir": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "save_observability_settings",
+        "title": "Save AGY PDD Observability Settings",
+        "description": "App-only: persist Layer 1/2 observability and notification settings to settings.json.",
+        "_meta": {"ui": {"visibility": ["app"]}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "telemetry_dir": {"type": "string"},
+                "observability_enabled": {"type": "boolean"},
+                "notify_macos": {"type": "boolean"},
+                "notify_webhook_url": {"type": "string"},
+                "notify_cmd": {"type": "string"},
+                "notify_events": {"type": "array", "items": {"type": "string"}},
+                "notify_timeout_seconds": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "test_observability_notification",
+        "title": "Test AGY PDD Notification",
+        "description": "App-only: send a test notification through configured Layer 2 channels.",
+        "_meta": {"ui": {"visibility": ["app"]}},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "telemetry_dir": {"type": "string"},
+                "notify_macos": {"type": "boolean"},
+                "notify_webhook_url": {"type": "string"},
+                "notify_cmd": {"type": "string"},
+                "notify_timeout_seconds": {"type": "number"},
+            },
+        },
+    },
+    {
+        "name": "get_workflow_observability",
+        "description": "Read-only observability inspection: returns live workflow status (live-status.json), structured event timeline (events.jsonl), clickable conversation:// subagent links, and cross-run ledger summary (runs.jsonl).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_path": {"type": "string"},
+                "task_id": {"type": "string"},
+                "telemetry_dir": {"type": "string"},
+                "workspace_only": {"type": "boolean", "default": False},
+                "profile": {"type": "string"},
+                "tier": {"type": "string"},
+                "events_limit": {"type": "integer", "default": 100},
+                "runs_limit": {"type": "integer", "default": 20},
+            },
+        },
+    },
+    {
+        "name": "render_observability_dashboard",
+        "description": "Render a self-contained zero-CDN interactive HTML observability dashboard (phase timeline, model/cache bars, subagent conversation:// links, and filterable cross-run history) to disk.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_path": {"type": "string"},
+                "task_id": {"type": "string"},
+                "telemetry_dir": {"type": "string"},
+                "workspace_only": {"type": "boolean", "default": False},
+                "output_path": {"type": "string"},
+                "include_html": {"type": "boolean", "default": False},
+            },
+        },
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -2865,6 +3205,11 @@ TOOL_HANDLERS = {
     "run_cli_stage": tool_run_cli_stage,
     "cleanup_workflow": tool_cleanup_workflow,
     "finalize_workflow": tool_finalize_workflow,
+    "open_observability_panel": tool_open_observability_panel,
+    "save_observability_settings": tool_save_observability_settings,
+    "test_observability_notification": tool_test_observability_notification,
+    "get_workflow_observability": tool_get_workflow_observability,
+    "render_observability_dashboard": tool_render_observability_dashboard,
 }
 
 
@@ -2888,7 +3233,7 @@ def handle_request(req: dict[str, Any]) -> None:
                 "id": req_id,
                 "result": {
                     "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "resources": {}},
                     "serverInfo": SERVER_INFO,
                 },
             }
@@ -2897,6 +3242,55 @@ def handle_request(req: dict[str, Any]) -> None:
 
     if method == "ping":
         send_response({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        return
+
+    if method == "resources/list":
+        send_response(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "resources": [
+                        {
+                            "uri": OBSERVABILITY_APP_URI,
+                            "name": "AGY PDD Observability & Settings",
+                            "description": "Interactive AGY PDD observability dashboard and Layer 2 notification settings UI.",
+                            "mimeType": OBSERVABILITY_APP_MIME,
+                            "_meta": {"ui": {"prefersBorder": False}},
+                        }
+                    ]
+                },
+            }
+        )
+        return
+
+    if method == "resources/read":
+        uri = str(params.get("uri") or "")
+        if uri != OBSERVABILITY_APP_URI:
+            send_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
+                }
+            )
+            return
+        send_response(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [
+                        {
+                            "uri": OBSERVABILITY_APP_URI,
+                            "mimeType": OBSERVABILITY_APP_MIME,
+                            "text": _load_observability_app_html(),
+                            "_meta": {"ui": {"prefersBorder": False}},
+                        }
+                    ]
+                },
+            }
+        )
         return
 
     if method == "tools/list":
@@ -2929,6 +3323,7 @@ def handle_request(req: dict[str, Any]) -> None:
                                 "text": json.dumps(payload, ensure_ascii=False, indent=2),
                             }
                         ],
+                        "structuredContent": payload,
                         "isError": not bool(payload.get("ok", True)),
                     },
                 }
@@ -2956,9 +3351,12 @@ def handle_request(req: dict[str, Any]) -> None:
 
 
 def main() -> None:
+    global PLUGIN_DATA_DIR
     parser = argparse.ArgumentParser(description="AGY PDD MCP stdio server")
     parser.add_argument("--data-dir", default=os.environ.get("PLUGIN_DATA", ""), help="Persistent plugin data dir")
-    parser.parse_args()
+    parsed = parser.parse_args()
+    if parsed.data_dir:
+        PLUGIN_DATA_DIR = Path(parsed.data_dir).expanduser().resolve()
 
     for raw_line in sys.stdin:
         line = raw_line.strip()

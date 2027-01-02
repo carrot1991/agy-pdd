@@ -103,6 +103,7 @@
 | 本地 MCP 服务 | [`mcp_config.json`](../mcp_config.json) + [`scripts/handoff_mcp_server.py`](../scripts/handoff_mcp_server.py) | 零依赖 Python 3 状态机：分级路由、Git 基线、Plan 契约校验、并集合并、按需文档过滤、`cleanup_workflow`/`finalize_workflow` 安全收尾、`agy` CLI 桥接 |
 | 生命周期钩子 | [`hooks.json`](../hooks.json) + [`scripts/handoff_stop_guard.py`](../scripts/handoff_stop_guard.py) | `Stop` 钩子：动态读取 `tier`/`models`/`blocking_policy` 及托管引擎 PID，阻断未清零的必修复项提前结束（P2 不阻断） |
 | 动态工作流引擎 | [`scripts/agy_pdd_workflow.py`](../scripts/agy_pdd_workflow.py) | 供 `/run-workflow` 运行：全套分级路由 + Phase 0 环境探测 + Phase 3.5 本地门禁 + 分层 Diff 内联 + `tokens_used()` 水位熔断 + 分模型指标落盘 |
+| 3 层可观测性引擎 | [`scripts/observability.py`](../scripts/observability.py) | 零依赖结构化事件流（`events.jsonl`/`live-status.json`）、跨任务持久化账本（`runs.jsonl`，不受 `.handoff` 清理影响）、解耦通知通道（Webhook/macOS/自定义命令）与自包含交互式 HTML 看板；配合 MCP 只读工具 `get_workflow_observability` / `render_observability_dashboard` 提供 `conversation://` 子会话直达 |
 | 协议规则 | [`rules/handoff-protocol.md`](../rules/handoff-protocol.md) | 命中 `.handoff/**/*.md` 时注入 v2 协议、缓存纪律、证据门槛与 Scope Lock |
 | 校验与发布工具 | [`scripts/validate_plugin.py`](../scripts/validate_plugin.py)、[`scripts/release.py`](../scripts/release.py) | 全量结构/E2E 回归校验套件与 SemVer 自动化发布脚本 |
 | 变更日志 | [`CHANGELOG.md`](../CHANGELOG.md) | 遵循 Keep a Changelog 规范的完整版本发布历史 |

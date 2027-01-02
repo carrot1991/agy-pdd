@@ -94,6 +94,12 @@
 | | `commit_mode` | `"auto"` | `"auto"`（优先 `0-token-work-agent`）/ `"llm"` / `"template"` |
 | | `commit_model` | `""` | 可选覆盖 Phase 6 `committer` 模型（默认 `Gemini Helium (Low)`） |
 | | `auto_commit` / `auto_push` / `auto_cleanup` | `True` | Phase 6 自动提交 / 推送 / 清理 `.handoff` 开关 |
+| **可观测性与通知** | `observability_enabled` | `True` | 开启结构化事件流（`events.jsonl`）、实时状态快照（`live-status.json`）与跨任务持久化账本（`runs.jsonl`）；也可在 Antigravity 左侧导航栏/侧边栏打开 **AGY PDD 观测** MCP App 的「⚙️ 通知设置」界面可视化配置 |
+| | `telemetry_dir` | `""` | 自定义跨任务归档目录（默认读取 `AGY_PDD_TELEMETRY_DIR` → `~/.gemini/config/plugin-data/agy-pdd/telemetry`） |
+| | `notify_webhook_url` | `""` | 可选零依赖 Webhook URL（支持自动适配钉钉 / 企微 / 飞书 / 通用 JSON；也可通过 `AGY_PDD_NOTIFY_WEBHOOK_URL` 配置） |
+| | `notify_macos` | `False` | 可选 macOS 原生系统通知中心弹窗（也可通过 `AGY_PDD_NOTIFY_MACOS=1` 开启） |
+| | `notify_cmd` | `""` | 可选自定义通知命令（通过安全环境变量 `AGY_PDD_EVENT` / `AGY_PDD_TITLE` / `AGY_PDD_MESSAGE` / `AGY_PDD_TASK_ID` / `AGY_PDD_STATUS` 传参；也可通过 `AGY_PDD_NOTIFY_CMD` 配置） |
+| | `notify_events` | `["plan_done", "gate_fail", "review_verdict", "awaiting_p2", "workflow_end"]` | 触发外部通知的里程碑事件白名单（传 `["all"]` 接收全部事件） |
 
 ---
 

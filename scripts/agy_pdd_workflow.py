@@ -42,6 +42,8 @@ import asyncio
 import datetime as dt
 import difflib
 import hashlib
+import importlib.util
+import inspect
 import json
 import math
 import os
@@ -7302,6 +7304,7 @@ class ManagedSession:
         self.conversation_ids: list[str] = []
         self.total_duration_seconds = 0.0
         self.locked_schema_sig: str | None = None
+        self.on_reboot = None
 
     def matches_schema(self, schema: dict | None) -> bool:
         """Return True when the live session has not locked a different finish-tool schema."""
@@ -7392,6 +7395,16 @@ class ManagedSession:
             if self.handle is not None:
                 self._retire_current_usage()
                 self.reboots += 1
+                _obs_emit(
+                    "session_reboot",
+                    data={
+                        "role": self.role_base,
+                        "reason": reason,
+                        "reboots": self.reboots,
+                        "est_tokens": self.est_tokens,
+                        "ctx_source": self.ctx_source,
+                    },
+                )
             if callable(self.resolve_type_name):
                 self.type_name = str(self.resolve_type_name() or "self")
             suffix = f" [Checkpoint #{self.reboots}]" if self.reboots > 0 else ""
@@ -7731,6 +7744,51 @@ one_shot_counters: dict[str, int] = {"calls": 0}
 run_session_ids: list[str] = []
 
 
+def _load_observability_module():
+    candidates: list[Path] = []
+    try:
+        frame = inspect.currentframe()
+        if frame is not None and frame.f_code and frame.f_code.co_filename:
+            candidates.append(Path(frame.f_code.co_filename).resolve().parent / "observability.py")
+    except Exception:
+        pass
+    g_file = globals().get("__file__")
+    if g_file:
+        candidates.append(Path(str(g_file)).resolve().parent / "observability.py")
+    candidates.append(Path.home() / ".gemini" / "config" / "plugins" / "agy-pdd" / "scripts" / "observability.py")
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("agy_pdd_observability", str(cand))
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+_obs_mod = _load_observability_module()
+_obs_recorder = None
+
+
+def _obs_emit(event: str, *, phase_name: str | None = None, round_num: int | None = None, data: dict | None = None) -> None:
+    if _obs_recorder is not None:
+        try:
+            _obs_recorder.emit(event, phase=phase_name, round_num=round_num, data=data)
+        except Exception:
+            pass
+
+
+def _obs_notify(event: str, title: str, message: str, *, status: str = "", payload: dict | None = None) -> None:
+    if _obs_recorder is not None:
+        try:
+            _obs_recorder.notify(event, title, message, status=status, payload=payload)
+        except Exception:
+            pass
+
+
 def _record_run_session_id(cid) -> None:
     if not cid:
         return
@@ -7803,6 +7861,50 @@ else:
     }
 
 models = _resolve_tier_models(tier, profile, args)
+if _obs_mod is not None:
+    try:
+        _obs_tel_dir = args.get("telemetry_dir") or ""
+        _obs_saved = _obs_mod.load_settings(_obs_tel_dir)
+        _obs_dispatcher = _obs_mod.NotificationDispatcher(
+            webhook_url=str(args.get("notify_webhook_url") if args.get("notify_webhook_url") is not None else _obs_saved.get("notify_webhook_url", "")),
+            notify_macos=bool(args.get("notify_macos") if args.get("notify_macos") is not None else _obs_saved.get("notify_macos", False)),
+            notify_cmd=str(args.get("notify_cmd") if args.get("notify_cmd") is not None else _obs_saved.get("notify_cmd", "")),
+            notify_events=args.get("notify_events") if args.get("notify_events") is not None else _obs_saved.get("notify_events"),
+            timeout_seconds=float(args.get("notify_timeout_seconds") if args.get("notify_timeout_seconds") is not None else _obs_saved.get("notify_timeout_seconds", 5.0)),
+        )
+        _obs_recorder = _obs_mod.ObservabilityRecorder(
+            task_id=task_id,
+            task_dir=task_dir,
+            workspace_root=workspace_root,
+            tier=tier,
+            profile=profile,
+            telemetry_dir=_obs_tel_dir,
+            dispatcher=_obs_dispatcher,
+            enabled=bool(args.get("observability_enabled") if args.get("observability_enabled") is not None else _obs_saved.get("observability_enabled", True)),
+        )
+        _orig_phase_fn = globals().get("phase")
+        if callable(_orig_phase_fn):
+            def _obs_phase_wrapper(name: str):
+                if _obs_recorder is not None:
+                    _obs_recorder.record_phase(name)
+                return _orig_phase_fn(name)
+
+            globals()["phase"] = _obs_phase_wrapper
+
+        _obs_emit(
+            "workflow_start",
+            phase_name="0. Pre-Flight",
+            round_num=int(state.get("round") or 1),
+            data={
+                "tier": tier,
+                "profile": profile,
+                "title": str(state.get("title") or task_id)[:120],
+                "skip_plan": bool(skip_plan),
+                "skip_impl": bool(skip_impl),
+            },
+        )
+    except Exception:
+        _obs_recorder = None
 is_lean_profile = (profile == "lean")
 if raw_auto_fix_p2_max_arg is None:
     if profile == "balanced":
@@ -9261,6 +9363,19 @@ try:
             state["workflow_model_tiers"] = wf_models
             state["primary_implementer_model"] = str(models.get("implementer") or "Gemini Helium (High)")
 
+        _obs_emit(
+            "plan_done",
+            round_num=1,
+            data={"tier": tier, "profile": profile, "planner_model": planner_exec_model},
+        )
+        _obs_notify(
+            "plan_done",
+            f"AGY PDD 规划完成 ({tier}/{profile})",
+            f"任务 {task_id} 规划完成，进入编码实施阶段。",
+            status="PLANNING_DONE",
+            payload={"task_id": task_id, "tier": tier, "profile": profile},
+        )
+
         # Optional L-tier lightweight pre-implementation Plan Critique
         if tier == "L" and enable_plan_critique:
             critic_exec_model = models["plan_critic"]
@@ -9955,6 +10070,11 @@ try:
         ) -> tuple[dict, str, str]:
             surgeon_exec_model = models["surgeon"]
             phase(f"3.5b. Surgeon Escalation on Local Gate ({attempt_tag} · {surgeon_exec_model})")
+            _obs_emit(
+                "surgeon_escalated",
+                round_num=round_num,
+                data={"stage": "local_gate", "attempt": attempt_tag, "model": surgeon_exec_model},
+            )
             claim_block = ""
             if work_env_claims_arg:
                 claim_bullets = "\n".join(f"- {c[:240]}" for c in work_env_claims_arg[:6])
@@ -10353,6 +10473,22 @@ try:
 
             consecutive_gate_fails += 1
             log(f"[Local Gate R{round_num}] FAIL (attempt {consecutive_gate_fails}/{max_gate_retries}): {len(gate_res['failures'])} failure(s)")
+            _obs_emit(
+                "gate_result",
+                round_num=round_num,
+                data={
+                    "passed": False,
+                    "attempt": consecutive_gate_fails,
+                    "failures": len(gate_res["failures"]),
+                },
+            )
+            _obs_notify(
+                "gate_fail",
+                f"AGY PDD 本地门禁失败 (R{round_num})",
+                f"任务 {task_id} 本地门禁第 {consecutive_gate_fails} 次失败（{len(gate_res['failures'])} 项），已打回修复。",
+                status="GATE_FAILED",
+                payload={"task_id": task_id, "round": round_num, "failures": len(gate_res["failures"])},
+            )
             if consecutive_gate_fails > max_gate_retries:
                 impl_rel = _write_impl_handoff(
                     workspace_root, task_id, handoff_round, state, latest_impl, diff_bundle, gate_res,
@@ -12038,6 +12174,28 @@ try:
             f"p1={p1_count} (standards={final_review['standards_p1_count']}, spec={final_review['spec_p1_count']}) "
             f"p2={p2_count} -> {final_review['review_path']}"
         )
+        _obs_emit(
+            "review_verdict",
+            round_num=round_num,
+            data={
+                "verdict": verdict,
+                "mode": review_mode,
+                "p0": p0_count,
+                "p1": p1_count,
+                "p2": p2_count,
+                "standards_p0": final_review["standards_p0_count"],
+                "standards_p1": final_review["standards_p1_count"],
+                "spec_p0": final_review["spec_p0_count"],
+                "spec_p1": final_review["spec_p1_count"],
+            },
+        )
+        _obs_notify(
+            "review_verdict",
+            f"AGY PDD 评审结论 R{round_num}: {verdict}",
+            f"任务 {task_id} ({review_mode})：P0={p0_count}, P1={p1_count}, P2={p2_count}",
+            status=verdict,
+            payload={"task_id": task_id, "round": round_num, "verdict": verdict, "p0": p0_count, "p1": p1_count, "p2": p2_count},
+        )
 
         if verdict == "APPROVED" and blocking_count == 0:
             if active_full_gate_task is not None:
@@ -12723,6 +12881,14 @@ try:
         state["closeout"] = closeout_result
         _persist_state(workspace_root, task_id, state)
         log(f"[Closeout Paused] task_id={task_id} APPROVED with {final_p2_cnt} optional P2 issue(s); keeping .handoff/ for user decision.")
+        _obs_emit("awaiting_p2", data={"p2_count": final_p2_cnt})
+        _obs_notify(
+            "awaiting_p2",
+            f"AGY PDD 等待 P2 决策 ({final_p2_cnt} 条)",
+            f"任务 {task_id} 已 APPROVED，存在 {final_p2_cnt} 条可选 P2 建议等待决策。",
+            status="AWAITING_P2_DECISION",
+            payload={"task_id": task_id, "p2_count": final_p2_cnt},
+        )
     else:
         closeout_result = {
             "status": "SKIPPED_NOT_APPROVED",
@@ -12947,6 +13113,54 @@ try:
     if state_path.exists():
         _persist_state(workspace_root, task_id, state)
 
+    if _obs_recorder is not None and bool(closeout_result.get("cleaned", False)):
+        _obs_recorder.mark_cleaned()
+    _obs_emit(
+        "closeout_result",
+        data={
+            "status": closeout_result.get("status", ""),
+            "committed": bool(closeout_result.get("committed", False)),
+            "commit_sha": closeout_result.get("commit_sha", ""),
+            "push_status": closeout_result.get("push_status", "SKIPPED"),
+            "cleaned": bool(closeout_result.get("cleaned", False)),
+        },
+    )
+    _obs_emit(
+        "workflow_end",
+        data={
+            "verdict": final_review["verdict"],
+            "duration_seconds": round(max(0.0, total_wf_dur), 2),
+            "eff_in": wf_eff_in,
+            "calls": total_calls,
+            "work_reboots": work_session.reboots,
+            "review_reboots": rev_reboots,
+            "closeout_status": closeout_result.get("status", ""),
+        },
+    )
+    if _obs_recorder is not None:
+        try:
+            _obs_recorder.archive_run(
+                state=state,
+                closeout_result=closeout_result,
+                final_review=final_review,
+                review_mode=review_mode or "closeout-only",
+            )
+        except Exception:
+            pass
+    _obs_notify(
+        "workflow_end",
+        f"AGY PDD 完成: {final_review['verdict']} ({closeout_result.get('status', '')})",
+        f"任务 {task_id} ({tier}/{profile}) 耗时 {round(max(0.0, total_wf_dur), 1)}s，eff_in={wf_eff_in}，commit={closeout_result.get('commit_sha', '-')}",
+        status=str(closeout_result.get("status") or final_review["verdict"]),
+        payload={
+            "task_id": task_id,
+            "verdict": final_review["verdict"],
+            "duration_seconds": round(max(0.0, total_wf_dur), 2),
+            "eff_in": wf_eff_in,
+            "commit_sha": closeout_result.get("commit_sha", ""),
+        },
+    )
+
     log(
         f"CLOSEOUT_RESULT: status={closeout_result['status']}, committed={closeout_result.get('committed', False)}, "
         f"commit_sha={closeout_result.get('commit_sha', '')}, push_status={closeout_result.get('push_status', 'SKIPPED')}, "
@@ -12984,6 +13198,8 @@ try:
     if final_p2 and not ((p2_fix_mode or closeout_only) and closeout_result.get("cleaned")):
         log("OPTIONAL_P2_ISSUES:\n" + "\n".join(f"- P2-{idx}: {item}" for idx, item in enumerate(final_p2, start=1)))
 finally:
+    if "_orig_phase_fn" in locals() and callable(_orig_phase_fn):
+        globals()["phase"] = _orig_phase_fn
     if active_full_gate_task is not None:
         try:
             active_full_gate_task.cancel()

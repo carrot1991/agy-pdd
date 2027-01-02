@@ -17,6 +17,7 @@ Checks:
 
 from __future__ import annotations
 
+import argparse
 import ast
 import asyncio
 import importlib.util
@@ -957,7 +958,7 @@ def run_workflow_m_tier_cache_tests() -> None:
 
                 return _turn()
 
-        _, logs = _exec_workflow({"skip_plan": True, "max_rounds": 3, "r1_tier_m_single_turn_max_prod_bytes": 0}, ws, FakeAgent)
+        _, logs = _exec_workflow({"skip_plan": True, "max_rounds": 3, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_fix_p2_max_items": 0}, ws, FakeAgent)
 
         # Assertions:
         # 1. No LLM Gatekeeper ever spawned; all workflow agents use type_name="self" + exact model routing
@@ -1387,7 +1388,7 @@ def run_workflow_p1_p2_regression_tests() -> None:
         assert len(long_req) > 450
 
         _, logs = _exec_workflow(
-            {"requirement": long_req, "tier": "auto", "inline_diff_max_bytes": 1200, "run_local_gate": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"requirement": long_req, "tier": "auto", "inline_diff_max_bytes": 1200, "run_local_gate": True, "r1_tier_m_single_turn_max_prod_bytes": 0, "same_session_plan_mode": "off", "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             FakeAgent,
         )
@@ -2434,7 +2435,7 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
             ws,
             DualRouteAgent,
         )
-        assert any("mode=dual-session-parallel" in l and "patch_bytes=" in l and "threshold=45000" in l for l in logs_dp), logs_dp
+        assert any("mode=dual-session-parallel" in l and "patch_bytes=" in l and "threshold=75000" in l for l in logs_dp), logs_dp
 
     # 11d. AC-4: Post-Phase-6 Committer tokens included in FINAL_SUMMARY + by_model + economy/template 0-token commit
     with tempfile.TemporaryDirectory() as tmpdir, tempfile.TemporaryDirectory() as rem_tmp:
@@ -2588,10 +2589,10 @@ def run_workflow_v211_p0_p1_fixes_tests() -> None:
     struct_item_b = "[Standards] `other.py:3` — Legacy polish | 证据: other | 修复标准: fix other"
     assert _dedup_fn([struct_item, struct_item_b]) == [struct_item, struct_item_b]
 
-    # Verify agy-pdd skill bundle documents patch_bytes > 45KB dual-session auto-routing in both table and param description
+    # Verify agy-pdd skill bundle documents prod_patch_bytes > 75KB dual-session auto-routing in both table and param description
     skill_lines = _read_main_skill_bundle_text().splitlines()
-    assert any("Phase 4 R1" in l and "patch_bytes > 45KB" in l for l in skill_lines), "SKILL bundle routing table missing patch_bytes > 45KB"
-    assert any("force_dual_session_review" in l and "patch_bytes > 45KB" in l for l in skill_lines), "SKILL bundle force_dual_session_review missing patch_bytes > 45KB"
+    assert any("Phase 4 R1" in l and "prod_patch_bytes > 75KB" in l for l in skill_lines), "SKILL bundle routing table missing prod_patch_bytes > 75KB"
+    assert any("force_dual_session_review" in l and "prod_patch_bytes > 75KB" in l for l in skill_lines), "SKILL bundle force_dual_session_review missing prod_patch_bytes > 75KB"
 
 
 def run_workflow_v212_prompt_and_metrics_tests() -> None:
@@ -3110,7 +3111,7 @@ def run_workflow_v213_fixes_and_savings_tests() -> None:
                     return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": (["app.py:1 — 补充注释"] if axis == "standards" else []), "markdown_report": "ok", "summary": "ok"}
                 return _turn()
 
-        _exec_workflow({"task_id": tid, "skip_plan": True}, ws, SeedP2SuggestedAgent)
+        _exec_workflow({"task_id": tid, "skip_plan": True, "auto_fix_p2_max_items": 0}, ws, SeedP2SuggestedAgent)
         st_pause = json.loads((tdir / "state.json").read_text(encoding="utf-8"))
         assert st_pause["closeout"]["status"] == "AWAITING_P2_DECISION"
         assert st_pause["last_impl"]["suggested_commit"]["subject"] == "持久化提交建议复用"
@@ -3599,21 +3600,21 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
         assert "剩余章节索引:" not in low_excerpt, low_excerpt
         assert "extra.md" in low_excerpt, low_excerpt
 
-    # 14d (P1-1): Default TTL=270 & dual_session_patch_bytes=45000 across workflow + MCP + 58KB routing
+    # 14d (P1-1 / L5): Workflow default TTL=600 & dual_session_patch_bytes=75000; explicit override 45000 routes 58KB to dual
     with tempfile.TemporaryDirectory() as tmpdir:
         ws = Path(tmpdir)
         _init_temp_git_repo(ws)
         init_res = mcp_mod.tool_init_workflow({"workspace_path": str(ws), "requirement": "check defaults"})
         st = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))
-        assert st["context_policy"]["cache_ttl_seconds"] == 270
-        assert st["context_policy"]["dual_session_patch_bytes"] == 45000
-    assert "cache_ttl_seconds\", 270" in wf_src
-    assert "dual_session_patch_bytes\", 45_000" in wf_src
+        assert st["context_policy"]["cache_ttl_seconds"] == 600
+        assert st["context_policy"]["dual_session_patch_bytes"] == 75000
+    assert "cache_ttl_seconds\", 600" in wf_src
+    assert "dual_session_patch_bytes\", 75_000" in wf_src
     with tempfile.TemporaryDirectory() as tmpdir:
         ws = Path(tmpdir)
         tid = "20261223-perf14-55k"
         _setup_perf_repo(ws, tid)
-        # Generate ~58KB patch (>45KB)
+        # Generate ~58KB patch (>45KB override, <75KB new default)
         (ws / "app.py").write_text(
             "def greet() -> str:\n    return '58k'\nDATA = [\n"
             + ("    'line_between_50kb_and_80kb_threshold_check',\n" * 1150)
@@ -3635,7 +3636,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
                 return _turn()
 
         _, logs_55k = _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "dual_session_patch_bytes": 45_000, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             Patch55kAgent,
         )
@@ -3775,7 +3776,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
 
                     return _turn()
 
-            _, seed_logs = _exec_workflow({"task_id": tid, "skip_plan": True}, ws, SeedBigP2Agent)
+            _, seed_logs = _exec_workflow({"task_id": tid, "skip_plan": True, "dual_session_patch_bytes": 45_000}, ws, SeedBigP2Agent)
             assert any("mode=dual-session-parallel" in l for l in seed_logs), seed_logs
 
             class RecheckBytesAgent:
@@ -3805,7 +3806,7 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
                     return _turn()
 
             _, r2_logs = _exec_workflow(
-                {"task_id": tid, "p2_fix_all": True, "commit_mode": "template", "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                {"task_id": tid, "p2_fix_all": True, "dual_session_patch_bytes": 45_000, "commit_mode": "template", "auto_commit": False, "auto_push": False, "auto_cleanup": False},
                 ws,
                 RecheckBytesAgent,
             )
@@ -3830,9 +3831,9 @@ def run_workflow_perf_and_cost_opt_tests() -> None:
     assert "file:start-end" in plan_skill and "符号签名" in plan_skill
     assert "file:start-end" in impl_skill and "严禁对 >800 行既有大文件无界逐段通读" in impl_skill and "TTL < 270s" in impl_skill
     assert "TTL" in rev_skill and "270s" in rev_skill and "可行动改进建议" in rev_skill
-    assert "cache_ttl_seconds=270" in proto_md and "45k" in proto_md and "140k" in proto_md and "135k" in proto_md and "18000" in proto_md
-    assert "p2_reviewer_model" in agy_skill and "45000" in agy_skill and "140000" in agy_skill and "135000" in agy_skill and "270s" in agy_skill
-    assert "p2_reviewer_model" in docs_text and "45000" in docs_text and "140000" in docs_text and "135000" in docs_text and "TTL<270s" in docs_text
+    assert "cache_ttl_seconds=600" in proto_md and "75k" in proto_md and "140k" in proto_md and "135k" in proto_md and "18000" in proto_md
+    assert "p2_reviewer_model" in agy_skill and "75000" in agy_skill and "140000" in agy_skill and "135000" in agy_skill and "600s" in agy_skill
+    assert "p2_reviewer_model" in docs_text and "75000" in docs_text and "140000" in docs_text and "135000" in docs_text and "600s" in docs_text
     cur_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
     assert f"badge/Release-v{cur_ver}" in readme_text and f"### v{cur_ver}" in readme_text
 
@@ -3958,7 +3959,7 @@ def run_workflow_p0_p1_cache_governance_tests() -> None:
         mcp_cp = json.loads(Path(init_res["state_path"]).read_text(encoding="utf-8"))["context_policy"]
         assert mcp_cp["context_watermark_tokens"] == 140000, mcp_cp
         assert mcp_cp["local_gate_fix_watermark_tokens"] == 135000, mcp_cp
-        assert mcp_cp["dual_session_patch_bytes"] == 45000, mcp_cp
+        assert mcp_cp["dual_session_patch_bytes"] == 75000, mcp_cp
         assert mcp_cp["dual_session_min_files"] == 10, mcp_cp
         assert mcp_cp["dual_session_min_files_prod_patch_bytes"] == 35000, mcp_cp
         assert mcp_cp["p2_single_turn_max_bytes"] == 30000, mcp_cp
@@ -5746,19 +5747,19 @@ def run_workflow_v217_prod_patch_tier_m_and_contract_tests() -> None:
         assert any("mode=single-session-two-turn" in l for l in logs_2t), logs_2t
         assert len([r for r in AdaptiveMockAgent.spawned if "Reviewer" in r]) == 1, AdaptiveMockAgent.spawned
 
-    # 19a-3 (P0): prod_patch_bytes > 45KB -> dual-session-parallel; raw_patch > 120KB with prod >= 15KB -> dual-session-parallel
+    # 19a-3 (P0 / L5): prod_patch_bytes > 75KB -> dual-session-parallel; raw_patch > 120KB with prod >= 15KB -> dual-session-parallel
     with tempfile.TemporaryDirectory() as ws_tmp:
         ws = Path(ws_tmp)
         tid = "20261224-s19-prod-50kb"
         _setup_s19_repo(ws, tid, tier="M")
-        (ws / "app.py").write_text("DATA = [\n" + ("    'prod_over_45kb_line_for_dual_split',\n" * 1200) + "]\n", encoding="utf-8")
+        (ws / "app.py").write_text("DATA = [\n" + ("    'prod_over_75kb_line_for_dual_split',\n" * 2000) + "]\n", encoding="utf-8")
         AdaptiveMockAgent.spawned = []
         _, logs_p40 = _exec_workflow(
             {"task_id": tid, "skip_plan": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             AdaptiveMockAgent,
         )
-        assert any("mode=dual-session-parallel" in l and "threshold=45000" in l for l in logs_p40), logs_p40
+        assert any("mode=dual-session-parallel" in l and "threshold=75000" in l for l in logs_p40), logs_p40
 
     with tempfile.TemporaryDirectory() as ws_tmp:
         ws = Path(ws_tmp)
@@ -6038,46 +6039,46 @@ def run_workflow_v218_cache_routing_dedup_secret_tests() -> None:
     _deterministic_gatekeeper_merge = ns["_deterministic_gatekeeper_merge"]
     _dedup_p2_line_shifted = ns["_dedup_p2_line_shifted"]
 
-    # 20a (AC-1 & AC-2): ManagedSession idle TTL + tiered TTL + overrides + fallback refresh
-    sess = ManagedSession("Work Agent", "self", "Gemini Helium (High)", ttl_seconds=270, watermark_tokens=140_000)
+    # 20a (AC-1 & AC-2 / L5): ManagedSession idle TTL + tiered TTL (600/540/480 @ 100K/150K) + overrides + fallback refresh
+    sess = ManagedSession("Work Agent", "self", "Gemini Helium (High)", ttl_seconds=600, watermark_tokens=140_000)
     sess.handle = object()
-    assert sess.effective_ttl_seconds(79_999) == 240
-    assert sess.effective_ttl_seconds(80_000) == 210
-    assert sess.effective_ttl_seconds(119_999) == 210
-    assert sess.effective_ttl_seconds(120_000) == 150
+    assert sess.effective_ttl_seconds(99_999) == 600
+    assert sess.effective_ttl_seconds(100_000) == 540
+    assert sess.effective_ttl_seconds(149_999) == 540
+    assert sess.effective_ttl_seconds(150_000) == 480
     sess_low = ManagedSession("W", "self", "Gemini Helium (High)", ttl_seconds=40, watermark_tokens=140_000)
     assert sess_low.effective_ttl_seconds(10_000) == 40
     assert sess_low.effective_ttl_seconds(150_000) == 40
-    sess_flat = ManagedSession("W", "self", "Gemini Helium (High)", ttl_seconds=270, watermark_tokens=140_000, ttl_tiered=False)
-    assert sess_flat.effective_ttl_seconds(150_000) == 270
+    sess_flat = ManagedSession("W", "self", "Gemini Helium (High)", ttl_seconds=600, watermark_tokens=140_000, ttl_tiered=False)
+    assert sess_flat.effective_ttl_seconds(150_000) == 600
     sess_custom = ManagedSession(
-        "W", "self", "Gemini Helium (High)", ttl_seconds=270, watermark_tokens=140_000,
+        "W", "self", "Gemini Helium (High)", ttl_seconds=600, watermark_tokens=140_000,
         ttl_context_tiers=((50_000, 180), (None, 75)),
     )
     assert sess_custom.effective_ttl_seconds(49_999) == 180
     assert sess_custom.effective_ttl_seconds(50_000) == 75
 
-    # Previous turn took 216s, idle only 62s -> prefix_age=278s >= 210s, BUT idle=62s < eff_ttl=210s -> warm_reuse!
-    sess.est_tokens = 90_000
+    # Previous turn took 500s, idle only 62s -> prefix_age=562s >= 540s, BUT idle=62s < eff_ttl=540s -> warm_reuse!
+    sess.est_tokens = 120_000
     sess.last_turn_start_ts = 100.0
-    sess.last_active_ts = 316.0
-    ok_long_turn, reason_long = sess.can_warm_reuse(378.0, 1_000)
+    sess.last_active_ts = 600.0
+    ok_long_turn, reason_long = sess.can_warm_reuse(662.0, 1_000)
     assert ok_long_turn is True and reason_long.startswith("warm_reuse("), reason_long
-    assert "idle=62s" in reason_long and "prefix_age=278s" in reason_long and "eff_ttl=210s" in reason_long, reason_long
+    assert "idle=62s" in reason_long and "prefix_age=562s" in reason_long and "eff_ttl=540s" in reason_long, reason_long
 
-    # Idle reaches eff_ttl=210s -> triggers ttl_expired
+    # Idle reaches eff_ttl=540s -> triggers ttl_expired
     sess.last_turn_start_ts = 100.0
-    sess.last_active_ts = 168.0
-    ok_exp, reason_exp = sess.can_warm_reuse(378.0, 1_000)
+    sess.last_active_ts = 122.0
+    ok_exp, reason_exp = sess.can_warm_reuse(662.0, 1_000)
     assert ok_exp is False and reason_exp.startswith("ttl_expired("), reason_exp
-    assert "idle=210s>=210s" in reason_exp and "prefix_age=278s" in reason_exp and "eff_ttl=210s" in reason_exp, reason_exp
+    assert "idle=540s>=540s" in reason_exp and "prefix_age=562s" in reason_exp and "eff_ttl=540s" in reason_exp, reason_exp
 
     # Smooth fallback to idle when last_turn_start_ts == 0.0
     sess.last_turn_start_ts = 0.0
     sess.last_active_ts = 195.0
-    sess.est_tokens = 90_000
+    sess.est_tokens = 120_000
     ok_fb, reason_fb = sess.can_warm_reuse(200.0, 1_000)
-    assert ok_fb is True and "idle=5s" in reason_fb and "prefix_age=5s" in reason_fb and "eff_ttl=210s" in reason_fb, reason_fb
+    assert ok_fb is True and "idle=5s" in reason_fb and "prefix_age=5s" in reason_fb and "eff_ttl=540s" in reason_fb, reason_fb
 
     # Verify run_turn records turn_t0 before handle() and refreshes turn_t0 on fallback retry
     fake_clock = [10.0]
@@ -6403,9 +6404,9 @@ def run_workflow_v218_cache_routing_dedup_secret_tests() -> None:
         for tok in ("cache_ttl_tiered", "dual_session_raw_min_prod_patch_bytes", "turn_t0"):
             assert tok in txt, (label, tok)
     for label, txt in (("SKILL bundle", skill_bundle), ("README+docs", docs_text)):
-        for tok in ("45000", "120000", "15000"):
+        for tok in ("75000", "120000", "15000"):
             assert tok in txt, (label, tok)
-    for tok in ("45k", "120k", "15k"):
+    for tok in ("75k", "120k", "15k"):
         assert tok in proto_md, ("handoff-protocol.md", tok)
 
 
@@ -6459,7 +6460,7 @@ def run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests() -> None:
             encoding="utf-8",
         )
 
-    big_prod_lines = ["BIG = [\n" + ("    's21_big_prod_row_padding_value_over_45kb',\n" * 1100) + "]\n"]
+    big_prod_lines = ["BIG = [\n" + ("    's21_big_prod_row_padding_value_over_75kb',\n" * 1750) + "]\n"]
 
     # 21a (AC-2): R2 dual-session-parallel both axes expired + small prod incremental diff -> converge to 1 combined session;
     # R3 bounce-back smoothly transitions to single-session-two-turn reusing warm single_reviewer.
@@ -6490,9 +6491,9 @@ def run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests() -> None:
                     if "Work Agent" in self.role:
                         work_turns[0] += 1
                         if work_turns[0] == 2:
-                            # Small incremental prod fix (~40B) + jump clock > 240s so BOTH R1 dual reviewers expire
+                            # Small incremental prod fix (~40B) + jump clock > 600s so BOTH R1 dual reviewers expire
                             (ws / "big_prod.py").write_text(big_prod_lines[0] + "PATCH_R2 = 1\n", encoding="utf-8")
-                            fake_now[0] += 300.0
+                            fake_now[0] += 650.0
                             return {"round": 2, "tests_passed": True, "impl_markdown": "r2", "summary": "r2 small fix"}
                         if work_turns[0] == 3:
                             (ws / "big_prod.py").write_text(big_prod_lines[0] + "PATCH_R2 = 1\nPATCH_R3 = 2\n", encoding="utf-8")
@@ -6557,7 +6558,7 @@ def run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests() -> None:
                                 extra = ("BIG_INC = [\n" + ("    'x' * 40,\n" * 1200) + "]\n") if neg_case == "large_inc" else "SMALL = 1\n"
                                 (ws / "big_prod.py").write_text(big_prod_lines[0] + extra, encoding="utf-8")
                                 if neg_case != "one_warm":
-                                    fake_now[0] += 300.0
+                                    fake_now[0] += 650.0
                                 return {"round": 2, "tests_passed": True, "impl_markdown": "r2", "summary": "r2"}
                             (ws / "big_prod.py").write_text(big_prod_lines[0], encoding="utf-8")
                             return {"round": 1, "tests_passed": True, "impl_markdown": "r1", "summary": "r1"}
@@ -6570,7 +6571,7 @@ def run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests() -> None:
                                 return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r1", "summary": "ok"}
                             if neg_case == "one_warm":
                                 # Stagger completion so Standards (finished earlier at 1000.0) expires while Spec stays warm
-                                fake_now[0] += 260.0
+                                fake_now[0] += 610.0
                             return {"axis": "spec", "passed": False, "p0_issues": [], "p1_issues": [{"location": "big_prod.py:2", "title": "spec p1", "evidence": "e", "fix_criteria": "f"}], "p2_issues": [], "markdown_report": "r1", "summary": "p1"}
                         return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "r2", "summary": "ok"}
 
@@ -6697,7 +6698,7 @@ def run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests() -> None:
     skill_bundle = _read_main_skill_bundle_text()
     proto_md = (PLUGIN_ROOT / "rules" / "handoff-protocol.md").read_text(encoding="utf-8")
     for label, txt in (("SKILL bundle", skill_bundle), ("handoff-protocol.md", proto_md)):
-        for tok in ("240s", "210s", "150s", "r2_reboot_single_turn_max_prod_bytes", "primary_implementer_model", "run_session_ids"):
+        for tok in ("600s", "540s", "480s", "r2_reboot_single_turn_max_prod_bytes", "primary_implementer_model", "run_session_ids"):
             assert tok in txt, (label, tok)
 
 
@@ -6921,6 +6922,7 @@ def run_workflow_v220_planner_r1_preinject_and_standards_budget_tests() -> None:
                 "standards_max_chars": 18000,
                 "work_standards_max_chars": 8000,
                 "recheck_standards_max_chars": 4000,
+                "same_session_plan_mode": "off",
             },
             ws, V220Agent,
         )
@@ -7202,6 +7204,7 @@ def run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests() -> Non
                 "skip_plan": True,
                 "local_gate_mode": "auto",
                 "local_gate_parallel_grace_seconds": 0.1,
+                "auto_fix_p2_max_items": 0,
                 "auto_commit": False,
                 "auto_push": False,
                 "auto_cleanup": False,
@@ -9060,6 +9063,8 @@ def run_workflow_stage3_slim_agents_tests() -> None:
                 "requirement": "更新 app.py 返回值",
                 "profile": "balanced",
                 "use_slim_agents": True,
+                "same_session_plan_mode": "off",
+                "auto_fix_p2_max_items": 0,
                 "extra_constraints": [constraint_msg],
                 "auto_commit": False,
                 "auto_push": False,
@@ -9395,7 +9400,7 @@ def run_workflow_balanced_high_leverage_opts_tests() -> None:
                     return _t()
 
             _exec_workflow(
-                {"requirement": req_txt, "tier": "M", "profile": "balanced", "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                {"requirement": req_txt, "tier": "M", "profile": "balanced", "same_session_plan_mode": "off", "auto_commit": False, "auto_push": False, "auto_cleanup": False},
                 ws,
                 PlannerModelAgent,
             )
@@ -10288,6 +10293,7 @@ def run_workflow_m02_schemes_2_3_tests() -> None:
                 "requirement": "为 src/lf/ledger.py 新增批量原子转账与幂等校验，调用 audit.record 与 compute_request_hash",
                 "tier": "M",
                 "profile": "balanced",
+                "same_session_plan_mode": "off",
                 "auto_commit": False,
                 "auto_push": False,
                 "auto_cleanup": False,
@@ -10613,7 +10619,7 @@ def run_workflow_p0_workspace_cwd_and_env_blocker_tests() -> None:
                 return _turn()
 
         _, logs_r12 = _exec_workflow(
-            {"task_id": tid, "skip_plan": True, "run_local_gate": True, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+            {"task_id": tid, "skip_plan": True, "run_local_gate": True, "auto_fix_p2_max_items": 0, "auto_commit": False, "auto_push": False, "auto_cleanup": False},
             ws,
             EnvBlockerAgent,
         )
@@ -10978,7 +10984,7 @@ def run_workflow_batch_triage_dirty_filter_and_b2_oneshot_tests() -> None:
     cfg_txt = (PLUGIN_ROOT / "docs" / "configuration.md").read_text(encoding="utf-8")
     assert "plan_content" in proto_txt and "isolated_dirty_count" in proto_txt
     assert "plan_content" in cfg_txt
-    assert "240s" in cfg_txt and "210s" in cfg_txt and "150s" in cfg_txt and "<80k:150s" not in cfg_txt, "docs/configuration.md cache_ttl_tiered drift detected"
+    assert "600s" in cfg_txt and "540s" in cfg_txt and "480s" in cfg_txt and "<80k:150s" not in cfg_txt, "docs/configuration.md cache_ttl_tiered drift detected"
 
 
 def run_workflow_p0_gate_sync_and_p1_maven_jdk_probe_tests() -> None:
@@ -11549,6 +11555,7 @@ def run_workflow_full_verify_timeout_decoupling_tests() -> None:
                 "local_gate_parallel_grace_seconds": 0.1,
                 "local_gate_timeout_seconds": 1,
                 "full_verify_timeout_seconds": 5,
+                "auto_fix_p2_max_items": 0,
                 "auto_commit": False,
                 "auto_push": False,
                 "auto_cleanup": False,
@@ -12231,6 +12238,7 @@ def run_workflow_concurrent_session_isolation_tests() -> None:
                 "full_verify_commands": ["python3 -c 'print(1)'"],
                 "tier": "M",
                 "profile": "balanced",
+                "auto_fix_p2_max_items": 0,
                 "auto_commit": True,
                 "auto_push": False,
                 "auto_cleanup": False,
@@ -13335,11 +13343,20 @@ def run_workflow_audit_12sessions_5opts_tests() -> None:
             _, logs_f = _exec_workflow(wf_args, ws, AutoP2Agent39f)
             return _read_state(ws, "t39f"), counts, logs_f
 
-    # Default (0) pauses
+    # Balanced default (None) enables localized P2 auto-fix (max_items=4, localized_only=True)
     st_def, cnt_def, _ = _run_auto_p2_case(None, ["doc1"])
-    assert st_def["context_policy"]["auto_fix_p2_max_items"] == 0
-    assert st_def["closeout"]["status"] == "AWAITING_P2_DECISION", st_def["closeout"]
-    assert cnt_def["work"] == 1 and cnt_def["rev"] == 1, cnt_def
+    assert st_def["context_policy"]["auto_fix_p2_max_items"] == 4
+    assert st_def["context_policy"]["auto_fix_p2_localized_only"] is True
+    assert st_def.get("auto_p2_fix_executed") is True, st_def
+    assert st_def["closeout"]["status"] == "COMPLETED" and st_def["closeout"]["committed"] is True, st_def["closeout"]
+    assert cnt_def["work"] == 2 and cnt_def["rev"] == 2, cnt_def
+
+    # Explicit 0 pauses
+    st_zero, cnt_zero, _ = _run_auto_p2_case(0, ["doc1"])
+    assert st_zero["context_policy"]["auto_fix_p2_max_items"] == 0
+    assert st_zero["context_policy"]["auto_fix_p2_localized_only"] is False
+    assert st_zero["closeout"]["status"] == "AWAITING_P2_DECISION", st_zero["closeout"]
+    assert cnt_zero["work"] == 1 and cnt_zero["rev"] == 1, cnt_zero
 
     # Negative clamps to 0 and pauses
     st_neg, cnt_neg, _ = _run_auto_p2_case(-2, ["doc1"])
@@ -13366,128 +13383,571 @@ def run_workflow_audit_12sessions_5opts_tests() -> None:
     assert cnt_brk["work"] >= 2, cnt_brk
 
 
-def main() -> None:
+def run_workflow_audit_12sessions_2b_3b_l3_l4_l5_tests() -> None:
+    """Scenario 40: 12-session cache audit 5 high-leverage opts (2B + 3B + L3 + L4 + L5)."""
+    wf_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = wf_path.read_text(encoding="utf-8")
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    ns: dict = {
+        "log": lambda *a: None,
+        "agent": None,
+        "tokens_used": lambda _h: {},
+    }
+    exec(compile(prefix_src, str(workflow_path := wf_path), "exec"), ns)
+
+    def _read_state(ws: Path, tid: str) -> dict:
+        return json.loads((ws / ".handoff" / tid / "state.json").read_text(encoding="utf-8"))
+
+    # 40a (2B): balanced default 4+localized_only, non-localized pause, other profiles default 0,
+    #           explicit max_items defaults localized_only=False, parallel dual-session warm reuse of standards_reviewer
+    def _run_2b_case(profile: str, p2_list: list[str], *, max_arg=None, loc_arg=None, force_dual: bool = False):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            _init_temp_git_repo(ws)
+            counts = {"work": 0, "std_cids": [], "auto_rev_spawned": 0}
+
+            class Agent2B:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = f"s40-2b-{id(self)}"
+                    if "Auto P2 Reviewer" in role:
+                        counts["auto_rev_spawned"] += 1
+
+                def __await__(self):
+                    async def _os():
+                        return {"commit_type": "feat", "scope": "app", "subject": "完成改动与P2优化", "body": ""}
+                    return _os().__await__()
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            counts["work"] += 1
+                            if counts["work"] == 1:
+                                (ws / "app.py").write_text("def greet() -> str:\n    return 'r1'\n", encoding="utf-8")
+                                return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "r1"}
+                            (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Hi.\"\"\"\n    return 'p2'\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "", "summary": "p2"}
+                        if "Standards Reviewer" in self.role:
+                            counts["std_cids"].append(self.conversation_id)
+                            if len(counts["std_cids"]) == 1:
+                                return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": p2_list, "markdown_report": "", "summary": "ok"}
+                            # Combined auto P2 re-review sent to reused standards_reviewer
+                            return {
+                                "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                                "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                            }
+                        if "Spec Reviewer" in self.role:
+                            return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"}
+                        if isinstance(schema, dict) and "axis" in (schema.get("properties") or {}):
+                            axis = "standards" if "Standards" in prompt else "spec"
+                            return {"axis": axis, "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": (p2_list if axis == "standards" else []), "markdown_report": "", "summary": "ok"}
+                        if isinstance(schema, dict) and "p2_issues" in (schema.get("properties") or {}) and "standards" not in (schema.get("properties") or {}):
+                            return {"passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": p2_list, "summary": "ok"}
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": p2_list, "markdown_report": "", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        }
+                    return _turn()
+
+            wf_args = {
+                "task_id": "t40-2b",
+                "requirement": "Test 2B localized auto P2 fix",
+                "plan_content": "# Plan\n- AC-1: greet\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -m py_compile app.py"],
+                "full_verify_commands": ["python3 -m py_compile app.py"],
+                "tier": "M",
+                "profile": profile,
+                "force_dual_session_review": force_dual,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            }
+            if profile == "lean":
+                wf_args["lean_review_policy"] = "full"
+                wf_args["collect_p2"] = True
+            if max_arg is not None:
+                wf_args["auto_fix_p2_max_items"] = max_arg
+            if loc_arg is not None:
+                wf_args["auto_fix_p2_localized_only"] = loc_arg
+            _, logs = _exec_workflow(wf_args, ws, Agent2B)
+            return _read_state(ws, "t40-2b"), counts, logs
+
+    # Non-localized P2 (heavy keyword) pauses under balanced default
+    st_nonloc, cnt_nonloc, logs_nonloc = _run_2b_case("balanced", ["app.py:1 — 建议重构状态机"])
+    assert st_nonloc["context_policy"]["auto_fix_p2_max_items"] == 4
+    assert st_nonloc["context_policy"]["auto_fix_p2_localized_only"] is True
+    assert st_nonloc["closeout"]["status"] == "AWAITING_P2_DECISION", st_nonloc["closeout"]
+    assert cnt_nonloc["work"] == 1
+    assert any("non-localized P2 batch under auto_fix_p2_localized_only=True" in l for l in logs_nonloc), logs_nonloc
+
+    # Other profiles default to 0 / False and pause even for localized P2
+    for prof in ("quality", "economy", "lean"):
+        st_p, cnt_p, _ = _run_2b_case(prof, ["app.py:1 — 补 docstring"])
+        assert st_p["context_policy"]["auto_fix_p2_max_items"] == 0, (prof, st_p["context_policy"])
+        assert st_p["context_policy"]["auto_fix_p2_localized_only"] is False, (prof, st_p["context_policy"])
+        assert st_p["closeout"]["status"] == "AWAITING_P2_DECISION", (prof, st_p["closeout"])
+        assert cnt_p["work"] == 1, (prof, cnt_p)
+
+    # Resuming quality/economy/lean (incl. mixed case/whitespace) from state.json without explicit
+    # profile/auto_fix_p2_max_items must inherit state['profile'] before defaulting auto_fix_p2_* to 0/False.
+    for state_prof, expected_prof in (("quality", "quality"), (" ECONOMY ", "economy"), ("lean", "lean")):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            _init_temp_git_repo(ws)
+            tid = f"t40-2b-resume-{expected_prof}"
+            tdir = ws / ".handoff" / tid
+            tdir.mkdir(parents=True, exist_ok=True)
+            (tdir / "01-plan-handoff.md").write_text("# Plan\n- AC-1: greet\n", encoding="utf-8")
+            (tdir / "state.json").write_text(
+                json.dumps(
+                    {
+                        "task_id": tid,
+                        "title": "Resume profile inheritance check",
+                        "requirement": "Resume non-balanced profile and verify P2 pause",
+                        "workspace_path": str(ws),
+                        "status": "READY_FOR_IMPL",
+                        "round": 1,
+                        "max_rounds": 3,
+                        "tier": "M",
+                        "profile": state_prof,
+                        "blocking_policy": "P0+P1",
+                        "git_baseline": ns["_capture_git_baseline"](ws),
+                        "standards_files": [],
+                        "plan_contract": {
+                            "contract_ok": True,
+                            "warnings": [],
+                            "ac_ids": ["AC-1"],
+                            "planned_files": ["app.py"],
+                            "missing_existing_files": [],
+                            "fast_verify_commands": ["python3 -m py_compile app.py"],
+                            "full_verify_commands": ["python3 -m py_compile app.py"],
+                            "parallel_groups": [],
+                        },
+                        "failed_verify_cmd_sigs": [],
+                        "sessions": {"planner_session_id": None, "implementer_session_id": None, "reviewer_session_ids": []},
+                        "artifacts": {"plan_handoff": f".handoff/{tid}/01-plan-handoff.md", "impl_handoffs": [], "reviews": [], "diffs": []},
+                        "last_review": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_cnt = {"work": 0}
+
+            class ResumeNonBalancedAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = f"s40-2b-res-{id(self)}"
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            res_cnt["work"] += 1
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'res'\n", encoding="utf-8")
+                            return {"round": res_cnt["work"], "tests_passed": True, "impl_markdown": "", "summary": "r1"}
+                        if isinstance(schema, dict) and "axis" in (schema.get("properties") or {}):
+                            axis = "standards" if "Standards" in prompt else "spec"
+                            return {
+                                "axis": axis,
+                                "passed": True,
+                                "p0_issues": [],
+                                "p1_issues": [],
+                                "p2_issues": (["app.py:1 — 补 docstring"] if axis == "standards" else []),
+                                "markdown_report": "",
+                                "summary": "ok",
+                            }
+                        if isinstance(schema, dict) and "p2_issues" in (schema.get("properties") or {}) and "standards" not in (schema.get("properties") or {}):
+                            return {"passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["app.py:1 — 补 docstring"], "summary": "ok"}
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": ["app.py:1 — 补 docstring"], "markdown_report": "", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        }
+                    return _turn()
+
+            resume_args = {
+                "task_id": tid,
+                "skip_plan": True,
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            }
+            if expected_prof == "lean":
+                resume_args["lean_review_policy"] = "full"
+                resume_args["collect_p2"] = True
+            _exec_workflow(resume_args, ws, ResumeNonBalancedAgent)
+            st_res = _read_state(ws, tid)
+            assert st_res["profile"] == expected_prof, (state_prof, st_res["profile"])
+            assert st_res["context_policy"]["auto_fix_p2_max_items"] == 0, (state_prof, st_res["context_policy"])
+            assert st_res["context_policy"]["auto_fix_p2_localized_only"] is False, (state_prof, st_res["context_policy"])
+            assert st_res["closeout"]["status"] == "AWAITING_P2_DECISION", (state_prof, st_res["closeout"])
+            assert res_cnt["work"] == 1, (state_prof, res_cnt)
+
+    # Explicit max_arg without loc_arg keeps localized_only=False (backward compat)
+    st_exp, cnt_exp, _ = _run_2b_case("balanced", ["app.py:1 — 建议重构模块"], max_arg=2)
+    assert st_exp["context_policy"]["auto_fix_p2_max_items"] == 2
+    assert st_exp["context_policy"]["auto_fix_p2_localized_only"] is False
+    assert st_exp.get("auto_p2_fix_executed") is True and cnt_exp["work"] == 2, (st_exp, cnt_exp)
+
+    # Parallel dual-session review warm-reuses standards_reviewer (no cold Auto P2 Reviewer!)
+    st_dual, cnt_dual, logs_dual = _run_2b_case("balanced", ["app.py:1 — 补充注释"], force_dual=True)
+    assert st_dual.get("auto_p2_fix_executed") is True, st_dual
+    assert cnt_dual["auto_rev_spawned"] == 0, cnt_dual
+    assert len(cnt_dual["std_cids"]) == 2 and len(set(cnt_dual["std_cids"])) == 1, cnt_dual["std_cids"]
+    assert any("warm-reusing active standards_reviewer session" in l for l in logs_dual), logs_dual
+
+    # 40b (3B): Tier M same-model Plan-Then-Act, invalid fail-fast, high-risk split, off switch,
+    #           read-only Fail-Closed violation, recommended_tier model-change session split
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+
+        class DummyAgent:
+            def __init__(self, *a, **kw):
+                raise AssertionError("Should fail-fast on invalid same_session_plan_mode before spawning agent")
+
+        try:
+            _exec_workflow(
+                {"requirement": "test", "same_session_plan_mode": "invalid_val", "auto_commit": False, "auto_push": False, "auto_cleanup": False},
+                ws,
+                DummyAgent,
+            )
+            raise AssertionError("Expected ValueError for invalid same_session_plan_mode")
+        except ValueError as exc:
+            assert "same_session_plan_mode" in str(exc)
+
+    def _run_3b_case(req: str, *, mode=None, tier: str = "M", mutate_in_plan: bool = False, rec_tier: str = ""):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            _init_temp_git_repo(ws)
+            prompts: dict[str, list[str]] = {"plan": [], "work": [], "rev": []}
+            cids: dict[str, list[str]] = {"plan": [], "work": [], "rev": []}
+
+            class Agent3B:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = f"s40-3b-{id(self)}"
+
+                def _plan_resp(self, prompt: str):
+                    prompts["plan"].append(prompt)
+                    cids["plan"].append(self.conversation_id)
+                    if mutate_in_plan:
+                        (ws / "app.py").write_text("MUTATED_IN_PLAN = 1\n", encoding="utf-8")
+                    out = {
+                        "plan_markdown": "# Plan\n- AC-1: greet works\n",
+                        "planned_files": ["app.py"],
+                        "fast_verify_commands": ["python3 -m py_compile app.py"],
+                        "full_verify_commands": ["python3 -m py_compile app.py"],
+                        "parallel_groups": [],
+                        "summary": "plan ok",
+                    }
+                    if rec_tier:
+                        out["recommended_tier"] = rec_tier
+                    return out
+
+                def __await__(self):
+                    async def _os():
+                        return self._plan_resp("")
+                    return _os().__await__()
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if isinstance(schema, dict) and "plan_markdown" in (schema.get("properties") or {}):
+                            return self._plan_resp(prompt)
+                        if "Work Agent" in self.role:
+                            prompts["work"].append(prompt)
+                            cids["work"].append(self.conversation_id)
+                            (ws / "app.py").write_text("def greet() -> str:\n    return '3b'\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "impl ok"}
+                        prompts["rev"].append(prompt)
+                        cids["rev"].append(self.conversation_id)
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        }
+                    return _turn()
+
+            wf_args = {
+                "task_id": "t40-3b",
+                "requirement": req,
+                "tier": tier,
+                "profile": "balanced",
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            }
+            if mode is not None:
+                wf_args["same_session_plan_mode"] = mode
+            _, logs = _exec_workflow(wf_args, ws, Agent3B)
+            return _read_state(ws, "t40-3b"), prompts, cids, logs
+
+    # Happy path: Tier M balanced, same model -> single shared session + warm impl prompt + isolated Reviewer
+    st_3b, pr_3b, cid_3b, logs_3b = _run_3b_case("新增常规列表导出接口")
+    assert st_3b.get("same_session_plan_used") is True, st_3b
+    assert st_3b["context_policy"]["same_session_plan_mode"] == "same_model"
+    assert st_3b["sessions"]["planner_session_id"] == st_3b["sessions"]["implementer_session_id"], st_3b["sessions"]
+    assert cid_3b["plan"][0] == cid_3b["work"][0] and cid_3b["rev"][0] != cid_3b["work"][0], cid_3b
+    assert "Phase 1（`Plan R0`）已通过 0-Token 只读门禁" in pr_3b["work"][0], pr_3b["work"][0][:200]
+    assert "## 仓库既有编码与工程规范" not in pr_3b["work"][0], pr_3b["work"][0][:200]
+    assert any("[Same-Session Plan] Tier M same-model Plan-Then-Act active" in l for l in logs_3b), logs_3b
+
+    # High-risk escalation to Gemini Neon (Medium) -> separate Planner session
+    st_hr, _, cid_hr, _ = _run_3b_case("重构分布式锁与并发状态机校验逻辑")
+    assert not st_hr.get("same_session_plan_used"), st_hr
+    assert cid_hr["plan"][0] != cid_hr["work"][0], cid_hr
+
+    # Explicit off -> separate Planner session
+    st_off, _, cid_off, _ = _run_3b_case("新增常规列表导出接口", mode="off")
+    assert not st_off.get("same_session_plan_used"), st_off
+    assert cid_off["plan"][0] != cid_off["work"][0], cid_off
+
+    # Phase 1 read-only mutation -> Fail-Closed RuntimeError
+    try:
+        _run_3b_case("新增常规列表导出接口", mutate_in_plan=True)
+        raise AssertionError("Expected RuntimeError on Plan R0 mutation")
+    except RuntimeError as exc:
+        assert "Same-Session Plan Read-Only Violation" in str(exc), str(exc)
+
+    # recommended_tier changing implementer model -> fresh work_session (model lock preserved)
+    st_ref, _, cid_ref, logs_ref = _run_3b_case("新增常规列表导出接口", tier="auto", rec_tier="S")
+    assert st_ref.get("same_session_plan_used") is False, st_ref
+    assert cid_ref["plan"][0] != cid_ref["work"][0], cid_ref
+    assert any("Planner refined implementer model" in l for l in logs_ref), logs_ref
+
+    # 40c (L3): worker batching / no-reread rules + _extract_failure_source_excerpts ±30L
+    lean_worker_path = PLUGIN_ROOT / "agents" / "pdd-lean-worker.md"
+    lw_txt = lean_worker_path.read_text(encoding="utf-8")
+    assert lean_worker_path.stat().st_size < 2048
+    for tok in ("<2048", "edit_file(Edits=[...])", "compound `run_command`", "unchanged files already read"):
+        assert tok in lw_txt, tok
+    for tok in ("<2048", "edit_file(Edits=[...])", "单条复合 `run_command`", "_extract_failure_source_excerpts"):
+        assert tok in wf_src, tok
+
+    extract_fail = ns["_extract_failure_source_excerpts"]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        (ws / "pkg").mkdir()
+        (ws / "pkg" / "svc.go").write_text("\n".join(f"// line {i}" for i in range(1, 101)), encoding="utf-8")
+        (ws / "app.py").write_text("\n".join(f"# pyline {i}" for i in range(1, 101)), encoding="utf-8")
+        (ws / ".env").write_text("SECRET=should_never_leak\n", encoding="utf-8")
+        outside = ws.parent / f"outside_{os.getpid()}.py"
+        outside.write_text("OUTSIDE_SECRET=1\n", encoding="utf-8")
+        try:
+            fail_log = (
+                f'pkg/svc.go:45: undefined: foo\n'
+                f'File "app.py", line 60, in run\n'
+                f'.env:1: bad secret\n'
+                f'{outside}:1: outside path\n'
+            )
+            ex = extract_fail(ws, fail_log, context_lines=30, max_file_chars=4000, max_total_chars=8000)
+            assert "pkg/svc.go" in ex and "// line 15" in ex and "// line 75" in ex, ex
+            assert "app.py" in ex and "# pyline 30" in ex and "# pyline 90" in ex, ex
+            assert "should_never_leak" not in ex and "OUTSIDE_SECRET" not in ex, ex
+            assert len(ex) <= 8200, len(ex)
+        finally:
+            outside.unlink(missing_ok=True)
+
+    # 40d (L4): SKILL.md Pre-Flight discipline
+    skill_md = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    for tok in ("spec-*.md", "严禁", "有界行范围", "串行发出多条单命令巡检"):
+        assert tok in skill_md, tok
+
+    # 40e (L5): TTL 600/540/480, localized_fix_watermark_tokens=200_000, dual_session_patch_bytes=75_000
+    ManagedSession = ns["ManagedSession"]
+    s_l5 = ManagedSession("W", "self", "Gemini Helium (High)", ttl_seconds=600, watermark_tokens=140_000)
+    assert s_l5.effective_ttl_seconds(99_999) == 600
+    assert s_l5.effective_ttl_seconds(100_000) == 540
+    assert s_l5.effective_ttl_seconds(150_000) == 480
+
+    # 170K active context stays warm during localized Fix R2 (watermark_override=200K)
+    with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as app_tmp:
+        ws, app_dir = Path(ws_tmp), Path(app_tmp)
+        _init_temp_git_repo(ws)
+        old_env = os.environ.get("AGY_APP_DATA_DIR")
+        os.environ["AGY_APP_DATA_DIR"] = str(app_dir)
+        try:
+            rev_cnt = [0]
+
+            class WarmWmAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = f"s40-wm-{id(self)}"
+                    if "Work Agent" in role:
+                        tx_dir = app_dir / "brain" / self.conversation_id
+                        tx_dir.mkdir(parents=True, exist_ok=True)
+                        (tx_dir / "transcript.jsonl").write_text(
+                            json.dumps({"input_tokens": 170_000, "cache_read_tokens": 0}) + "\n",
+                            encoding="utf-8",
+                        )
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text(f"VAL = {rev_cnt[0]}\n", encoding="utf-8")
+                            return {"round": 1 + rev_cnt[0], "tests_passed": True, "impl_markdown": "", "summary": "ok"}
+                        rev_cnt[0] += 1
+                        if rev_cnt[0] == 1:
+                            return {
+                                "standards": {"axis": "standards", "passed": False, "p0_issues": [], "p1_issues": ["app.py:1 — 修复常量"], "p2_issues": [], "markdown_report": "", "summary": "p1"},
+                                "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                            }
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        }
+                    return _turn()
+
+            _exec_workflow(
+                {
+                    "task_id": "t40-wm",
+                    "requirement": "Test localized fix 200K watermark",
+                    "plan_content": "# Plan\n- AC-1: ok\n",
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 -m py_compile app.py"],
+                    "full_verify_commands": ["python3 -m py_compile app.py"],
+                    "tier": "M",
+                    "profile": "balanced",
+                    "auto_commit": False,
+                    "auto_push": False,
+                    "auto_cleanup": False,
+                },
+                ws,
+                WarmWmAgent,
+            )
+            st_wm = _read_state(ws, "t40-wm")
+            assert st_wm["context_policy"]["localized_fix_watermark_tokens"] == 200_000
+            assert st_wm["metrics"]["work_reboots"] == 0, st_wm["metrics"]
+        finally:
+            if old_env is None:
+                os.environ.pop("AGY_APP_DATA_DIR", None)
+            else:
+                os.environ["AGY_APP_DATA_DIR"] = old_env
+
+    # 50KB prod patch -> single-session-two-turn; 80KB prod patch -> dual-session-parallel (threshold=75000)
+    for line_cnt, expect_mode in ((1250, "single-session-two-turn"), (2050, "dual-session-parallel")):
+        with tempfile.TemporaryDirectory() as ws_tmp:
+            ws = Path(ws_tmp)
+            _init_temp_git_repo(ws)
+
+            class DualThreshAgent:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text("DATA = [\n" + ("    's40_prod_patch_threshold_check_row',\n" * line_cnt) + "]\n", encoding="utf-8")
+                            return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "ok"}
+                        if "Standards Reviewer" in self.role:
+                            return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"}
+                        if "Spec Reviewer" in self.role:
+                            return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"}
+                        return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"}
+                    return _turn()
+
+            _, logs_dt = _exec_workflow(
+                {
+                    "task_id": f"t40-dt-{line_cnt}",
+                    "requirement": "Test dual threshold 75KB",
+                    "plan_content": "# Plan\n- AC-1: ok\n",
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 -m py_compile app.py"],
+                    "full_verify_commands": ["python3 -m py_compile app.py"],
+                    "tier": "M",
+                    "profile": "balanced",
+                    "auto_commit": False,
+                    "auto_push": False,
+                    "auto_cleanup": False,
+                },
+                ws,
+                DualThreshAgent,
+            )
+            assert any(f"mode={expect_mode}" in l and "threshold=75000" in l for l in logs_dt), (line_cnt, expect_mode, logs_dt)
+
+
+def _run_structure_check() -> None:
     errors = validate_structure()
     if errors:
-        print("VALIDATION FAILED:")
+        print("VALIDATION FAILED:", flush=True)
         for e in errors:
-            print(f"  - {e}")
+            print(f"  - {e}", flush=True)
         sys.exit(1)
-    print("1. Plugin structure, manifest & v2 invariants: PASS")
 
-    run_mcp_and_hook_tests()
-    print("2. MCP state-machine, real-git baseline, union-merge, docs_filter, cleanup/finalize & Stop hook E2E: PASS")
 
-    run_workflow_m_tier_cache_tests()
-    print("3. Workflow E2E (M-tier local gate intercept + single-session warm cache + axis skip + P2 pause): PASS")
+def _parse_range_arg(raw: str, total: int) -> tuple[int, int]:
+    m = re.fullmatch(r"(\d+)-(\d+)", raw.strip())
+    if not m:
+        raise argparse.ArgumentTypeError(f"Invalid --range {raw!r}; expected START-END (e.g. 1-14)")
+    start, end = int(m.group(1)), int(m.group(2))
+    if not (1 <= start <= end <= total):
+        raise argparse.ArgumentTypeError(
+            f"Invalid --range {raw!r}; must satisfy 1 <= START <= END <= {total}"
+        )
+    return start, end
 
-    run_workflow_ttl_and_watermark_tests()
-    print("4. Workflow E2E (TTL expiry -> Checkpoint Clean Reboot): PASS")
 
-    run_workflow_l_tier_full_tests()
-    print("5. Workflow E2E (L-tier Scouts -> Critic -> Parallel Groups -> Identical-Prefix Dual Review -> Surgeon): PASS")
+def main(argv: list[str] | None = None) -> None:
+    checks: list[tuple[object, str]] = [
+        (_run_structure_check, "1. Plugin structure, manifest & v2 invariants: PASS"),
+        (run_mcp_and_hook_tests, "2. MCP state-machine, real-git baseline, union-merge, docs_filter, cleanup/finalize & Stop hook E2E: PASS"),
+        (run_workflow_m_tier_cache_tests, "3. Workflow E2E (M-tier local gate intercept + single-session warm cache + axis skip + P2 pause): PASS"),
+        (run_workflow_ttl_and_watermark_tests, "4. Workflow E2E (TTL expiry -> Checkpoint Clean Reboot): PASS"),
+        (run_workflow_l_tier_full_tests, "5. Workflow E2E (L-tier Scouts -> Critic -> Parallel Groups -> Identical-Prefix Dual Review -> Surgeon): PASS"),
+        (run_workflow_bare_auto_skip_plan_tests, "6. Workflow E2E (Bare Args={} auto-skip unfinished plan & reject reusing APPROVED): PASS"),
+        (run_workflow_measured_watermark_tests, "7. Workflow E2E (tokens_used() real watermark -> Checkpoint Clean Reboot >=100k & warm reuse <100k): PASS"),
+        (run_workflow_p1_p2_regression_tests, "8. Workflow E2E (P1/P2: prod-first diff inlining, long-PRD Tier M, env probe, gate dedup, sessions/metrics): PASS"),
+        (run_workflow_v203_resilience_tests, "9. Workflow E2E (v2.0.3: true self model routing, gate timeout self-heal, anti-deadlock & skip_impl resume): PASS"),
+        (run_workflow_v210_closeout_and_p2_tests, "10. Workflow E2E (v2.1.0: Phase 6 auto closeout, P2 pause/fix loop, closeout_only, secret/hook/push faults): PASS"),
+        (run_workflow_v211_p0_p1_fixes_tests, "11. Workflow E2E (v2.1.1: Stop Hook guard, P2 inheritance, Turn-2 watermark/large-patch routing, Committer metrics & 0-token template): PASS"),
+        (run_workflow_v212_prompt_and_metrics_tests, "12. Workflow E2E (v2.1.2: local gate summary, Reviewer prompt guard, by_model cache_hit_rate & FINAL_SUMMARY): PASS"),
+        (run_workflow_v213_fixes_and_savings_tests, "13. Workflow E2E (v2.1.3: frozen model attribution, p2_issues schema/prompt, Tier-L tighten, suggested_commit 0-token reuse, routed standards & Scout->Planner dedup): PASS"),
+        (run_workflow_perf_and_cost_opt_tests, "14. Workflow E2E (P0-1~P1-3: recheck lightweight prefix, Turn-2 dedup, 18k standards TOC, TTL=600/75KB, p2_reviewer routing & anchor discipline): PASS"),
+        (run_workflow_p0_p1_cache_governance_tests, "15. Workflow E2E (P0-1 transcript active context 140k/135k, P0-2 verify cmd guard, P1-1 standards priority & compact prefix, P1-2 45KB/6-files & Turn-2 reuse): PASS"),
+        (run_workflow_p2_delivery_opt_tests, "16. Workflow E2E (P2 delivery opt: suggested_commit merge/preserve, p2_single_turn_max_bytes combined review & R+1 transition, agy-fast guidance): PASS"),
+        (run_workflow_v215_p0_p1_optimizations_tests, "17. Workflow E2E (5 P0/P1 opts: unittest -k guard, 135k LocalGateFix & R1 self-heal/blacklist, Standards Reviewer speed, cross-axis merge, ±40L cold-fix excerpts, 30KB/18KB prod P2 routing & low-budget standards quota): PASS"),
+        (run_workflow_v216_routing_obs_p2_opt_tests, "18. Workflow E2E (4 P0/P1 opts: R1 prod-file dual routing, Tier S single-turn combined & R2 transition, B2/Phase 6 docs, obs calls/cold_start_in/eff_in & change_summary, lightweight P2 Work downgrade): PASS"),
+        (run_workflow_v217_prod_patch_tier_m_and_contract_tests, "19. Workflow E2E (P0 prod-patch dual routing & 120KB raw cap, P1 Tier M light-prod R1 single-turn combined & guards, B2 >150k discipline & save_plan_handoff AC contract hints): PASS"),
+        (run_workflow_v218_cache_routing_dedup_secret_tests, "20. Workflow E2E (turn_t0 tiered TTL, Tier M 45KB/120KB/15KB routing & inline read guard, cross-round P2 line-shift dedup, per-file secret test fixture downgrade): PASS"),
+        (run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests, "21. Workflow E2E (idle TTL 240/210/150, R2+ dual-session expired small-inc convergence, primary_implementer_model AI-Model preservation, run_session_ids obs isolation): PASS"),
+        (run_workflow_v220_planner_r1_preinject_and_standards_budget_tests, "22. Workflow E2E (Planner slimming, target_ranges R1 0-token pre-injection, non-coding doc folding & role-tiered standards budgets): PASS"),
+        (run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests, "23. Workflow E2E (#1 tiered/parallel local gate TTL protection, #3 target_ranges 14k/32k & omitted manifest, #2 new-file anti-double-read & prod function context, #4 Planner exploration/length & compact plan summary): PASS"),
+        (run_workflow_v222_cross_session_prefix_cache_tests, "24. Workflow E2E (#5 cross-session system prefix cache: model_last_active_at, P2 work downgrade guard, warm same-family p2_reviewer/Plan Critic/Committer reuse & cold_start_cache telemetry): PASS"),
+        (run_workflow_git_baseline_overlap_tests, "25. Workflow E2E (git_baseline initial_dirty_hashes, HEAD-drift overlap inclusion, legacy fallback & MCP finalize): PASS"),
+        (run_benchmark_integrity_tests, "26. Benchmark integrity (pricing & 9 cases contracts incl. D-01/D-02/D-03, fixture fast verify, preset patch checks, hidden tests & offline unit suite): PASS"),
+        (run_workflow_lean_mode_and_static_ast_tests, "27. Workflow E2E (lean profile: 0-Token preflight/inline plan, Static AST Gate bounce & audit_collect, gate-only-skip-review & high-risk breakers): PASS"),
+        (run_workflow_stage3_slim_agents_tests, "28. Workflow E2E (Stage 3 slim agents: explicit/profile_default/state_inherited routing, Workspace root + extra_constraints injection & 0-Token fallback_self): PASS"),
+        (run_workflow_balanced_high_leverage_opts_tests, "29. Workflow E2E (P0-1 0-Token review report & manifest, P0-2 approved_oop_files & 10-file/35KB dual threshold, P0-3 Tier M Helium planner + high-risk Neon escalation, P1-4 fast_unit time.sleep AST gate & test-only R2+ re-review): PASS"),
+        (run_workflow_tier_l_balanced_opts_tests, "30. Workflow E2E (Tier L balanced opts: 0-Token preflight skip Scouts, Plan Critic off+self-check, single-session-two-turn moderate review & slim no-upgrade prefix guard): PASS"),
+        (run_workflow_m02_schemes_1_4_5_tests, "31. Workflow E2E (Schemes 1+4+5: Tier M 8-file/30KB combined + warm R2 combined recheck, per-file snapshot real inc diff, two-pass COMPLETE target coalescing & compact_impl_handoff): PASS"),
+        (run_workflow_m02_schemes_2_3_tests, "32. Workflow E2E (Schemes 2+3: 0-Token callee contract & ABC penetration, test diff budget & anti-weakening breakers, <=1-round review guard, cross-layer self-check & Work R1 callee pre-injection): PASS"),
+        (run_workflow_p0_workspace_cwd_and_env_blocker_tests, "33. Workflow E2E (P0-1 workspace_root Cwd/explicit priority & cross-workspace guard; P0-2 env_blocker Surgeon audit, cross-round fingerprint memory, anti-gaming, regression catch & lean review guard): PASS"),
+        (run_workflow_batch_triage_dirty_filter_and_b2_oneshot_tests, "34. Workflow E2E (#1 worker batch/full-trace triage; #2A compact init_workflow; #2B dirty-file status/diff_stat filter; #2C B2 one-shot plan_content & zero-side-effect Fail-Fast): PASS"),
+        (run_workflow_p0_gate_sync_and_p1_maven_jdk_probe_tests, "35. Workflow E2E (P0 fast_verify_commands sync on updated_full adoption + anti-regression; P1 Maven parent POM JDK probe & literal JAVA_HOME prefix): PASS"),
+        (run_workflow_full_verify_timeout_decoupling_tests, "36. Workflow E2E (full_verify_timeout_seconds decoupling, legacy compatibility, resume inheritance, parallel/serial gates & dual-branch timeout hint): PASS"),
+        (run_workflow_explicit_model_routing_hardening_tests, "37. Workflow E2E (explicit model routing hardening: zero 'pro'/'flash'/'flash_lite' on fallback/overrides/CLI bridge & subagent frontmatter guard): PASS"),
+        (run_workflow_concurrent_session_isolation_tests, "38. Workflow E2E (concurrent session isolation: owned_files/hashes, sibling & external exclusion, P2/LocalGateFix inheritance, BLOCKED_CONCURRENT_CONFLICT & MCP finalize): PASS"),
+        (run_workflow_audit_12sessions_5opts_tests, "39. Workflow E2E (12-session audit 5 opts: SKILL path, local gate override, Surgeon sibling guard & transient retry, cleaned untracked & equivalent shared parity, slim Prefix Cache Guard bypass & auto_fix_p2_max_items): PASS"),
+        (run_workflow_audit_12sessions_2b_3b_l3_l4_l5_tests, "40. Workflow E2E (12-session audit 2B+3B+L3+L4+L5: localized P2 auto-fix & parallel reviewer reuse, Tier M same-session Plan-Then-Act & RO guard, batch/no-reread & gate failure ±30L excerpts, L4 Pre-Flight, TTL 600/540/480 & 200K wm & 75KB dual): PASS"),
+    ]
+    total = len(checks)
+    parser = argparse.ArgumentParser(description="Validate agy-pdd plugin structure and run E2E regression suite.")
+    parser.add_argument(
+        "--range",
+        dest="check_range",
+        type=lambda s: _parse_range_arg(s, total),
+        default=None,
+        help=f"Run inclusive 1-based check range START-END (1 <= START <= END <= {total}).",
+    )
+    args = parser.parse_args(argv)
+    start, end = args.check_range if args.check_range is not None else (1, total)
 
-    run_workflow_bare_auto_skip_plan_tests()
-    print("6. Workflow E2E (Bare Args={} auto-skip unfinished plan & reject reusing APPROVED): PASS")
-
-    run_workflow_measured_watermark_tests()
-    print("7. Workflow E2E (tokens_used() real watermark -> Checkpoint Clean Reboot >=100k & warm reuse <100k): PASS")
-
-    run_workflow_p1_p2_regression_tests()
-    print("8. Workflow E2E (P1/P2: prod-first diff inlining, long-PRD Tier M, env probe, gate dedup, sessions/metrics): PASS")
-
-    run_workflow_v203_resilience_tests()
-    print("9. Workflow E2E (v2.0.3: true self model routing, gate timeout self-heal, anti-deadlock & skip_impl resume): PASS")
-
-    run_workflow_v210_closeout_and_p2_tests()
-    print("10. Workflow E2E (v2.1.0: Phase 6 auto closeout, P2 pause/fix loop, closeout_only, secret/hook/push faults): PASS")
-
-    run_workflow_v211_p0_p1_fixes_tests()
-    print("11. Workflow E2E (v2.1.1: Stop Hook guard, P2 inheritance, Turn-2 watermark/large-patch routing, Committer metrics & 0-token template): PASS")
-
-    run_workflow_v212_prompt_and_metrics_tests()
-    print("12. Workflow E2E (v2.1.2: local gate summary, Reviewer prompt guard, by_model cache_hit_rate & FINAL_SUMMARY): PASS")
-
-    run_workflow_v213_fixes_and_savings_tests()
-    print("13. Workflow E2E (v2.1.3: frozen model attribution, p2_issues schema/prompt, Tier-L tighten, suggested_commit 0-token reuse, routed standards & Scout->Planner dedup): PASS")
-
-    run_workflow_perf_and_cost_opt_tests()
-    print("14. Workflow E2E (P0-1~P1-3: recheck lightweight prefix, Turn-2 dedup, 18k standards TOC, TTL=270/45KB, p2_reviewer routing & anchor discipline): PASS")
-
-    run_workflow_p0_p1_cache_governance_tests()
-    print("15. Workflow E2E (P0-1 transcript active context 140k/135k, P0-2 verify cmd guard, P1-1 standards priority & compact prefix, P1-2 45KB/6-files & Turn-2 reuse): PASS")
-
-    run_workflow_p2_delivery_opt_tests()
-    print("16. Workflow E2E (P2 delivery opt: suggested_commit merge/preserve, p2_single_turn_max_bytes combined review & R+1 transition, agy-fast guidance): PASS")
-
-    run_workflow_v215_p0_p1_optimizations_tests()
-    print("17. Workflow E2E (5 P0/P1 opts: unittest -k guard, 135k LocalGateFix & R1 self-heal/blacklist, Standards Reviewer speed, cross-axis merge, ±40L cold-fix excerpts, 30KB/18KB prod P2 routing & low-budget standards quota): PASS")
-
-    run_workflow_v216_routing_obs_p2_opt_tests()
-    print("18. Workflow E2E (4 P0/P1 opts: R1 prod-file dual routing, Tier S single-turn combined & R2 transition, B2/Phase 6 docs, obs calls/cold_start_in/eff_in & change_summary, lightweight P2 Work downgrade): PASS")
-
-    run_workflow_v217_prod_patch_tier_m_and_contract_tests()
-    print("19. Workflow E2E (P0 prod-patch dual routing & 120KB raw cap, P1 Tier M light-prod R1 single-turn combined & guards, B2 >150k discipline & save_plan_handoff AC contract hints): PASS")
-
-    run_workflow_v218_cache_routing_dedup_secret_tests()
-    print("20. Workflow E2E (turn_t0 tiered TTL, Tier M 45KB/120KB/15KB routing & inline read guard, cross-round P2 line-shift dedup, per-file secret test fixture downgrade): PASS")
-
-    run_workflow_v219_idle_ttl_r2_converge_and_bugs_tests()
-    print("21. Workflow E2E (idle TTL 240/210/150, R2+ dual-session expired small-inc convergence, primary_implementer_model AI-Model preservation, run_session_ids obs isolation): PASS")
-
-    run_workflow_v220_planner_r1_preinject_and_standards_budget_tests()
-    print("22. Workflow E2E (Planner slimming, target_ranges R1 0-token pre-injection, non-coding doc folding & role-tiered standards budgets): PASS")
-
-    run_workflow_v221_parallel_gate_excerpts_func_ctx_and_planner_tests()
-    print("23. Workflow E2E (#1 tiered/parallel local gate TTL protection, #3 target_ranges 14k/32k & omitted manifest, #2 new-file anti-double-read & prod function context, #4 Planner exploration/length & compact plan summary): PASS")
-
-    run_workflow_v222_cross_session_prefix_cache_tests()
-    print("24. Workflow E2E (#5 cross-session system prefix cache: model_last_active_at, P2 work downgrade guard, warm same-family p2_reviewer/Plan Critic/Committer reuse & cold_start_cache telemetry): PASS")
-
-    run_workflow_git_baseline_overlap_tests()
-    print("25. Workflow E2E (git_baseline initial_dirty_hashes, HEAD-drift overlap inclusion, legacy fallback & MCP finalize): PASS")
-
-    run_benchmark_integrity_tests()
-    print("26. Benchmark integrity (pricing & 9 cases contracts incl. D-01/D-02/D-03, fixture fast verify, preset patch checks, hidden tests & offline unit suite): PASS")
-
-    run_workflow_lean_mode_and_static_ast_tests()
-    print("27. Workflow E2E (lean profile: 0-Token preflight/inline plan, Static AST Gate bounce & audit_collect, gate-only-skip-review & high-risk breakers): PASS")
-
-    run_workflow_stage3_slim_agents_tests()
-    print("28. Workflow E2E (Stage 3 slim agents: explicit/profile_default/state_inherited routing, Workspace root + extra_constraints injection & 0-Token fallback_self): PASS")
-
-    run_workflow_balanced_high_leverage_opts_tests()
-    print("29. Workflow E2E (P0-1 0-Token review report & manifest, P0-2 approved_oop_files & 10-file/35KB dual threshold, P0-3 Tier M Helium planner + high-risk Neon escalation, P1-4 fast_unit time.sleep AST gate & test-only R2+ re-review): PASS")
-
-    run_workflow_tier_l_balanced_opts_tests()
-    print("30. Workflow E2E (Tier L balanced opts: 0-Token preflight skip Scouts, Plan Critic off+self-check, single-session-two-turn moderate review & slim no-upgrade prefix guard): PASS")
-
-    run_workflow_m02_schemes_1_4_5_tests()
-    print("31. Workflow E2E (Schemes 1+4+5: Tier M 8-file/30KB combined + warm R2 combined recheck, per-file snapshot real inc diff, two-pass COMPLETE target coalescing & compact_impl_handoff): PASS")
-
-    run_workflow_m02_schemes_2_3_tests()
-    print("32. Workflow E2E (Schemes 2+3: 0-Token callee contract & ABC penetration, test diff budget & anti-weakening breakers, <=1-round review guard, cross-layer self-check & Work R1 callee pre-injection): PASS")
-
-    run_workflow_p0_workspace_cwd_and_env_blocker_tests()
-    print("33. Workflow E2E (P0-1 workspace_root Cwd/explicit priority & cross-workspace guard; P0-2 env_blocker Surgeon audit, cross-round fingerprint memory, anti-gaming, regression catch & lean review guard): PASS")
-
-    run_workflow_batch_triage_dirty_filter_and_b2_oneshot_tests()
-    print("34. Workflow E2E (#1 worker batch/full-trace triage; #2A compact init_workflow; #2B dirty-file status/diff_stat filter; #2C B2 one-shot plan_content & zero-side-effect Fail-Fast): PASS")
-
-    run_workflow_p0_gate_sync_and_p1_maven_jdk_probe_tests()
-    print("35. Workflow E2E (P0 fast_verify_commands sync on updated_full adoption + anti-regression; P1 Maven parent POM JDK probe & literal JAVA_HOME prefix): PASS")
-
-    run_workflow_full_verify_timeout_decoupling_tests()
-    print("36. Workflow E2E (full_verify_timeout_seconds decoupling, legacy compatibility, resume inheritance, parallel/serial gates & dual-branch timeout hint): PASS")
-
-    run_workflow_explicit_model_routing_hardening_tests()
-    print("37. Workflow E2E (explicit model routing hardening: zero 'pro'/'flash'/'flash_lite' on fallback/overrides/CLI bridge & subagent frontmatter guard): PASS")
-
-    run_workflow_concurrent_session_isolation_tests()
-    print("38. Workflow E2E (concurrent session isolation: owned_files/hashes, sibling & external exclusion, P2/LocalGateFix inheritance, BLOCKED_CONCURRENT_CONFLICT & MCP finalize): PASS")
-
-    run_workflow_audit_12sessions_5opts_tests()
-    print("39. Workflow E2E (12-session audit 5 opts: SKILL path, local gate override, Surgeon sibling guard & transient retry, cleaned untracked & equivalent shared parity, slim Prefix Cache Guard bypass & auto_fix_p2_max_items): PASS")
+    for idx in range(start, end + 1):
+        fn, label = checks[idx - 1]
+        fn()
+        print(label, flush=True)
 
 
 if __name__ == "__main__":

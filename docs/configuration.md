@@ -54,15 +54,17 @@
 | | `prod_func_context_max_chars` | `16000` | Phase 4 0-Token 生产变更函数完整体预注入预算（`<= 0` 关闭） |
 | | `callee_contract_max_chars` | `8000` | Phase 4 0-Token 同仓被调依赖契约预注入预算（AST 解析含 ABC 子类穿透，严格去重，`<= 0` 关闭） |
 | | `test_diff_inline_max_bytes` | `6000` | Phase 3.5 全量门禁通过时超大单测 Diff 摘要阈值（含 `skip`/`time.sleep`/删断言反弱化熔断回退原文，`<= 0` 关闭） |
-| | `cache_ttl_seconds` | `270` | 持久会话 TTL 上限秒数（`0` 强制立即过期） |
-| | `cache_ttl_tiered` | `True` | 默认开启以空闲间隔 `idle = now_ts - last_active_ts` 为主判据（日志附基于 `turn_t0` 的 `prefix_age`），按活跃上下文水位分段收紧有效 TTL（`<80k: 240s` / `80k–120k: 210s` / `>=120k: 150s`，受 `cache_ttl_seconds=270` 约束） |
+| | `cache_ttl_seconds` | `600` | 持久会话 TTL 上限秒数（`0` 强制立即过期） |
+| | `cache_ttl_tiered` | `True` | 默认开启以空闲间隔 `idle = now_ts - last_active_ts` 为主判据（日志附基于 `turn_t0` 的 `prefix_age`），按活跃上下文水位分段收紧有效 TTL（`<100k: 600s` / `100k–150k: 540s` / `>=150k: 480s`，受 `cache_ttl_seconds=600` 约束） |
 | | `cross_session_prefix_cache_ttl_seconds` | `180` | 跨会话同族系统前缀缓存保活/复用窗口秒数（不跨族、不降质、不覆盖显式指定；`<= 0` 关闭） |
 | | `context_watermark_tokens` | `140000` | 持久会话常规活跃上下文水位阈值（优先读取本地 `transcript.jsonl`） |
 | | `local_gate_fix_watermark_tokens` | `135000` | Phase 3.5 `LocalGateFix` 水位阈值（避开 `>150k` 缓存驱逐悬崖，不被 `140k` 覆盖） |
+| | `localized_fix_watermark_tokens` | `200000` | 局部小批量修复（`Fix R2+` / `AutoP2Fix` 且 `<=4` 条局部项）动态水位覆写，避免 150K–185K 热 Worker 被误驱逐冷启 |
 | | `same_round_turn2_watermark_tokens` | `180000` | 单会话同轮 Turn 2 水位豁免阈值（跨轮仍按 `140000` 约束） |
+| | `same_session_plan_mode` | `"same_model"` | Tier M `balanced` 同模型两阶段 Plan-Then-Act（`"same_model"` / `"off"`，非法值抛 `ValueError`；含 0-Token 只读 Fail-Closed 门禁） |
 | | `single_session_review_max_tokens` | `35000` | 单会话双轴评审载荷估算 token 上限（超限自动拆双独立并行会话） |
 | | `force_dual_session_review` | `False` | 强制启用双独立会话并行评审（默认按补丁规模与文件数动态路由） |
-| | `dual_session_patch_bytes` | `45000` | **生产代码补丁** `prod_patch_bytes` 超阈值时自动分流双会话并行评审（排除测试与纯文档） |
+| | `dual_session_patch_bytes` | `75000` | **生产代码补丁** `prod_patch_bytes` 超阈值时自动分流双会话并行评审（排除测试与纯文档） |
 | | `dual_session_raw_patch_bytes` | `120000` | 总原始补丁 `patch_bytes`（含测试与文档）的高水位兜底分流阈值（需同时满足 `prod_patch_bytes >= dual_session_raw_min_prod_patch_bytes`；`<= 0` 关闭） |
 | | `dual_session_raw_min_prod_patch_bytes` | `15000` | 触发总补丁兜底分流所需的最小生产补丁字节数（设为 `0` 退化为无条件兜底） |
 | | `dual_session_min_files` | `10` | 非 `p2_fix_mode` 首轮**生产文件**数达阈值且生产补丁 `>= dual_session_min_files_prod_patch_bytes` 时自动分流双会话（排除测试与纯文档） |
@@ -80,7 +82,8 @@
 | | `work_callee_max_total_chars` | `10000` | Work R1 独立预算预注入只读依赖契约（合并 Planner `callee_ranges` 与 AST 同仓导入兜底，`<= 0` 关闭） |
 | | `p2_light_work_max_items` | `2` | 轻量 `p2_fix_mode` 续跑（选修 `<= 2` 项、非 `quality`、无显式覆盖）自动降档 `Helium Medium` 锁模（`<= 0` 关闭全部 P2 降档；`use_slim_agents=True` 时解除 Prefix Cache Guard 拦截直接降档） |
 | | `p2_light_work_localized_max_items` | `4` | `3–4` 项单点微调 P2（精确行号、`<=30` 行跨度、生产文件 `<=3`、无重构/并发高危词）自动降档 `Helium Medium` 上限 |
-| | `auto_fix_p2_max_items` | `0` | 可选热缓存直通 P2 闭环阈值（整数，默认 `0` 关闭，非法/负值安全钳位为 `0`；`> 0` 且常规评审达成 `APPROVED && P0=0 && P1=0 && 0 < P2 <= N` 时在当前运行内执行 1 轮热缓存 P2 修复与增量复审，通过后直接进入 Phase 6 收尾；超阈值仍暂停 `AWAITING_P2_DECISION`） |
+| | `auto_fix_p2_max_items` | `4`（`balanced`），其余 `0` | 热缓存直通 P2 闭环阈值（`balanced` 未显式传参时默认 `4` 且 `auto_fix_p2_localized_only=True`；其余档默认 `0`；显式传参非法/负值安全钳位为 `0`，且 `localized_only` 默认 `False`；并行双评后支持热复用 `standards_reviewer`） |
+| | `auto_fix_p2_localized_only` | `True`（`balanced` 默认），其余 `False` | 当为 `True` 时仅对局部单点 P2 批（`_is_localized_p2_batch` 为真：精确行号、跨度 `<=30` 行、文件 `<=4`、生产文件 `<=3` 且无重构/并发关键词）执行自动热修，否则回退暂停 `AWAITING_P2_DECISION` |
 | | `standards_max_chars` / `work_standards_max_chars` / `recheck_standards_max_chars` | `18000` / `8000` / `4000` | 按角色分级的仓库规范摘要字符预算（Planner/Standards `18k`、Work R1 `8k`、Spec/复审/`p2_fix_mode` `4k`；低优文档恒为单行索引） |
 | | `requirement_passthrough_max_chars` | `6000` | 向 Plan Critic、Work Agent 与双轴评审前缀静态透传原始用户需求的字符预算（超长时自动保留后文显式签名/常量/契约行，防 Planner 缩写导致签名衰减，`<= 0` 关闭） |
 | **P2 与收尾** | `p2_fix_all` / `p2_fix_items` | `False` / `[]` | P2 顺手修复续跑闭环（支持 1-based 序号、`P2-N` 与文本匹配） |

@@ -38,7 +38,7 @@ description: >-
   2. **仓库存在活跃未完结任务**：调用 `get_workflow_state(include_docs=False)`（或读 `.handoff/.active-workflow.json`）；若存在 `status != "APPROVED"` 且已有 `01-plan-handoff.md` 的任务，直接以 `Args = {}`（或显式传 `task_id` 与 `skip_plan=True`）启动通道 A。
   3. **两者均无**：向用户询问具体开发需求，进入起点 A。
 - **起点 A（带新需求文本，无既有计划）**：
-  - **避免双倍调研与冗余预读**：若需求来自外部文档/链接（如 Confluence/Figma），主会话**仅提取原始需求文本**，不要大范围读源码；Phase 0 自动完成 `state.json` 初始化、`git_baseline` 与并发脏仓重叠保护、规范安全展开与构建环境探测，主会话**勿自读工作流脚本，勿提前大范围通读 `agent-rules/`**。明确为标准改动时可直接指定 `tier="M"`。
+  - **避免双倍调研与主控 Pre-Flight 禁预读纪律（L4）**：若需求来自外部文档/链接（如 Confluence/Figma），主会话**仅提取原始需求文本**，不要大范围读源码；当用户指定 WBS/需求文档路径启动新任务时，主会话**仅按有界行范围读取该任务条目本身**，**严禁**在主会话预读关联 `spec-*.md` 全文或原参考业务源码（如 Java/Go 源文件），直接将相关文档绝对路径与条目摘要传入 `requirement`，把代码探索完全留给低底噪子 Agent。Phase 0 自动完成 `state.json` 初始化、`git_baseline` 与并发脏仓重叠保护、规范安全展开与构建环境探测，主会话**勿自读工作流脚本，勿提前大范围通读 `agent-rules/`**。明确为标准改动时可直接指定 `tier="M"`。
   - **B2 复用硬判定清单（同时满足以下 3 条时必须优先走情况 B2，跳过冷启 Planner）**：
     1. 主会话已读核心目标文件并定位根因与方案；
     2. 预计改动文件 `≤ 10` 个；
@@ -64,7 +64,7 @@ description: >-
 - **跳过 P2 一键极省收尾**（要求状态已 `APPROVED`）：`{"task_id": "<task-id>", "closeout_only": True}`
 
 核心开关与 **`use_slim_agents` 显式判定清单**：
-- **常用顶层参数**：`workspace_root`（可选跨仓路径，优先于 `Cwd` 与 `WORKSPACES[0]`）；`tier` / `profile` / `blocking_policy`（`"P0+P1"` 默认或 `"P0"`）/ `max_rounds`（`lean` 档建议省略以保留默认 `2`）；`auto_fix_p2_max_items`（默认 `0` 关闭；`> 0` 时若常规评审 `P0=0 && P1=0 && 0 < P2 <= N` 自动在当前运行内执行 1 轮热缓存 P2 修复与增量复审后收尾）；`auto_commit` / `auto_push` / `auto_cleanup`（默认 `True`）；`commit_mode`（`"auto"` / `"llm"` / `"template"`）。
+- **常用顶层参数**：`workspace_root`（可选跨仓路径，优先于 `Cwd` 与 `WORKSPACES[0]`）；`tier` / `profile` / `blocking_policy`（`"P0+P1"` 默认或 `"P0"`）/ `max_rounds`（`lean` 档建议省略以保留默认 `2`）；`auto_fix_p2_max_items`（`balanced` 默认 `4` 且 `auto_fix_p2_localized_only=True`，仅对局部小批量 P2 自动执行 1 轮热缓存修复与增量复审后直通收尾，非局部/含高危词或超阈值暂停；`quality`/`economy`/`lean` 默认 `0` 关闭；显式传 `0` 强制关闭）；`same_session_plan_mode`（默认 `"same_model"`，Tier M `balanced` 未触发高危升级且无 Scout/Critic 时复用同会话执行 Plan-Then-Act，经 0-Token 只读门禁 Fail-Closed 校验；传 `"off"` 强制独立 Planner 会话）；`auto_commit` / `auto_push` / `auto_cleanup`（默认 `True`）；`commit_mode`（`"auto"` / `"llm"` / `"template"`）。
 - **`use_slim_agents` 主 Agent 零调研判定清单（最高优先级；新任务启动 `run_workflow` 必须显式传布尔值 `True`/`False`，勿省略或依赖 `"auto"`）**：
   - **传 `True`（纯本地代码闭环，含 `balanced` 下大多数纯代码任务）**：需求只在当前仓库读/写代码与跑命令测试；若涉及外部文档（Confluence/Figma/日志等），已由主会话先提取完摘要写入 `requirement` 或 `plan_content`。
   - **传 `False`（需完整工具/规则生态）**：子 Agent 执行途中仍需主动调用 MCP（如 Doris/Apollo/GitLab/知识图谱）、联网检索（`search_web`）、浏览器或外部 Skill，或强依赖未写入仓库 `AGENTS.md` 的个人全局规则。
@@ -79,9 +79,9 @@ description: >-
 ## Phase 6 自动收尾规则与最终汇报纪律
 
 - **常规评审 `P0=0 && P1=0 && P2=0`**：自动触发 Phase 6（优先 0-Token 复用 `suggested_commit`，缺失按档位回退 `0-token-template` 或 1-shot `Helium Low` → 密钥守卫 & `git_baseline` 隔离提交 → 自动 `git push [-u]` → 仅 commit 成功后清理 `.handoff/<task-id>/`）。
-- **常规评审 `P0=0 && P1=0 && P2>0`**：默认（`auto_fix_p2_max_items=0`）**暂停收尾**，保留 `.handoff/<task-id>/` 与 `.active-workflow.json`（状态 `AWAITING_P2_DECISION`），向用户展示编号 P2 清单（`P2-1`、`P2-2`...）并提供三选一：① 修复全部（`p2_fix_all=True`）、② 修复指定（`p2_fix_items=[...]`）、③ 跳过直接收尾（`closeout_only=True`）。（若显式设置 `auto_fix_p2_max_items > 0` 且 `P2 <= auto_fix_p2_max_items`，则在当前运行内自动执行 1 轮热缓存 P2 修复与增量复审，通过后直通 Phase 6 收尾；超阈值仍暂停。）
-- **最终汇总汇报（严禁重复执行冗余 shell 校验）**：
-  - 当 `Local Gate PASS` 且 `closeout_status` 为 `AWAITING_P2_DECISION` 或 `COMPLETED` 时，主会话应直接基于 `FINAL_SUMMARY` / `CLOSEOUT_RESULT` / 评审报告汇总汇报，**禁止再重复执行 `git status` / `git diff` / `git log` 或重跑已通过测试命令**（仅在以下情形例外：① `PUSH_FAILED` / `COMMIT_FAILED` / `BLOCKED_SECRET_FILE` / `BLOCKED_CONCURRENT_CONFLICT`；② 本次启动时工作区非干净 / 存在 `initial_dirty_files`，须先执行轻量 `git status --short` 核对重叠与遗留改动；③ 用户明确要求演示）。
+- **常规评审 `P0=0 && P1=0 && P2>0`**：`balanced` 档默认启用 `auto_fix_p2_max_items=4` + `auto_fix_p2_localized_only=True`——若全部 P2 均属局部单点修改（精确行号、跨度 `<=30` 行、文件 `<=4`、生产文件 `<=3` 且无重构/并发高危关键词），则在当前运行内自动执行 1 轮热缓存 P2 修复与增量复审（并行双评后支持热复用 `standards_reviewer`），通过后直通 Phase 6 收尾；非局部 P2、超阈值、`quality`/`economy`/`lean` 档默认或显式传 `auto_fix_p2_max_items=0` 时**暂停收尾**，保留 `.handoff/<task-id>/` 与 `.active-workflow.json`（状态 `AWAITING_P2_DECISION`），向用户展示编号 P2 清单（`P2-1`、`P2-2`...）并提供三选一：① 修复全部（`p2_fix_all=True`）、② 修复指定（`p2_fix_items=[...]`）、③ 跳过直接收尾（`closeout_only=True`）。
+- **最终汇总汇报（严禁重复执行冗余 shell 校验或串行单命令巡检）**：
+  - 当 `Local Gate PASS` 且 `closeout_status` 为 `AWAITING_P2_DECISION` 或 `COMPLETED` 时，主会话应直接基于 `FINAL_SUMMARY` / `CLOSEOUT_RESULT` / 评审报告汇总汇报，**禁止再重复执行 `git status` / `git diff` / `git log` 或重跑已通过测试命令，亦禁止无故串行发出多条单命令巡检**（仅在以下情形例外：① `PUSH_FAILED` / `COMMIT_FAILED` / `BLOCKED_SECRET_FILE` / `BLOCKED_CONCURRENT_CONFLICT`；② 本次启动时工作区非干净 / 存在 `initial_dirty_files`，须先执行轻量 `git status --short` 核对重叠与遗留改动；③ 用户明确要求演示）。
   - 汇报必含：
     - 任务 ID、Tier/Profile、分支与变更文件概览（`branch` / `changed_files`）、评审模式、最终状态（`APPROVED` / `ESCALATED`）、总轮次与重启次数；
     - 双轴最终结论（Standards 轴 / Spec 轴 P0 与 P1 数量）；

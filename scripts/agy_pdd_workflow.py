@@ -6649,6 +6649,73 @@ def _render_source_excerpts(
     return "\n\n".join(blocks)
 
 
+def _extract_failure_source_excerpts(
+    ws: Path,
+    failure_text: str,
+    context_lines: int = 30,
+    max_file_chars: int = 4000,
+    max_total_chars: int = 8000,
+) -> str:
+    """0-Token extraction of ±context_lines source snippets for file:line refs in gate failures."""
+    text = str(failure_text or "")
+    if not text.strip():
+        return ""
+    ws_root = ws.resolve()
+    intervals_by_file: dict[str, list[tuple[int, int]]] = {}
+
+    def _add_candidate(raw_path: str, start_l: int, end_l: int | None = None) -> None:
+        cleaned = str(raw_path or "").strip().strip("`'\"()").replace("\\", "/")
+        if not cleaned or "://" in cleaned:
+            return
+        try:
+            s = int(start_l)
+            e = int(end_l) if end_l is not None else s
+        except (TypeError, ValueError):
+            return
+        if s <= 0 and e <= 0:
+            return
+        s, e = max(1, min(s, e)), max(1, max(s, e))
+        if cleaned.startswith("/") or re.match(r"^[A-Za-z]:/", cleaned):
+            try:
+                rel_path = Path(cleaned).resolve().relative_to(ws_root).as_posix()
+            except (ValueError, OSError):
+                return
+        else:
+            rel_path = _normalize_issue_path(cleaned)
+            if not rel_path or ".." in Path(rel_path).parts:
+                return
+            cand = ws_root / rel_path
+            if not cand.is_file():
+                return
+            try:
+                rel_path = cand.resolve().relative_to(ws_root).as_posix()
+            except (ValueError, OSError):
+                return
+        if not rel_path or _is_secret_file_path(rel_path):
+            return
+        if not (ws_root / rel_path).is_file():
+            return
+        intervals_by_file.setdefault(rel_path, []).append((s, e))
+
+    for m_py in re.finditer(r'File\s+"([^"]+)",\s+line\s+(\d+)', text):
+        _add_candidate(m_py.group(1), int(m_py.group(2)))
+    for m_abs in re.finditer(r"((?:/[A-Za-z0-9_.\-]+)+\.[A-Za-z0-9]+):(\d+)(?:(?:-|\.\.|–)(\d+))?", text):
+        _add_candidate(m_abs.group(1), int(m_abs.group(2)), int(m_abs.group(3)) if m_abs.group(3) else None)
+    for m_loc in _ISSUE_LOC_RE.finditer(text):
+        _add_candidate(m_loc.group(1), int(m_loc.group(2)), int(m_loc.group(3)) if m_loc.group(3) else None)
+
+    if not intervals_by_file:
+        return ""
+    return _render_source_excerpts(
+        ws_root,
+        intervals_by_file,
+        context_lines=context_lines,
+        max_file_chars=max_file_chars,
+        max_total_chars=max_total_chars,
+        truncate_label="failure-source",
+    )
+
+
 def _extract_issue_source_excerpts(
     ws: Path,
     issues: list[str],
@@ -7249,9 +7316,9 @@ class ManagedSession:
             return base_ttl
         ctx = self.est_tokens if ctx_tokens is None else int(ctx_tokens)
         tiers = self.ttl_context_tiers or (
-            (80_000, 240),
-            (120_000, 210),
-            (None, 150),
+            (100_000, 600),
+            (150_000, 540),
+            (None, 480),
         )
         cap = base_ttl
         for upper, tier_ttl in tiers:
@@ -7492,18 +7559,28 @@ if local_gate_mode not in ("auto", "serial"):
     raise ValueError(f"Invalid local_gate_mode={local_gate_mode!r}; expected 'auto' or 'serial'.")
 local_gate_parallel_grace_seconds = max(0.0, float(args.get("local_gate_parallel_grace_seconds", 10.0)))
 raw_sibling_gate_retry_delay_arg = args.get("sibling_gate_retry_delay_seconds")
-auto_fix_p2_max_items = _parse_non_negative_int(args.get("auto_fix_p2_max_items", 0), 0)
-requested_tier = str(args.get("tier") or "auto").strip()
 profile = str(args.get("profile") or "balanced").strip().lower()
+raw_auto_fix_p2_max_arg = args.get("auto_fix_p2_max_items")
+raw_auto_fix_p2_loc_arg = args.get("auto_fix_p2_localized_only")
+raw_same_session_plan_mode = args.get("same_session_plan_mode")
+same_session_plan_mode = (
+    "same_model" if raw_same_session_plan_mode is None else str(raw_same_session_plan_mode).strip().lower()
+)
+if same_session_plan_mode not in ("same_model", "off"):
+    raise ValueError(
+        f"Invalid same_session_plan_mode={same_session_plan_mode!r}; expected 'same_model' or 'off'."
+    )
+requested_tier = str(args.get("tier") or "auto").strip()
 blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
-cache_ttl_seconds = int(args.get("cache_ttl_seconds", 270))
+cache_ttl_seconds = int(args.get("cache_ttl_seconds", 600))
 cache_ttl_tiered = bool(args.get("cache_ttl_tiered", True))
 cross_session_prefix_cache_ttl_seconds = max(0, int(args.get("cross_session_prefix_cache_ttl_seconds", 180)))
 context_watermark_tokens = int(args.get("context_watermark_tokens", 140_000))
 local_gate_fix_watermark_tokens = int(args.get("local_gate_fix_watermark_tokens", 135_000))
+localized_fix_watermark_tokens = int(args.get("localized_fix_watermark_tokens", 200_000))
 same_round_turn2_watermark_tokens = int(args.get("same_round_turn2_watermark_tokens", 180_000))
 single_session_review_max_tokens = int(args.get("single_session_review_max_tokens", 35_000))
-dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 45_000))
+dual_session_patch_bytes = int(args.get("dual_session_patch_bytes", 75_000))
 dual_session_raw_patch_bytes = int(args.get("dual_session_raw_patch_bytes", 120_000))
 dual_session_raw_min_prod_patch_bytes = int(args.get("dual_session_raw_min_prod_patch_bytes", 15_000))
 dual_session_min_files = int(args.get("dual_session_min_files", 10))
@@ -7640,7 +7717,7 @@ if state_path.exists():
         requirement = str(state.get("requirement") or state.get("title") or task_id)
     tier = _infer_tier(requirement, requested_tier if requested_tier.lower() != "auto" else str(state.get("tier") or "auto"))
     if args.get("profile") is None and state.get("profile"):
-        profile = str(state["profile"])
+        profile = str(state["profile"]).strip().lower()
     if args.get("blocking_policy") is None and state.get("blocking_policy"):
         blocking_policy = str(state["blocking_policy"]).upper()
     git_baseline = state.get("git_baseline")
@@ -7700,6 +7777,16 @@ else:
 
 models = _resolve_tier_models(tier, profile, args)
 is_lean_profile = (profile == "lean")
+if raw_auto_fix_p2_max_arg is None:
+    if profile == "balanced":
+        auto_fix_p2_max_items = 4
+        auto_fix_p2_localized_only = True if raw_auto_fix_p2_loc_arg is None else bool(raw_auto_fix_p2_loc_arg)
+    else:
+        auto_fix_p2_max_items = 0
+        auto_fix_p2_localized_only = False if raw_auto_fix_p2_loc_arg is None else bool(raw_auto_fix_p2_loc_arg)
+else:
+    auto_fix_p2_max_items = _parse_non_negative_int(raw_auto_fix_p2_max_arg, 0)
+    auto_fix_p2_localized_only = False if raw_auto_fix_p2_loc_arg is None else bool(raw_auto_fix_p2_loc_arg)
 if is_lean_profile and (not explicit_max_rounds):
     max_rounds = 2
 explicit_enable_scouts = "enable_scouts" in args and args.get("enable_scouts") is not None
@@ -7915,6 +8002,7 @@ state["context_policy"] = {
     "cross_session_prefix_cache_ttl_seconds": cross_session_prefix_cache_ttl_seconds,
     "context_watermark_tokens": context_watermark_tokens,
     "local_gate_fix_watermark_tokens": local_gate_fix_watermark_tokens,
+    "localized_fix_watermark_tokens": localized_fix_watermark_tokens,
     "same_round_turn2_watermark_tokens": same_round_turn2_watermark_tokens,
     "single_session_review_max_tokens": single_session_review_max_tokens,
     "dual_session_patch_bytes": dual_session_patch_bytes,
@@ -7930,6 +8018,8 @@ state["context_policy"] = {
     "p2_light_work_max_items": p2_light_work_max_items,
     "p2_light_work_localized_max_items": p2_light_work_localized_max_items,
     "auto_fix_p2_max_items": auto_fix_p2_max_items,
+    "auto_fix_p2_localized_only": auto_fix_p2_localized_only,
+    "same_session_plan_mode": same_session_plan_mode,
     "sibling_gate_retry_delay_seconds": sibling_gate_retry_delay_seconds,
     "p2_single_turn_max_bytes": p2_single_turn_max_bytes,
     "p2_single_turn_prod_max_bytes": p2_single_turn_prod_max_bytes,
@@ -8752,6 +8842,10 @@ try:
             if not (discovered_fast_cmds or discovered_full_cmds):
                 discovered_fast_cmds, discovered_full_cmds = _discover_verify_commands(workspace_root, standards_excerpt)
 
+    work_session = None
+    same_session_plan_used = False
+    same_session_plan_usage: dict[str, int] | None = None
+    same_session_plan_duration = 0.0
     if closeout_only:
         phase("1-5. Skip Planning, Impl & Review (closeout_only=True)")
         plan_markdown = ""
@@ -9033,20 +9127,89 @@ try:
 5. 若为 L 级且存在文件集合严格不重叠的独立子模块，可在 `parallel_groups` 中声明并行分组，否则留空数组。{tier_l_self_check_note}"""
 
         t_plan = time.monotonic()
-        one_shot_counters["calls"] += 1
-        plan_handle, plan_res = await _await_oneshot_agent(
-            plan_prompt,
-            schema=PLAN_SCHEMA,
-            role=f"Planner ({planner_exec_model})",
-            model=planner_exec_model,
-            role_kind="reviewer",
+        use_same_session_plan = (
+            same_session_plan_mode == "same_model"
+            and tier == "M"
+            and profile == "balanced"
+            and (not enable_scouts)
+            and (not enable_plan_critique)
+            and planner_exec_model == models["implementer"]
         )
-        _record_model_activity(model_last_active_at, planner_exec_model)
-        _record_session_id(state["sessions"], "planner_session_id", plan_handle, multi=False)
-        _record_run_session_id(getattr(plan_handle, "conversation_id", None))
-        phase_metrics["planner"] = _format_usage_metrics(
-            _read_agent_tokens(plan_handle), time.monotonic() - t_plan, model=planner_exec_model
-        )
+        if use_same_session_plan:
+            work_session = ManagedSession(
+                role_base=f"Work Agent ({models['implementer']})",
+                type_name=_resolve_agent_type("worker"),
+                model=models["implementer"],
+                ttl_seconds=cache_ttl_seconds,
+                watermark_tokens=context_watermark_tokens,
+                display_model=models["implementer"],
+                ttl_tiered=cache_ttl_tiered,
+                on_turn_complete=_on_model_turn_complete,
+                resolve_type_name=lambda: _resolve_agent_type("worker"),
+                on_agent_fallback=_trigger_slim_agent_fallback,
+            )
+            ro_plan_prompt = (
+                plan_prompt
+                + "\n\n> **同会话只读规划门禁（0-Token Fail-Closed）**：本轮（Turn 1 · `Plan R0`）**严格只读探索**，"
+                "严禁调用 `edit_file` / `write_file` 或经 shell 修改、创建、删除任何文件（工作区变更将立即中止）。"
+            )
+            pre_plan_hashes = _snapshot_workspace_dirty_hashes(workspace_root)
+            pre_plan_siblings = _collect_sibling_task_claims(workspace_root, task_id)
+            plan_res, _ = await work_session.run_turn(ro_plan_prompt, ro_plan_prompt, PLAN_SCHEMA, "Plan R0")
+            post_plan_hashes = _snapshot_workspace_dirty_hashes(workspace_root)
+            post_plan_siblings = _collect_sibling_task_claims(workspace_root, task_id)
+            sibling_plan_paths: set[str] = set()
+            for src_map in (pre_plan_siblings, post_plan_siblings):
+                for sp in src_map.keys():
+                    ns_p = _normalize_rel_path(str(sp or ""))
+                    if ns_p:
+                        sibling_plan_paths.add(ns_p)
+            plan_mutated_files: list[str] = []
+            for p in sorted(set(pre_plan_hashes) | set(post_plan_hashes)):
+                if pre_plan_hashes.get(p) == post_plan_hashes.get(p):
+                    continue
+                if p in sibling_plan_paths:
+                    continue
+                if p in pre_plan_hashes and p not in post_plan_hashes:
+                    if _hash_workspace_file(workspace_root, p) == pre_plan_hashes[p]:
+                        continue
+                plan_mutated_files.append(p)
+            if plan_mutated_files:
+                ro_err = (
+                    f"[Same-Session Plan Read-Only Violation] Phase 1 (Plan R0) mutated "
+                    f"{len(plan_mutated_files)} workspace file(s): {plan_mutated_files[:10]}. "
+                    "Aborting Fail-Closed!"
+                )
+                log(ro_err)
+                raise RuntimeError(ro_err)
+            plan_cid = work_session.conversation_ids[-1] if work_session.conversation_ids else None
+            if plan_cid:
+                state["sessions"]["planner_session_id"] = str(plan_cid)
+                _record_run_session_id(plan_cid)
+            raw_plan_tok = _read_agent_tokens(work_session.handle) or work_session.last_usage
+            same_session_plan_usage = dict(raw_plan_tok) if isinstance(raw_plan_tok, dict) else None
+            same_session_plan_duration = time.monotonic() - t_plan
+            same_session_plan_used = True
+            state["same_session_plan_used"] = True
+            phase_metrics["planner"] = _format_usage_metrics(
+                same_session_plan_usage, same_session_plan_duration, model=planner_exec_model
+            )
+            log(f"[Same-Session Plan] Tier M same-model Plan-Then-Act active (model={planner_exec_model}, cid={plan_cid})")
+        else:
+            one_shot_counters["calls"] += 1
+            plan_handle, plan_res = await _await_oneshot_agent(
+                plan_prompt,
+                schema=PLAN_SCHEMA,
+                role=f"Planner ({planner_exec_model})",
+                model=planner_exec_model,
+                role_kind="reviewer",
+            )
+            _record_model_activity(model_last_active_at, planner_exec_model)
+            _record_session_id(state["sessions"], "planner_session_id", plan_handle, multi=False)
+            _record_run_session_id(getattr(plan_handle, "conversation_id", None))
+            phase_metrics["planner"] = _format_usage_metrics(
+                _read_agent_tokens(plan_handle), time.monotonic() - t_plan, model=planner_exec_model
+            )
 
         plan_markdown = plan_res["plan_markdown"].strip()
         rec_tier = str(plan_res.get("recommended_tier") or "").strip().upper()
@@ -9151,18 +9314,28 @@ try:
     # ---------------------------------------------------------------------------
     # 4. Phase 2-3: Cache-Locked Work Agent Implementation (+ Optional L-tier Parallel Groups / P2 Fix)
     # ---------------------------------------------------------------------------
-    work_session = ManagedSession(
-        role_base=f"Work Agent ({models['implementer']})",
-        type_name=_resolve_agent_type("worker"),
-        model=models["implementer"],
-        ttl_seconds=cache_ttl_seconds,
-        watermark_tokens=context_watermark_tokens,
-        display_model=models["implementer"],
-        ttl_tiered=cache_ttl_tiered,
-        on_turn_complete=_on_model_turn_complete,
-        resolve_type_name=lambda: _resolve_agent_type("worker"),
-        on_agent_fallback=_trigger_slim_agent_fallback,
-    )
+    if work_session is None or work_session.model != models["implementer"]:
+        if work_session is not None and work_session.model != models["implementer"]:
+            log(
+                f"[Same-Session Plan] Planner refined implementer model "
+                f"{work_session.model} -> {models['implementer']}; launching fresh Work session."
+            )
+            same_session_plan_used = False
+            same_session_plan_usage = None
+            same_session_plan_duration = 0.0
+            state["same_session_plan_used"] = False
+        work_session = ManagedSession(
+            role_base=f"Work Agent ({models['implementer']})",
+            type_name=_resolve_agent_type("worker"),
+            model=models["implementer"],
+            ttl_seconds=cache_ttl_seconds,
+            watermark_tokens=context_watermark_tokens,
+            display_model=models["implementer"],
+            ttl_tiered=cache_ttl_tiered,
+            on_turn_complete=_on_model_turn_complete,
+            resolve_type_name=lambda: _resolve_agent_type("worker"),
+            on_agent_fallback=_trigger_slim_agent_fallback,
+        )
 
     def _record_work_window_ownership(
         pre_hashes: dict[str, str],
@@ -9600,10 +9773,26 @@ try:
 你是持久代码实施工程师（Work Agent，锁定模型 `{models['implementer']}`，任务 `{task_id}`，Round 1）：{inline_plan_guidance}
 1. 严格按上述规划、原始用户需求与仓库规范实施代码改动并补充/更新必要测试（若「原始用户需求」中显式给出了公开函数签名、参数名含关键字/位置参数形式、返回类型或常量名，必须逐字严格对齐，严禁以规划摘要中的缩写替代），探索未知长度或 >300 行较大文件时优先使用 `quick_outline` / `read_slices`（可用时）定位符号与行号，再按 Plan `file:start-end` 行号锚点使用有界 `read_file(StartLine, EndLine)` 核验（严禁对 >800 行既有大文件无界逐段通读）{r1_preinject_guard}，**调用 `edit_file` 时 `Target` 必须包含足够唯一的周边上下文（如所属类/函数签名）确保仅命中 1 处，禁止用高频短行做 `Target`**，**禁止随意扩大改动范围**。
 2. {verify_instruction_r1}（若实测发现规划的 `full_verify_commands` 自身存在语法或环境缺陷，可在返回 JSON 的可选字段 `updated_full_verify_commands` 中回传已实测通过的替代命令列表，引擎将在 Phase 3.5 前核验黑名单与语法后采纳；**严禁回传已知失败命令**。若确系与本次改动无关的宿主机环境/只读挂载/外部服务阻塞且严禁弱化安全断言，如实设 `tests_passed=false` 并在可选字段 `env_blockers` 中说明，由独立 Surgeon 核验。）
-3. 保持上下文紧凑与排障收敛：多点只读探查优先同轮并行 `read_file` 或合并单条组合 shell 命令（禁逐轮单条 `grep`/`javap`）；新写单测前先一次性查清同模块 Fixture 与依赖签名；测试通过时只保留最后 20 行摘要，失败时先一次性读全未截断报错栈（如 Surefire XML / `-DtrimStackTrace=false`）收齐根因再批量修复重跑（严禁仅为看栈重复跑构建）；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
+3. 保持上下文紧凑、批处理与排障收敛（消除 `<2048` 尾部缓存回退税）：单文件多处修改合并为一次 `edit_file(Edits=[...])`，跨文件改动同轮并行发出 `edit_file`，随后将构建/vet/测试/校验合并为**单条复合 `run_command`**（`&&`/`;`），严禁连续发出单条低增量 `run_command`/`edit_file`/`read_file`；**同会话严禁重复 `read_file` 已读且未被外部修改的文件**；多点只读探查优先同轮并行 `read_file` 或合并单条组合 shell 命令（禁逐轮单条 `grep`/`javap`）；新写单测前先一次性查清同模块 Fixture 与依赖签名；测试通过时只保留最后 20 行摘要，失败时先一次性读全未截断报错栈（如 Surefire XML / `-DtrimStackTrace=false`）收齐根因再批量修复重跑（严禁仅为看栈重复跑构建）；结束回合前必须用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，且无需手动调用 `save_impl_handoff`（由工作流引擎自动采集完整 git diff 并落盘）。
 4. 返回 JSON 结构结果（{'`round=1`、`tests_passed`、`summary` ≤120 字，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else '`round=1`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。{work_contract_self_check}"""
 
-            impl_res, _ = await _run_work_turn_tracked(impl_r1_prompt, impl_r1_prompt, active_impl_schema, "Implement R1")
+            if same_session_plan_used and work_session.handle is not None and work_session.model == models["implementer"]:
+                ac_ids_str = ", ".join(plan_contract.get("ac_ids") or []) or "(详见 01-plan-handoff.md)"
+                warm_impl_r1_prompt = f"""Phase 1（`Plan R0`）已通过 0-Token 只读门禁与 Plan 契约校验并落盘 `{plan_path}`（无需重复灌入仓库规范、目录结构、环境基线或重复 `read_file` 上轮已读且未修改的文件）。
+
+- **已校验契约摘要**: `AC=[{ac_ids_str}]` · `planned_files={planned_files}` · `fast_verify_commands={fast_verify_cmds}` · `full_verify_commands={full_verify_cmds}`{f' · warnings={plan_contract.get("warnings")}' if plan_contract.get("warnings") else ''}
+{f'''
+## 关键被调依赖只读契约摘录（仅补充 Turn 1 未读依赖）
+{r1_callee_excerpt_block}''' if r1_callee_excerpt_block else ''}
+
+请立即在同一会话转入 **Phase 2 实施（Round 1）**：
+1. 严格按上轮已确定的规划与契约实施全部改动与测试；**消除 `<2048` 尾部回退税**：单文件多处改动用一次 `edit_file(Edits=[...])`，跨文件改动同轮并行 `edit_file`，构建/vet/测试合并为**单条复合 `run_command`**（`&&`/`;`）；**严禁重读上轮已读且未变更的文件**；禁止扩大改动范围。
+2. {verify_instruction_r1}（若实测发现规划的 `full_verify_commands` 自身存在语法或环境缺陷，可在 `updated_full_verify_commands` 回传替代命令列表；若确系宿主机环境阻塞，如实设 `tests_passed=false` 并填写 `env_blockers`。）
+3. 结束回合前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，无需手动调用 `save_impl_handoff`。
+4. 返回 JSON 结构结果（{'`round=1`、`tests_passed`、`summary` ≤120 字，**`impl_markdown` 留空 `""`**' if compact_impl_handoff else '`round=1`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手给出 `suggested_commit`（中文 Conventional Commit；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。{work_contract_self_check}"""
+                impl_res, _ = await _run_work_turn_tracked(warm_impl_r1_prompt, impl_r1_prompt, active_impl_schema, "Implement R1")
+            else:
+                impl_res, _ = await _run_work_turn_tracked(impl_r1_prompt, impl_r1_prompt, active_impl_schema, "Implement R1")
 
 
     def _update_failed_verify_sigs_from_gate(g_res: dict) -> None:
@@ -9631,12 +9820,24 @@ try:
         bundle: dict,
         prev_impl_summary: str = "",
     ) -> tuple[str, str]:
+        gate_failure_excerpts = _extract_failure_source_excerpts(
+            workspace_root,
+            failure_text,
+            context_lines=30,
+            max_file_chars=4000,
+            max_total_chars=8000,
+        )
+        gate_excerpt_block = (
+            f"\n\n## 报错点源码摘录（0-Token 预注入 ±30 行；禁止重复 `read_file` 已预注入未变更区间）\n{gate_failure_excerpts}"
+            if gate_failure_excerpts
+            else ""
+        )
         warm_gate_fix = f"""Phase 3.5 本地确定性质量门禁未通过（未消耗 Review 额度），请直接修复以下硬性失败项并重新跑通校验：
 
-{failure_text}{surgeon_advice}
+{failure_text}{surgeon_advice}{gate_excerpt_block}
 
 要求：
-1. 若为业务代码或测试缺陷，仅修复失败项并重新跑通校验（并发/线程测试须放入集成测试并用 `threading.Barrier`/`Event` 同步且防死锁自终止，严禁在快速单元测试中使用 `time.sleep`）；
+1. 若为业务代码或测试缺陷，批量一次性修复全部失败项并重新跑通校验：单文件多处修改合并为一次 `edit_file(Edits=[...])`，跨文件改动同轮并行发出 `edit_file`，构建/vet/测试合并为**单条复合 `run_command`**（`&&`/`;`），**严禁重读同会话已读且未变更的文件**（并发/线程测试须放入集成测试并用 `threading.Barrier`/`Event` 同步且防死锁自终止，严禁在快速单元测试中使用 `time.sleep`）；
 2. 若确认业务代码无误、仅因 `full_verify_commands` 校验命令自身存在环境缺陷或正常耗时超过单命令超时上限（例如 `node -e` 缺少 `process.exit(0)` 导致挂起超时，或全量测试套件耗时超限需按包/模块拆分为等价无遗漏子命令），请在返回 JSON 的可选字段 `updated_full_verify_commands` 中提供修正后的完整命令列表（切忌手改 `.handoff/state.json`，亦勿仅在 `summary` 中口头说明而不回传，由工作流引擎自动采纳并重验）；若确认失败严格属于与本次改动无关的宿主机缺失环境/只读挂载阻塞且严禁弱化安全断言，如实设 `tests_passed=false` 并在 `env_blockers` 中说明（勿空耗多轮盲探）；
 3. 结束前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，返回最新 JSON（{f'`round={round_num}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""` 由引擎自动渲染**' if compact_impl_handoff else f'`round={round_num}`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
@@ -12035,7 +12236,7 @@ try:
 {p1_bullets}{async_gate_failures_block}{surgeon_block}{active_full_verify_note}
 
 要求：
-1. 逐条彻底修复全部必修复项（P2 暂不改动，留待收尾后汇报用户；若新增并发/线程测试须放入集成测试并用 `threading.Barrier`/`Event` 同步且防死锁自终止，严禁在快速单元测试中使用 `time.sleep`）。
+1. 逐条彻底修复全部必修复项，单文件多处改动合并为一次 `edit_file(Edits=[...])`，跨文件改动同轮并行 `edit_file`，校验合并为**单条复合 `run_command`**（`&&`/`;`），**同会话严禁重读已读未变更文件**（P2 暂不改动，留待收尾后汇报用户；若新增并发/线程测试须放入集成测试并用 `threading.Barrier`/`Event` 同步且防死锁自终止，严禁在快速单元测试中使用 `time.sleep`）。
 2. {_render_verify_instruction_fix()}（若确认失败严格属于与本次改动无关的宿主机缺失环境/只读挂载/外部服务阻塞且严禁弱化断言，可在可选字段 `env_blockers` 中说明，由独立 Surgeon 核验。）
 3. 返回 JSON（{f'`round={next_round}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""` 由引擎基于 Git Diff 与门禁日志 0-Token 自动渲染**' if compact_impl_handoff else f'`round={next_round}`、`tests_passed`、`impl_markdown` 逐条列出修复证据、`summary`'}），并顺手在可选字段 `suggested_commit` 中给出中文 Conventional Commit 建议（{"**必须合并概括整个任务：前序核心改动 + 本轮 P2 修复**，禁止仅描述本轮 P2 局部补丁；" if p2_fix_mode else ""}`commit_type`、`scope`、`subject` ≤72 字符、`body`；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
 
@@ -12056,7 +12257,18 @@ try:
 ---
 {warm_fix_prompt}"""
 
-        impl_res, _ = await _run_work_turn_tracked(warm_fix_prompt, cold_fix_prompt, active_impl_schema, f"Fix R{next_round}")
+        fix_wm_override = (
+            localized_fix_watermark_tokens
+            if (0 < len(fix_target_issues) <= 4 and _is_localized_p2_batch(fix_target_issues))
+            else None
+        )
+        impl_res, _ = await _run_work_turn_tracked(
+            warm_fix_prompt,
+            cold_fix_prompt,
+            active_impl_schema,
+            f"Fix R{next_round}",
+            watermark_override=fix_wm_override,
+        )
         impl_res, diff_bundle, gate_res, impl_handoff_rel, active_full_gate_task = await _ensure_local_gate_and_handoff(
             next_round,
             impl_res,
@@ -12079,8 +12291,8 @@ try:
     final_p1_cnt = int((final_review or {}).get("p1_count") or 0)
     final_p2_cnt = int((final_review or {}).get("p2_count") or len(final_p2))
 
-    # Opt-in AC-6: Single-pass warm-cache in-run P2 fix + incremental re-review when auto_fix_p2_max_items > 0
-    if (
+    # Option 2B: Single-pass warm-cache in-run P2 fix + incremental re-review when auto_fix_p2_max_items > 0
+    auto_p2_base_eligible = (
         auto_fix_p2_max_items > 0
         and (not auto_p2_fix_executed)
         and (not closeout_only)
@@ -12090,7 +12302,14 @@ try:
         and final_p0_cnt == 0
         and final_p1_cnt == 0
         and 0 < final_p2_cnt <= auto_fix_p2_max_items
-    ):
+    )
+    auto_p2_localized_ok = (not auto_fix_p2_localized_only) or _is_localized_p2_batch(final_p2)
+    if auto_p2_base_eligible and not auto_p2_localized_ok:
+        log(
+            "[Auto P2 Fix] skipped: non-localized P2 batch under "
+            "auto_fix_p2_localized_only=True; pausing at AWAITING_P2_DECISION"
+        )
+    if auto_p2_base_eligible and auto_p2_localized_ok:
         auto_p2_fix_executed = True
         auto_p2_items = list(final_p2)
         auto_p2_round = int(state.get("round") or start_round) + 1
@@ -12133,11 +12352,17 @@ try:
             f"[Auto P2 Fix] triggered inline warm P2 loop at R{auto_p2_round} "
             f"(p2_count={len(auto_p2_items)} <= auto_fix_p2_max_items={auto_fix_p2_max_items})"
         )
+        auto_p2_wm_override = (
+            localized_fix_watermark_tokens
+            if (0 < len(auto_p2_items) <= 4 and _is_localized_p2_batch(auto_p2_items))
+            else None
+        )
         impl_res, _ = await _run_work_turn_tracked(
             warm_auto_p2_prompt,
             cold_auto_p2_prompt,
             active_impl_schema,
             f"AutoP2Fix R{auto_p2_round}",
+            watermark_override=auto_p2_wm_override,
         )
         impl_res, diff_bundle, gate_res, impl_handoff_rel, _ = await _ensure_local_gate_and_handoff(
             auto_p2_round,
@@ -12209,17 +12434,26 @@ try:
             auto_p2_cold_prefix = _build_recheck_cold_prefix(diff_bundle, auto_patch_rel, auto_gate_summary)
             auto_p2_cold_prompt = auto_p2_cold_prefix + "\n\n" + auto_p2_tail
 
-            # Prefer warm reuse of existing single_reviewer; otherwise use p2_reviewer (warm same-family if non-slim)
+            # Prefer warm reuse of existing single_reviewer; otherwise fall back to standards_reviewer (dual-session-parallel)
             can_reuse_single_warm = False
+            target_warm_rev = None
             if single_reviewer is not None:
                 warm_ok_rev, _ = single_reviewer.can_warm_reuse(time.monotonic(), _est_tokens(auto_p2_tail))
-                can_reuse_single_warm = bool(warm_ok_rev)
+                if warm_ok_rev:
+                    can_reuse_single_warm = True
+                    target_warm_rev = single_reviewer
+            elif standards_reviewer is not None:
+                warm_ok_std, _ = standards_reviewer.can_warm_reuse(time.monotonic(), _est_tokens(auto_p2_tail))
+                if warm_ok_std:
+                    can_reuse_single_warm = True
+                    target_warm_rev = standards_reviewer
 
-            if can_reuse_single_warm:
-                target_p2_rev = single_reviewer
-                auto_rev_label = single_reviewer.display_model
+            if can_reuse_single_warm and target_warm_rev is not None:
+                target_p2_rev = target_warm_rev
+                auto_rev_label = target_warm_rev.display_model
                 auto_p2_review_mode = "single-session-single-turn-combined"
-                log(f"[Auto P2 Fix] warm-reusing active reviewer session ({auto_rev_label}) for R{auto_p2_round}")
+                rev_kind_label = "active reviewer" if target_warm_rev is single_reviewer else "active standards_reviewer"
+                log(f"[Auto P2 Fix] warm-reusing {rev_kind_label} session ({auto_rev_label}) for R{auto_p2_round}")
             else:
                 auto_p2_rev_model = models.get("p2_reviewer") or models.get("reviewer") or "Gemini Neon (Medium)"
                 explicit_overrides_auto = _extract_model_overrides(args)
@@ -12432,8 +12666,16 @@ try:
         sessions_map["reviewer_session_ids"] = rev_cids
 
     if not closeout_only:
+        impl_total_usage = work_session.total_usage()
+        impl_total_dur = work_session.total_duration_seconds
+        if same_session_plan_used and same_session_plan_usage:
+            impl_total_usage = {
+                k: max(0, int(impl_total_usage.get(k) or 0) - int(same_session_plan_usage.get(k) or 0))
+                for k in impl_total_usage
+            }
+            impl_total_dur = max(0.0, impl_total_dur - same_session_plan_duration)
         phase_metrics["implementer"] = _format_usage_metrics(
-            work_session.total_usage(), work_session.total_duration_seconds, model=work_session.model
+            impl_total_usage, impl_total_dur, model=work_session.model
         )
     if single_reviewer is not None:
         phase_metrics["reviewer"] = _format_usage_metrics(

@@ -13430,13 +13430,12 @@ def run_workflow_audit_12sessions_2b_3b_l3_l4_l5_tests() -> None:
                             return {"round": 2, "tests_passed": True, "impl_markdown": "", "summary": "p2"}
                         if "Standards Reviewer" in self.role:
                             counts["std_cids"].append(self.conversation_id)
+                            counts.setdefault("std_schemas", []).append(schema)
                             if len(counts["std_cids"]) == 1:
                                 return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": p2_list, "markdown_report": "", "summary": "ok"}
-                            # Combined auto P2 re-review sent to reused standards_reviewer
-                            return {
-                                "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
-                                "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
-                            }
+                            # Schema-locked auto P2 re-review on reused standards_reviewer MUST keep AXIS_REVIEW_SCHEMA
+                            assert isinstance(schema, dict) and "axis" in (schema.get("properties") or {}), schema
+                            return {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"}
                         if "Spec Reviewer" in self.role:
                             return {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"}
                         if isinstance(schema, dict) and "axis" in (schema.get("properties") or {}):
@@ -13595,7 +13594,9 @@ def run_workflow_audit_12sessions_2b_3b_l3_l4_l5_tests() -> None:
     assert st_dual.get("auto_p2_fix_executed") is True, st_dual
     assert cnt_dual["auto_rev_spawned"] == 0, cnt_dual
     assert len(cnt_dual["std_cids"]) == 2 and len(set(cnt_dual["std_cids"])) == 1, cnt_dual["std_cids"]
+    assert cnt_dual["std_schemas"][0] == cnt_dual["std_schemas"][1], "Schema must stay byte-identical on warm standards_reviewer reuse"
     assert any("warm-reusing active standards_reviewer session" in l for l in logs_dual), logs_dual
+    assert any("schema-locked warm reuse (AXIS_REVIEW_SCHEMA)" in l for l in logs_dual), logs_dual
 
     # 40b (3B): Tier M same-model Plan-Then-Act, invalid fail-fast, high-risk split, off switch,
     #           read-only Fail-Closed violation, recommended_tier model-change session split
@@ -13623,6 +13624,7 @@ def run_workflow_audit_12sessions_2b_3b_l3_l4_l5_tests() -> None:
             _init_temp_git_repo(ws)
             prompts: dict[str, list[str]] = {"plan": [], "work": [], "rev": []}
             cids: dict[str, list[str]] = {"plan": [], "work": [], "rev": []}
+            schemas: dict[str, list[Any]] = {"plan": [], "work": [], "rev": []}
 
             class Agent3B:
                 def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
@@ -13630,9 +13632,10 @@ def run_workflow_audit_12sessions_2b_3b_l3_l4_l5_tests() -> None:
                     self.model = model
                     self.conversation_id = f"s40-3b-{id(self)}"
 
-                def _plan_resp(self, prompt: str):
+                def _plan_resp(self, prompt: str, schema: Any = None):
                     prompts["plan"].append(prompt)
                     cids["plan"].append(self.conversation_id)
+                    schemas["plan"].append(schema)
                     if mutate_in_plan:
                         (ws / "app.py").write_text("MUTATED_IN_PLAN = 1\n", encoding="utf-8")
                     out = {
@@ -13654,15 +13657,17 @@ def run_workflow_audit_12sessions_2b_3b_l3_l4_l5_tests() -> None:
 
                 def __call__(self, prompt, schema=None):
                     async def _turn():
-                        if isinstance(schema, dict) and "plan_markdown" in (schema.get("properties") or {}):
-                            return self._plan_resp(prompt)
+                        if "同会话只读规划门禁" in prompt or (isinstance(schema, dict) and "plan_markdown" in (schema.get("properties") or {}) and "round" not in (schema.get("properties") or {})):
+                            return self._plan_resp(prompt, schema)
                         if "Work Agent" in self.role:
                             prompts["work"].append(prompt)
                             cids["work"].append(self.conversation_id)
+                            schemas["work"].append(schema)
                             (ws / "app.py").write_text("def greet() -> str:\n    return '3b'\n", encoding="utf-8")
                             return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "impl ok"}
                         prompts["rev"].append(prompt)
                         cids["rev"].append(self.conversation_id)
+                        schemas["rev"].append(schema)
                         return {
                             "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
                             "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
@@ -13681,25 +13686,27 @@ def run_workflow_audit_12sessions_2b_3b_l3_l4_l5_tests() -> None:
             if mode is not None:
                 wf_args["same_session_plan_mode"] = mode
             _, logs = _exec_workflow(wf_args, ws, Agent3B)
-            return _read_state(ws, "t40-3b"), prompts, cids, logs
+            return _read_state(ws, "t40-3b"), prompts, cids, logs, schemas
 
-    # Happy path: Tier M balanced, same model -> single shared session + warm impl prompt + isolated Reviewer
-    st_3b, pr_3b, cid_3b, logs_3b = _run_3b_case("新增常规列表导出接口")
+    # Happy path: Tier M balanced, same model -> single shared session + identical schema + warm impl prompt + isolated Reviewer
+    st_3b, pr_3b, cid_3b, logs_3b, sch_3b = _run_3b_case("新增常规列表导出接口")
     assert st_3b.get("same_session_plan_used") is True, st_3b
     assert st_3b["context_policy"]["same_session_plan_mode"] == "same_model"
     assert st_3b["sessions"]["planner_session_id"] == st_3b["sessions"]["implementer_session_id"], st_3b["sessions"]
     assert cid_3b["plan"][0] == cid_3b["work"][0] and cid_3b["rev"][0] != cid_3b["work"][0], cid_3b
+    assert sch_3b["plan"][0] == sch_3b["work"][0], "3B Plan R0 and Implement R1 MUST lock identical finish schema to preserve prefix cache"
     assert "Phase 1（`Plan R0`）已通过 0-Token 只读门禁" in pr_3b["work"][0], pr_3b["work"][0][:200]
     assert "## 仓库既有编码与工程规范" not in pr_3b["work"][0], pr_3b["work"][0][:200]
+    assert "## 关键被调依赖只读契约摘录" not in pr_3b["work"][0], pr_3b["work"][0][:300]
     assert any("[Same-Session Plan] Tier M same-model Plan-Then-Act active" in l for l in logs_3b), logs_3b
 
     # High-risk escalation to Gemini Neon (Medium) -> separate Planner session
-    st_hr, _, cid_hr, _ = _run_3b_case("重构分布式锁与并发状态机校验逻辑")
+    st_hr, _, cid_hr, _, _ = _run_3b_case("重构分布式锁与并发状态机校验逻辑")
     assert not st_hr.get("same_session_plan_used"), st_hr
     assert cid_hr["plan"][0] != cid_hr["work"][0], cid_hr
 
     # Explicit off -> separate Planner session
-    st_off, _, cid_off, _ = _run_3b_case("新增常规列表导出接口", mode="off")
+    st_off, _, cid_off, _, _ = _run_3b_case("新增常规列表导出接口", mode="off")
     assert not st_off.get("same_session_plan_used"), st_off
     assert cid_off["plan"][0] != cid_off["work"][0], cid_off
 
@@ -13711,7 +13718,7 @@ def run_workflow_audit_12sessions_2b_3b_l3_l4_l5_tests() -> None:
         assert "Same-Session Plan Read-Only Violation" in str(exc), str(exc)
 
     # recommended_tier changing implementer model -> fresh work_session (model lock preserved)
-    st_ref, _, cid_ref, logs_ref = _run_3b_case("新增常规列表导出接口", tier="auto", rec_tier="S")
+    st_ref, _, cid_ref, logs_ref, _ = _run_3b_case("新增常规列表导出接口", tier="auto", rec_tier="S")
     assert st_ref.get("same_session_plan_used") is False, st_ref
     assert cid_ref["plan"][0] != cid_ref["work"][0], cid_ref
     assert any("Planner refined implementer model" in l for l in logs_ref), logs_ref

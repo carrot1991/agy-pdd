@@ -4719,7 +4719,7 @@ def _scan_diff_static_rules(ws: Path, diff_bundle: dict) -> list[dict]:
                                     f"{rel_path}:{ln}",
                                     f"except Exception 静默吞异常（{swallow}）",
                                     f"新增代码 `{rel_path}:{ln}` 捕获广义 `except Exception` 后静默执行 `{swallow}`，吞掉底层异常且未记录或重抛。",
-                                    "不要静默吞掉广义异常；仅对明确可恢复的窄异常类型做局部处理，其余异常应记录或向上抛出。",
+                                    "不要静默吞掉广义异常；输入校验/领域不变量错误与底层存储/IO 故障必须向上传播或保留异常链重抛（禁止静默返回 None/默认值），仅对明确可恢复的非校验窄异常做局部处理。",
                                 )
 
                 if isinstance(node, ast.Call):
@@ -7238,6 +7238,17 @@ def _deterministic_gatekeeper_merge(
     }
 
 
+def _schema_signature(schema: dict | None) -> str:
+    """Compute a deterministic canonical digest for a tool output schema."""
+    if not isinstance(schema, dict):
+        return ""
+    try:
+        raw = json.dumps(schema, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        raw = str(schema)
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
 class ManagedSession:
     """Cache-Aware Persistent Agent Session enforcing turn_t0 tiered TTL + Context Watermark (<140k) guard.
 
@@ -7290,6 +7301,13 @@ class ManagedSession:
         self.reboots = 0
         self.conversation_ids: list[str] = []
         self.total_duration_seconds = 0.0
+        self.locked_schema_sig: str | None = None
+
+    def matches_schema(self, schema: dict | None) -> bool:
+        """Return True when the live session has not locked a different finish-tool schema."""
+        if self.handle is None or not self.locked_schema_sig:
+            return True
+        return self.locked_schema_sig == _schema_signature(schema)
 
     def _capture_conversation_id(self) -> None:
         cid = getattr(self.handle, "conversation_id", None) if self.handle is not None else None
@@ -7386,7 +7404,16 @@ class ManagedSession:
             self.est_tokens = 4500 if self.type_name != "self" else 12000
             self.ctx_source = "estimated"
             self.last_turn_start_ts = 0.0
+            self.locked_schema_sig = None
             prompt_to_send = cold_prompt
+
+        req_schema_sig = _schema_signature(schema)
+        if warm_ok and self.locked_schema_sig and req_schema_sig and req_schema_sig != self.locked_schema_sig:
+            log(
+                f"[Schema Cache Guard] {self.role_base} {turn_label}: schema changed on warm session "
+                f"({self.locked_schema_sig} -> {req_schema_sig}); prefix cache may reset"
+            )
+        self.locked_schema_sig = req_schema_sig or self.locked_schema_sig
 
         turn_t0 = time.monotonic()
         try:
@@ -8304,6 +8331,14 @@ LEAN_IMPL_SCHEMA = {
 
 compact_impl_handoff = profile != "quality"
 active_impl_schema = LEAN_IMPL_SCHEMA if compact_impl_handoff else IMPL_SCHEMA
+SAME_SESSION_WORK_SCHEMA = {
+    "type": "object",
+    "required": ["summary"],
+    "properties": {
+        **PLAN_SCHEMA["properties"],
+        **active_impl_schema["properties"],
+    },
+}
 
 ISSUE_ITEM_SCHEMA = {
     "anyOf": [
@@ -9151,11 +9186,12 @@ try:
             ro_plan_prompt = (
                 plan_prompt
                 + "\n\n> **同会话只读规划门禁（0-Token Fail-Closed）**：本轮（Turn 1 · `Plan R0`）**严格只读探索**，"
-                "严禁调用 `edit_file` / `write_file` 或经 shell 修改、创建、删除任何文件（工作区变更将立即中止）。"
+                "严禁调用 `edit_file` / `write_file` 或经 shell 修改、创建、删除任何文件（工作区变更将立即中止）；"
+                "请在返回 JSON 中完整填写规划字段：`plan_markdown`、`planned_files`、`fast_verify_commands`、`full_verify_commands`、`summary`（及可选 `recommended_tier`/`target_ranges`/`callee_ranges`/`parallel_groups`）。"
             )
             pre_plan_hashes = _snapshot_workspace_dirty_hashes(workspace_root)
             pre_plan_siblings = _collect_sibling_task_claims(workspace_root, task_id)
-            plan_res, _ = await work_session.run_turn(ro_plan_prompt, ro_plan_prompt, PLAN_SCHEMA, "Plan R0")
+            plan_res, _ = await work_session.run_turn(ro_plan_prompt, ro_plan_prompt, SAME_SESSION_WORK_SCHEMA, "Plan R0")
             post_plan_hashes = _snapshot_workspace_dirty_hashes(workspace_root)
             post_plan_siblings = _collect_sibling_task_claims(workspace_root, task_id)
             sibling_plan_paths: set[str] = set()
@@ -9191,6 +9227,7 @@ try:
             same_session_plan_duration = time.monotonic() - t_plan
             same_session_plan_used = True
             state["same_session_plan_used"] = True
+            active_impl_schema = SAME_SESSION_WORK_SCHEMA
             phase_metrics["planner"] = _format_usage_metrics(
                 same_session_plan_usage, same_session_plan_duration, model=planner_exec_model
             )
@@ -9211,7 +9248,7 @@ try:
                 _read_agent_tokens(plan_handle), time.monotonic() - t_plan, model=planner_exec_model
             )
 
-        plan_markdown = plan_res["plan_markdown"].strip()
+        plan_markdown = str(plan_res.get("plan_markdown") or "").strip()
         rec_tier = str(plan_res.get("recommended_tier") or "").strip().upper()
         if rec_tier in ("S", "M", "L") and rec_tier != tier and requested_tier.lower() == "auto":
             log(f"[Tier Refined] {tier} -> {rec_tier} by Planner")
@@ -9324,6 +9361,7 @@ try:
             same_session_plan_usage = None
             same_session_plan_duration = 0.0
             state["same_session_plan_used"] = False
+            active_impl_schema = LEAN_IMPL_SCHEMA if compact_impl_handoff else IMPL_SCHEMA
         work_session = ManagedSession(
             role_base=f"Work Agent ({models['implementer']})",
             type_name=_resolve_agent_type("worker"),
@@ -9778,18 +9816,15 @@ try:
 
             if same_session_plan_used and work_session.handle is not None and work_session.model == models["implementer"]:
                 ac_ids_str = ", ".join(plan_contract.get("ac_ids") or []) or "(详见 01-plan-handoff.md)"
-                warm_impl_r1_prompt = f"""Phase 1（`Plan R0`）已通过 0-Token 只读门禁与 Plan 契约校验并落盘 `{plan_path}`（无需重复灌入仓库规范、目录结构、环境基线或重复 `read_file` 上轮已读且未修改的文件）。
+                warm_impl_r1_prompt = f"""Phase 1（`Plan R0`）已通过 0-Token 只读门禁与 Plan 契约校验并落盘 `{plan_path}`（上轮已读代码、规范与目录结构均保留在当前热缓存中，**严禁重复 `read_file` 上轮已读且未修改的文件**）。
 
 - **已校验契约摘要**: `AC=[{ac_ids_str}]` · `planned_files={planned_files}` · `fast_verify_commands={fast_verify_cmds}` · `full_verify_commands={full_verify_cmds}`{f' · warnings={plan_contract.get("warnings")}' if plan_contract.get("warnings") else ''}
-{f'''
-## 关键被调依赖只读契约摘录（仅补充 Turn 1 未读依赖）
-{r1_callee_excerpt_block}''' if r1_callee_excerpt_block else ''}
 
 请立即在同一会话转入 **Phase 2 实施（Round 1）**：
-1. 严格按上轮已确定的规划与契约实施全部改动与测试；**消除 `<2048` 尾部回退税**：单文件多处改动用一次 `edit_file(Edits=[...])`，跨文件改动同轮并行 `edit_file`，构建/vet/测试合并为**单条复合 `run_command`**（`&&`/`;`）；**严禁重读上轮已读且未变更的文件**；禁止扩大改动范围。
+1. 严格按上轮已确定的规划与契约实施全部改动与测试；**消除 `<2048` 尾部回退税**：单文件多处改动用一次 `edit_file(Edits=[...])`，跨文件改动同轮并行 `edit_file`，构建/vet/测试合并为**单条复合 `run_command`**（`&&`/`;`）；禁止扩大改动范围。
 2. {verify_instruction_r1}（若实测发现规划的 `full_verify_commands` 自身存在语法或环境缺陷，可在 `updated_full_verify_commands` 回传替代命令列表；若确系宿主机环境阻塞，如实设 `tests_passed=false` 并填写 `env_blockers`。）
 3. 结束回合前用 `manage_task(Action="kill")` 清理所有非守护残留后台任务，无需手动调用 `save_impl_handoff`。
-4. 返回 JSON 结构结果（{'`round=1`、`tests_passed`、`summary` ≤120 字，**`impl_markdown` 留空 `""`**' if compact_impl_handoff else '`round=1`、`tests_passed`、`impl_markdown`、`summary`'}），并顺手给出 `suggested_commit`（中文 Conventional Commit；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。{work_contract_self_check}"""
+4. 返回 JSON 结构结果（{'必填 `round=1`、`tests_passed`、`summary` ≤120 字，**`impl_markdown` 留空 `""`**' if compact_impl_handoff else '必填 `round=1`、`tests_passed`、`impl_markdown`、`summary`'}；无需重复填写规划字段），并顺手给出 `suggested_commit`（中文 Conventional Commit；禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。{work_contract_self_check}"""
                 impl_res, _ = await _run_work_turn_tracked(warm_impl_r1_prompt, impl_r1_prompt, active_impl_schema, "Implement R1")
             else:
                 impl_res, _ = await _run_work_turn_tracked(impl_r1_prompt, impl_r1_prompt, active_impl_schema, "Implement R1")
@@ -11390,6 +11425,7 @@ try:
                 and run_standards
                 and run_spec
                 and single_reviewer is not None
+                and single_reviewer.matches_schema(COMBINED_DUAL_AXIS_REVIEW_SCHEMA)
                 and tier != "L"
                 and profile != "quality"
                 and (not force_dual_session_review)
@@ -12530,42 +12566,93 @@ try:
                 }
                 auto_p2_review_mode = "single-session-lean-defect"
             else:
-                auto_comb_res, _ = await target_p2_rev.run_turn(
-                    auto_p2_tail if can_reuse_single_warm else auto_p2_cold_prompt,
-                    auto_p2_cold_prompt,
-                    COMBINED_DUAL_AXIS_REVIEW_SCHEMA,
-                    f"Auto P2 Combined Review R{auto_p2_round}",
+                warm_rev_axis_locked = (
+                    can_reuse_single_warm
+                    and target_warm_rev is not None
+                    and target_warm_rev.matches_schema(AXIS_REVIEW_SCHEMA)
+                    and (not target_warm_rev.matches_schema(COMBINED_DUAL_AXIS_REVIEW_SCHEMA))
                 )
-                raw_std_a = auto_comb_res.get("standards") if isinstance(auto_comb_res, dict) else None
-                raw_spec_a = auto_comb_res.get("spec") if isinstance(auto_comb_res, dict) else None
-                auto_std_res = (
-                    dict(raw_std_a)
-                    if isinstance(raw_std_a, dict)
-                    else {
+                if warm_rev_axis_locked:
+                    log(
+                        f"[Auto P2 Fix] schema-locked warm reuse (AXIS_REVIEW_SCHEMA) on "
+                        f"{rev_kind_label} ({auto_rev_label}) for R{auto_p2_round}"
+                    )
+                    axis_locked_p2_prompt = (
+                        auto_p2_tail
+                        + "\n\n> **热缓存 Schema 锁定（单 Turn 合并复审）**：为保持本会话前缀缓存 100% 命中，请沿用既有单轴 JSON 结构输出"
+                        "（`axis=\"standards\"`），在同一对象内汇总 Standards 与 Spec 双轴关于上述 P2 改动与回归的全部结论（`passed`、`p0_issues`、`p1_issues`、`p2_issues`、`summary`）。"
+                    )
+                    axis_locked_cold_prompt = auto_p2_cold_prefix + "\n\n" + axis_locked_p2_prompt
+                    auto_axis_res, _ = await target_p2_rev.run_turn(
+                        axis_locked_p2_prompt,
+                        axis_locked_cold_prompt,
+                        AXIS_REVIEW_SCHEMA,
+                        f"Auto P2 Axis-Locked Review R{auto_p2_round}",
+                    )
+                    ap0 = list(auto_axis_res.get("p0_issues") or []) if isinstance(auto_axis_res, dict) else []
+                    ap1 = list(auto_axis_res.get("p1_issues") or []) if isinstance(auto_axis_res, dict) else []
+                    ap2 = list(auto_axis_res.get("p2_issues") or []) if (isinstance(auto_axis_res, dict) and collect_p2) else []
+                    asum = str((auto_axis_res or {}).get("summary") or "").strip() if isinstance(auto_axis_res, dict) else ""
+                    apass = (
+                        bool(auto_axis_res.get("passed", len(ap0) == 0 and len(ap1) == 0))
+                        if isinstance(auto_axis_res, dict)
+                        else False
+                    )
+                    auto_std_res = {
                         "axis": "standards",
-                        "passed": False,
-                        "p0_issues": ["Combined review missing standards object"] if blocking_policy == "P0" else [],
-                        "p1_issues": [] if blocking_policy == "P0" else ["Combined review missing standards object"],
-                        "p2_issues": [],
-                        "markdown_report": "",
-                        "summary": "Missing standards payload",
+                        "passed": apass,
+                        "p0_issues": ap0,
+                        "p1_issues": ap1,
+                        "p2_issues": ap2,
+                        "markdown_report": asum or ("自动 P2 热缓存复审通过。" if apass else "详见下方 P0/P1 清单。"),
+                        "summary": asum or ("PASS" if apass else "CHANGES_REQUESTED"),
                     }
-                )
-                auto_std_res["axis"] = "standards"
-                auto_spec_res = (
-                    dict(raw_spec_a)
-                    if isinstance(raw_spec_a, dict)
-                    else {
+                    auto_spec_res = {
                         "axis": "spec",
-                        "passed": False,
-                        "p0_issues": ["Combined review missing spec object"] if blocking_policy == "P0" else [],
-                        "p1_issues": [] if blocking_policy == "P0" else ["Combined review missing spec object"],
+                        "passed": apass,
+                        "p0_issues": [],
+                        "p1_issues": [],
                         "p2_issues": [],
-                        "markdown_report": "",
-                        "summary": "Missing spec payload",
+                        "markdown_report": "已合并至 Schema 锁定单回合 Auto P2 复审。",
+                        "summary": "Merged into schema-locked single-turn Auto P2 review.",
                     }
-                )
-                auto_spec_res["axis"] = "spec"
+                else:
+                    auto_comb_res, _ = await target_p2_rev.run_turn(
+                        auto_p2_tail if can_reuse_single_warm else auto_p2_cold_prompt,
+                        auto_p2_cold_prompt,
+                        COMBINED_DUAL_AXIS_REVIEW_SCHEMA,
+                        f"Auto P2 Combined Review R{auto_p2_round}",
+                    )
+                    raw_std_a = auto_comb_res.get("standards") if isinstance(auto_comb_res, dict) else None
+                    raw_spec_a = auto_comb_res.get("spec") if isinstance(auto_comb_res, dict) else None
+                    auto_std_res = (
+                        dict(raw_std_a)
+                        if isinstance(raw_std_a, dict)
+                        else {
+                            "axis": "standards",
+                            "passed": False,
+                            "p0_issues": ["Combined review missing standards object"] if blocking_policy == "P0" else [],
+                            "p1_issues": [] if blocking_policy == "P0" else ["Combined review missing standards object"],
+                            "p2_issues": [],
+                            "markdown_report": "",
+                            "summary": "Missing standards payload",
+                        }
+                    )
+                    auto_std_res["axis"] = "standards"
+                    auto_spec_res = (
+                        dict(raw_spec_a)
+                        if isinstance(raw_spec_a, dict)
+                        else {
+                            "axis": "spec",
+                            "passed": False,
+                            "p0_issues": ["Combined review missing spec object"] if blocking_policy == "P0" else [],
+                            "p1_issues": [] if blocking_policy == "P0" else ["Combined review missing spec object"],
+                            "p2_issues": [],
+                            "markdown_report": "",
+                            "summary": "Missing spec payload",
+                        }
+                    )
+                    auto_spec_res["axis"] = "spec"
 
             final_review = _deterministic_gatekeeper_merge(
                 ws=workspace_root,

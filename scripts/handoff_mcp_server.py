@@ -744,17 +744,59 @@ def _normalize_task_file_list(items: list[str] | set[str] | None) -> list[str]:
     return sorted(out)
 
 
-def _collect_sibling_task_claims(ws: Path, current_task_id: str | None = None) -> dict[str, list[str]]:
-    """Scan active sibling .handoff/*/state.json dirs and map claimed paths -> sorted sibling task IDs."""
+_EQUIVALENT_STABLE_STATUSES = frozenset({"APPROVED", "AWAITING_P2_DECISION"})
+_EQUIVALENT_STABLE_CLOSEOUT_STATUSES = frozenset({"AWAITING_P2_DECISION", "BLOCKED_CONCURRENT_CONFLICT"})
+_EQUIVALENT_ACTIVE_STATUSES = frozenset({
+    "PLANNING",
+    "READY_FOR_IMPL",
+    "IMPLEMENTING",
+    "FIXING",
+    "REVIEWING",
+    "READY_FOR_REVIEW",
+    "CHANGES_REQUESTED",
+})
+
+
+def _is_path_in_git_head(ws: Path, norm_p: str) -> bool:
+    """Return True if norm_p exists in git HEAD (fail-closed True on unexpected git error)."""
+    if not shutil.which("git"):
+        return True
+    rc_h, _, _ = _run_git_raw(ws, ["rev-parse", "--verify", "HEAD"], timeout=10)
+    if rc_h != 0:
+        # Only return False when confirmed inside a Git work tree with an explicit unborn HEAD.
+        # Timeout (rc=1 with stderr), missing git (rc=127), or any other git error fails closed (True).
+        if rc_h == 128:
+            rc_wt, out_wt, _ = _run_git_raw(ws, ["rev-parse", "--is-inside-work-tree"], timeout=10)
+            if rc_wt == 0 and out_wt.strip().lower() == "true":
+                rc_sym, out_sym, _ = _run_git_raw(ws, ["symbolic-ref", "--quiet", "HEAD"], timeout=10)
+                ref_name = out_sym.strip()
+                if rc_sym == 0 and ref_name.startswith("refs/"):
+                    rc_sr, _, err_sr = _run_git_raw(
+                        ws, ["show-ref", "--verify", "--quiet", ref_name], timeout=10
+                    )
+                    if rc_sr == 1 and not err_sr.strip():
+                        return False
+        return True
+    rc_lt, out_lt, _ = _run_git_raw(ws, ["ls-tree", "--name-only", "HEAD", "--", norm_p], timeout=10)
+    if rc_lt != 0:
+        return True
+    return bool(out_lt.strip())
+
+
+def _collect_sibling_task_metadata(
+    ws: Path, current_task_id: str | None = None
+) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]]]:
+    """Scan active sibling .handoff/*/state.json dirs and return (claims_map, sibling_meta_map)."""
     hroot = ws / ".handoff"
     if not hroot.is_dir():
-        return {}
+        return {}, {}
     cur_tid = str(current_task_id or "").strip()
     claim_map: dict[str, set[str]] = {}
+    sibling_meta: dict[str, dict[str, Any]] = {}
     try:
         children = sorted(hroot.iterdir(), key=lambda p: p.name)
     except OSError:
-        return {}
+        return {}, {}
     for child in children:
         if not child.is_dir():
             continue
@@ -773,8 +815,23 @@ def _collect_sibling_task_claims(ws: Path, current_task_id: str | None = None) -
         if cur_tid and sib_tid == cur_tid:
             continue
         closeout = sib_state.get("closeout")
-        if isinstance(closeout, dict) and closeout.get("committed") is True:
+        closeout_dict = closeout if isinstance(closeout, dict) else {}
+        if closeout_dict.get("committed") is True:
             continue
+        sib_raw_hashes = sib_state.get("owned_file_hashes")
+        sib_norm_hashes: dict[str, str] = {}
+        if isinstance(sib_raw_hashes, dict):
+            for hk, hv in sib_raw_hashes.items():
+                nhk = _normalize_rel_path(str(hk or ""))
+                if nhk and isinstance(hv, str):
+                    sib_norm_hashes[nhk] = hv
+        sibling_meta[child.name] = {
+            "task_id": sib_tid,
+            "status": str(sib_state.get("status") or "").strip().upper(),
+            "closeout_status": str(closeout_dict.get("status") or "").strip().upper(),
+            "engine_active": bool(sib_state.get("engine_active")),
+            "owned_file_hashes": sib_norm_hashes,
+        }
         plan_contract = sib_state.get("plan_contract")
         raw_sib_planned = plan_contract.get("planned_files") if isinstance(plan_contract, dict) else []
         sib_planned = raw_sib_planned if isinstance(raw_sib_planned, list) else []
@@ -782,7 +839,13 @@ def _collect_sibling_task_claims(ws: Path, current_task_id: str | None = None) -
         sib_owned = raw_sib_owned if isinstance(raw_sib_owned, list) else []
         for p in _normalize_task_file_list([*sib_planned, *sib_owned]):
             claim_map.setdefault(p, set()).add(child.name)
-    return {p: sorted(tids) for p, tids in sorted(claim_map.items())}
+    return {p: sorted(tids) for p, tids in sorted(claim_map.items())}, sibling_meta
+
+
+def _collect_sibling_task_claims(ws: Path, current_task_id: str | None = None) -> dict[str, list[str]]:
+    """Scan active sibling .handoff/*/state.json dirs and map claimed paths -> sorted sibling task IDs."""
+    claims, _ = _collect_sibling_task_metadata(ws, current_task_id)
+    return claims
 
 
 def _resolve_concurrent_isolation(
@@ -795,17 +858,25 @@ def _resolve_concurrent_isolation(
     owned_file_hashes: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Isolate sibling/external concurrent files and detect shared conflicts or post-window tampering."""
-    sibling_claims = _collect_sibling_task_claims(ws, current_task_id)
+    sibling_claims, sibling_meta = _collect_sibling_task_metadata(ws, current_task_id)
     planned_set = set(_normalize_task_file_list(planned_files))
     tracking_enabled = owned_files is not None
     owned_set = set(_normalize_task_file_list(owned_files)) if tracking_enabled else set()
     current_scope_set = planned_set | owned_set
+    norm_owned_hashes: dict[str, str] = {}
+    if isinstance(owned_file_hashes, dict):
+        for rk, rv in owned_file_hashes.items():
+            nk = _normalize_rel_path(str(rk or ""))
+            if nk and isinstance(rv, str):
+                norm_owned_hashes[nk] = rv
 
     sibling_excluded: set[str] = set()
     sibling_excluded_map: dict[str, list[str]] = {}
     external_excluded: set[str] = set()
     sibling_conflicts: set[str] = set()
     sibling_conflict_map: dict[str, list[str]] = {}
+    equivalent_shared: set[str] = set()
+    equivalent_shared_map: dict[str, list[str]] = {}
 
     for raw_p in candidate_paths:
         norm_p = _normalize_rel_path(raw_p)
@@ -815,8 +886,28 @@ def _resolve_concurrent_isolation(
         in_current_scope = norm_p in current_scope_set
         if sib_owners:
             if in_current_scope:
-                sibling_conflicts.add(norm_p)
-                sibling_conflict_map[norm_p] = list(sib_owners)
+                disk_hash = _hash_workspace_file(ws, norm_p)
+                cur_owned_hash = norm_owned_hashes.get(norm_p, "")
+                valid_disk_hash = bool(disk_hash) and disk_hash not in ("deleted", "unreadable", "dir")
+                all_sibs_match = valid_disk_hash and cur_owned_hash == disk_hash and all(
+                    (
+                        isinstance(meta := sibling_meta.get(sid), dict)
+                        and meta.get("owned_file_hashes", {}).get(norm_p) == disk_hash
+                        and not meta.get("engine_active")
+                        and meta.get("status") not in _EQUIVALENT_ACTIVE_STATUSES
+                        and (
+                            meta.get("status") in _EQUIVALENT_STABLE_STATUSES
+                            or meta.get("closeout_status") in _EQUIVALENT_STABLE_CLOSEOUT_STATUSES
+                        )
+                    )
+                    for sid in sib_owners
+                )
+                if all_sibs_match:
+                    equivalent_shared.add(norm_p)
+                    equivalent_shared_map[norm_p] = list(sib_owners)
+                else:
+                    sibling_conflicts.add(norm_p)
+                    sibling_conflict_map[norm_p] = list(sib_owners)
             else:
                 sibling_excluded.add(norm_p)
                 sibling_excluded_map[norm_p] = list(sib_owners)
@@ -824,19 +915,28 @@ def _resolve_concurrent_isolation(
             external_excluded.add(norm_p)
 
     externally_modified: list[str] = []
-    if isinstance(owned_file_hashes, dict) and owned_file_hashes:
-        for raw_p, expected_hash in sorted(owned_file_hashes.items()):
-            norm_p = _normalize_rel_path(raw_p)
-            if not norm_p or not isinstance(expected_hash, str):
-                continue
-            if _hash_workspace_file(ws, norm_p) != expected_hash:
-                externally_modified.append(norm_p)
+    cleaned_untracked: list[str] = []
+    if norm_owned_hashes:
+        for norm_p, expected_hash in sorted(norm_owned_hashes.items()):
+            actual_hash = _hash_workspace_file(ws, norm_p)
+            if actual_hash != expected_hash:
+                if (
+                    actual_hash == "deleted"
+                    and norm_p not in planned_set
+                    and not _is_path_in_git_head(ws, norm_p)
+                ):
+                    cleaned_untracked.append(norm_p)
+                else:
+                    externally_modified.append(norm_p)
 
     return {
         "sibling_claims": sibling_claims,
         "sibling_excluded_files": sorted(sibling_excluded),
         "sibling_excluded_map": {k: sibling_excluded_map[k] for k in sorted(sibling_excluded_map)},
         "external_excluded_files": sorted(external_excluded),
+        "equivalent_shared_files": sorted(equivalent_shared),
+        "equivalent_shared_map": {k: equivalent_shared_map[k] for k in sorted(equivalent_shared_map)},
+        "cleaned_untracked_owned_files": sorted(set(cleaned_untracked)),
         "sibling_conflict_files": sorted(sibling_conflicts),
         "sibling_conflict_map": {k: sibling_conflict_map[k] for k in sorted(sibling_conflict_map)},
         "externally_modified_task_files": sorted(set(externally_modified)),
@@ -1015,6 +1115,9 @@ def capture_git_summary(
         "sibling_excluded_files": [],
         "sibling_excluded_map": {},
         "external_excluded_files": [],
+        "equivalent_shared_files": [],
+        "equivalent_shared_map": {},
+        "cleaned_untracked_owned_files": [],
         "sibling_conflict_files": [],
         "sibling_conflict_map": {},
         "externally_modified_task_files": [],
@@ -1092,6 +1195,9 @@ def capture_git_summary(
     result["sibling_excluded_files"] = list(concurrent_info["sibling_excluded_files"])
     result["sibling_excluded_map"] = dict(concurrent_info["sibling_excluded_map"])
     result["external_excluded_files"] = list(concurrent_info["external_excluded_files"])
+    result["equivalent_shared_files"] = list(concurrent_info["equivalent_shared_files"])
+    result["equivalent_shared_map"] = dict(concurrent_info["equivalent_shared_map"])
+    result["cleaned_untracked_owned_files"] = list(concurrent_info["cleaned_untracked_owned_files"])
     result["sibling_conflict_files"] = list(concurrent_info["sibling_conflict_files"])
     result["sibling_conflict_map"] = dict(concurrent_info["sibling_conflict_map"])
     result["externally_modified_task_files"] = list(concurrent_info["externally_modified_task_files"])
@@ -1844,6 +1950,17 @@ def tool_save_impl_handoff(args: dict[str, Any]) -> dict[str, Any]:
                 "\n### 已隔离外部并发文件\n"
                 + "\n".join(f"- `{f}`" for f in git_summary["external_excluded_files"])
             )
+        if git_summary.get("equivalent_shared_files"):
+            eq_map = git_summary.get("equivalent_shared_map") or {}
+            appendix.append(
+                "\n### 等价共享文件（逐字节一致且兄弟均在稳定态，已放行）\n"
+                + "\n".join(f"- `{f}` (sibling={eq_map.get(f, [])})" for f in git_summary["equivalent_shared_files"])
+            )
+        if git_summary.get("cleaned_untracked_owned_files"):
+            appendix.append(
+                "\n### 已清理未跟踪临时产物（已安全忽略）\n"
+                + "\n".join(f"- `{f}`" for f in git_summary["cleaned_untracked_owned_files"])
+            )
         if git_summary.get("sibling_conflict_files"):
             conf_map = git_summary.get("sibling_conflict_map") or {}
             appendix.append(
@@ -2320,6 +2437,9 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
     sibling_excluded_files = list(git_summary.get("sibling_excluded_files") or [])
     sibling_excluded_map = dict(git_summary.get("sibling_excluded_map") or {})
     external_excluded_files = list(git_summary.get("external_excluded_files") or [])
+    equivalent_shared_files = list(git_summary.get("equivalent_shared_files") or [])
+    equivalent_shared_map = dict(git_summary.get("equivalent_shared_map") or {})
+    cleaned_untracked_owned_files = list(git_summary.get("cleaned_untracked_owned_files") or [])
     sibling_conflict_files = list(git_summary.get("sibling_conflict_files") or [])
     sibling_conflict_map = dict(git_summary.get("sibling_conflict_map") or {})
     externally_modified_files = list(git_summary.get("externally_modified_task_files") or [])
@@ -2332,6 +2452,9 @@ def tool_finalize_workflow(args: dict[str, Any]) -> dict[str, Any]:
         "sibling_excluded_files": sibling_excluded_files,
         "sibling_excluded_map": sibling_excluded_map,
         "external_excluded_files": external_excluded_files,
+        "equivalent_shared_files": equivalent_shared_files,
+        "equivalent_shared_map": equivalent_shared_map,
+        "cleaned_untracked_owned_files": cleaned_untracked_owned_files,
     }
 
     if sibling_conflict_files or externally_modified_files:

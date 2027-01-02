@@ -12594,6 +12594,778 @@ def run_workflow_concurrent_session_isolation_tests() -> None:
         assert any("skipped_sibling=" in l and "sib_mid_clean.py" in l and "sib_mid_dirty.py" in l for l in logs_38g), logs_38g
 
 
+def run_workflow_audit_12sessions_5opts_tests() -> None:
+    """Test 39: 12-session audit 5 high-leverage plugin optimizations (AC-1 ~ AC-6)."""
+    import importlib.util
+    import time
+
+    workflow_path = PLUGIN_ROOT / "scripts" / "agy_pdd_workflow.py"
+    wf_src = workflow_path.read_text(encoding="utf-8")
+    prefix_src = wf_src.split("# 1. Input Parsing & Pre-Flight Initialization (Phase 0)", 1)[0]
+    wf_logs: list[str] = []
+    wf_ns: dict = {
+        "log": lambda *a: wf_logs.append(" ".join(str(x) for x in a)),
+        "agent": None,
+        "tokens_used": lambda _h: {},
+    }
+    exec(compile(prefix_src, str(workflow_path), "exec"), wf_ns)
+    _run_local_quality_gate = wf_ns["_run_local_quality_gate"]
+    _write_impl_handoff = wf_ns["_write_impl_handoff"]
+    _format_sibling_surgeon_guard = wf_ns["_format_sibling_surgeon_guard"]
+    _detect_transient_sibling_gate_interference = wf_ns["_detect_transient_sibling_gate_interference"]
+    _resolve_concurrent_isolation_wf = wf_ns["_resolve_concurrent_isolation"]
+    _is_path_in_git_head_wf = wf_ns["_is_path_in_git_head"]
+    _hash_workspace_file = wf_ns["_hash_workspace_file"]
+    _parse_non_negative_int = wf_ns["_parse_non_negative_int"]
+
+    mcp_script = PLUGIN_ROOT / "scripts" / "handoff_mcp_server.py"
+    spec = importlib.util.spec_from_file_location("handoff_mcp_server_s39", mcp_script)
+    assert spec and spec.loader
+    mcp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_mod)
+    _resolve_concurrent_isolation_mcp = mcp_mod._resolve_concurrent_isolation
+    _is_path_in_git_head_mcp = mcp_mod._is_path_in_git_head
+
+    def _read_state(ws: Path, tid: str) -> dict:
+        return json.loads((ws / ".handoff" / tid / "state.json").read_text(encoding="utf-8"))
+
+    def _write_sib(
+        ws: Path,
+        tid: str,
+        *,
+        planned: list[str],
+        owned: list[str] | None = None,
+        owned_hashes: dict[str, str] | None = None,
+        status: str = "IMPLEMENTING",
+        closeout_status: str = "",
+        committed: bool = False,
+        engine_active: bool = False,
+    ) -> None:
+        sdir = ws / ".handoff" / tid
+        sdir.mkdir(parents=True, exist_ok=True)
+        st: dict = {
+            "task_id": tid,
+            "status": status,
+            "engine_active": bool(engine_active),
+            "plan_contract": {"planned_files": list(planned)},
+        }
+        if owned is not None:
+            st["owned_files"] = list(owned)
+        if owned_hashes is not None:
+            st["owned_file_hashes"] = dict(owned_hashes)
+        if closeout_status or committed:
+            st["closeout"] = {"status": closeout_status or ("COMPLETED" if committed else ""), "committed": committed}
+        (sdir / "state.json").write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 39a (AC-1): skills/agy-pdd/SKILL.md must specify two-levels-up script path and warn against skills/agy-pdd/
+    skill_text = (PLUGIN_ROOT / "skills" / "agy-pdd" / "SKILL.md").read_text(encoding="utf-8")
+    assert "../../scripts/agy_pdd_workflow.py" in skill_text, "SKILL.md missing ../../scripts/agy_pdd_workflow.py"
+    assert "向上两级目录" in skill_text, "SKILL.md missing 向上两级目录 hint"
+    assert "skills/agy-pdd/" in skill_text and "切勿" in skill_text, "SKILL.md missing negative lookup hint"
+
+    # 39b (AC-2): Deterministic local gate precedence over stale impl tests_passed=False
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        tdir = ws / ".handoff" / "t39b"
+        tdir.mkdir(parents=True, exist_ok=True)
+        clean_bundle = {"changed_files": ["app.py"], "full_patch": "", "branch": "main", "status": ""}
+
+        # Positive: execute_commands=True, cmd passes, no hard non-cmd failures -> override to PASS
+        g_ok = _run_local_quality_gate(
+            ws=ws,
+            tdir=tdir,
+            round_num=1,
+            attempt=1,
+            impl_tests_passed=False,
+            verify_commands=["python3 -c 'print(\"ok\")'"],
+            diff_bundle=clean_bundle,
+            planned_files=["app.py"],
+            execute_commands=True,
+        )
+        assert g_ok["passed"] is True, g_ok
+        assert g_ok["impl_reported_failed"] is True, g_ok
+        assert any("tests_passed=False" in w and "overridden" in w for w in g_ok["warnings"]), g_ok["warnings"]
+
+        st_b = {"task_id": "t39b", "status": "IMPLEMENTING", "artifacts": {}}
+        _write_impl_handoff(
+            ws,
+            "t39b",
+            1,
+            st_b,
+            {"tests_passed": False, "summary": "stale self report", "impl_markdown": ""},
+            clean_bundle,
+            g_ok,
+        )
+        assert st_b["last_impl"]["tests_passed"] is True, st_b["last_impl"]
+
+        # Negative 1: execute_commands=False -> must stay FAIL
+        g_no_exec = _run_local_quality_gate(
+            ws=ws,
+            tdir=tdir,
+            round_num=1,
+            attempt=2,
+            impl_tests_passed=False,
+            verify_commands=["python3 -c 'print(\"ok\")'"],
+            diff_bundle=clean_bundle,
+            planned_files=["app.py"],
+            execute_commands=False,
+        )
+        assert g_no_exec["passed"] is False, g_no_exec
+        assert g_no_exec["impl_reported_failed"] is True, g_no_exec
+
+        # Negative 2: empty verify_commands -> no cmd_results -> must stay FAIL
+        g_empty_cmds = _run_local_quality_gate(
+            ws=ws,
+            tdir=tdir,
+            round_num=1,
+            attempt=3,
+            impl_tests_passed=False,
+            verify_commands=[],
+            diff_bundle=clean_bundle,
+            planned_files=["app.py"],
+            execute_commands=True,
+        )
+        assert g_empty_cmds["passed"] is False, g_empty_cmds
+
+        # Negative 3: cmd fails -> must stay FAIL
+        g_cmd_fail = _run_local_quality_gate(
+            ws=ws,
+            tdir=tdir,
+            round_num=1,
+            attempt=4,
+            impl_tests_passed=False,
+            verify_commands=["python3 -c 'import sys; sys.exit(1)'"],
+            diff_bundle=clean_bundle,
+            planned_files=["app.py"],
+            execute_commands=True,
+        )
+        assert g_cmd_fail["passed"] is False, g_cmd_fail
+
+        # Negative 4: hard_non_cmd_failures (git diff --check trailing whitespace) -> must stay FAIL
+        (ws / "app.py").write_text("def greet() -> str:\n    return 'hi'   \n", encoding="utf-8")
+        g_ws_fail = _run_local_quality_gate(
+            ws=ws,
+            tdir=tdir,
+            round_num=1,
+            attempt=5,
+            impl_tests_passed=False,
+            verify_commands=["python3 -c 'print(\"ok\")'"],
+            diff_bundle=clean_bundle,
+            planned_files=["app.py"],
+            execute_commands=True,
+        )
+        assert g_ws_fail["passed"] is False and g_ws_fail["hard_non_cmd_failures"], g_ws_fail
+
+    # 39c (AC-3): Surgeon sibling guard & transient sibling gate interference backoff retry
+    guard_empty = _format_sibling_surgeon_guard({"sibling_excluded_files": []})
+    assert guard_empty == ""
+    guard_text = _format_sibling_surgeon_guard({
+        "sibling_excluded_files": ["pkg/sib.go"],
+        "sibling_excluded_map": {"pkg/sib.go": ["task-sib-1"]},
+    })
+    assert "pkg/sib.go" in guard_text and "task-sib-1" in guard_text and "严禁建议" in guard_text, guard_text
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        log_rel = ".handoff/t39c/logs/fail.log"
+        log_p = ws / log_rel
+        log_p.parent.mkdir(parents=True, exist_ok=True)
+        log_p.write_text("./pkg/sib.go:12:5: undefined: HelperInProgress\n", encoding="utf-8")
+        bundle_sib = {"sibling_excluded_files": ["pkg/sib.go"]}
+        gate_sib_fail = {
+            "hard_non_cmd_failures": [],
+            "failures": ["go test failed"],
+            "cmd_results": [{"exit_code": 1, "summary": "build failed", "log_path": log_rel}],
+        }
+        assert _detect_transient_sibling_gate_interference(gate_sib_fail, bundle_sib, {"pkg/mine.go"}, ws=ws) == ["pkg/sib.go"]
+        assert _detect_transient_sibling_gate_interference(
+            {**gate_sib_fail, "hard_non_cmd_failures": ["secret"]}, bundle_sib, {"pkg/mine.go"}, ws=ws
+        ) == []
+        log_p.write_text("./pkg/sib.go:12:5: err\n./pkg/mine.go:9:1: err\n", encoding="utf-8")
+        assert _detect_transient_sibling_gate_interference(gate_sib_fail, bundle_sib, {"pkg/mine.go"}, ws=ws) == []
+
+    # 39c E2E: transient sibling failure auto-retries once and passes with 0 bounce-back / 0 Surgeon
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        _write_sib(ws, "sib-transient", planned=["pkg/sib.go"], owned=["pkg/sib.go"], status="IMPLEMENTING")
+        marker = ws / ".handoff" / "retry_marker"
+        flaky_cmd = (
+            f"python3 -c \"import pathlib, sys; m=pathlib.Path('{marker}'); "
+            "sys.exit(0) if m.exists() else (m.write_text('1'), print('pkg/sib.go:12:5: syntax error', file=sys.stderr), sys.exit(1))\""
+        )
+        work_calls_39c = {"n": 0}
+        surgeon_calls_39c = {"n": 0}
+
+        class TransientAgent39c:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+                self.conversation_id = f"s39c-{id(self)}"
+
+            def __await__(self):
+                async def _oneshot():
+                    if "Surgeon" in self.role:
+                        surgeon_calls_39c["n"] += 1
+                    return {"commit_type": "feat", "scope": "pkg", "subject": "完成改动", "body": ""}
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role:
+                        work_calls_39c["n"] += 1
+                        # Sibling writes half-baked file DURING our Work window (after Phase 0 git_baseline)
+                        (ws / "pkg").mkdir(parents=True, exist_ok=True)
+                        (ws / "pkg" / "sib.go").write_text("package pkg\n// partial write\n", encoding="utf-8")
+                        (ws / "app.py").write_text("def greet() -> str:\n    return '39c'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "done 39c"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                    }
+                return _turn()
+
+        _, logs_39c = _exec_workflow(
+            {
+                "task_id": "t39c-retry",
+                "requirement": "Transient sibling compile error retry",
+                "plan_content": "# Plan\n- AC-1: retry once on sibling error\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": [flaky_cmd],
+                "full_verify_commands": [flaky_cmd],
+                "sibling_gate_retry_delay_seconds": 0.05,
+                "tier": "M",
+                "profile": "balanced",
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            TransientAgent39c,
+        )
+        assert work_calls_39c["n"] == 1, work_calls_39c
+        assert surgeon_calls_39c["n"] == 0, surgeon_calls_39c
+        assert any("TRANSIENT_SIBLING_RETRY" in l and "pkg/sib.go" in l for l in logs_39c), logs_39c
+
+    # 39c E2E #2: Surgeon prompt MUST inject active sibling_excluded_files prohibition
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        _write_sib(ws, "sib-guard", planned=["pkg/sib.go"], owned=["pkg/sib.go"], status="IMPLEMENTING")
+        surgeon_prompts_39c: list[str] = []
+
+        class SurgeonGuardAgent39c:
+            def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                self.prompt = prompt
+                self.role = role
+                self.model = model
+                self.conversation_id = f"sg39c-{id(self)}"
+
+            def __await__(self):
+                async def _oneshot():
+                    if "Surgeon" in self.role:
+                        surgeon_prompts_39c.append(self.prompt or "")
+                        return {
+                            "root_cause": "app.py syntax error",
+                            "target_files": ["app.py"],
+                            "fix_steps": ["fix app.py"],
+                            "failure_category": "code_defect",
+                            "env_blocker_commands": [],
+                        }
+                    return {"commit_type": "fix", "scope": "app", "subject": "修复报错", "body": ""}
+                return _oneshot().__await__()
+
+            def __call__(self, prompt, schema=None):
+                async def _turn():
+                    if "Work Agent" in self.role or "LocalGateFix" in self.role:
+                        (ws / "pkg").mkdir(parents=True, exist_ok=True)
+                        (ws / "pkg" / "sib.go").write_text("package pkg\n", encoding="utf-8")
+                        if len(surgeon_prompts_39c) == 0:
+                            (ws / "app.py").write_text("def greet( -> str:\n", encoding="utf-8")
+                        else:
+                            (ws / "app.py").write_text("def greet() -> str:\n    return 'fixed'\n", encoding="utf-8")
+                        return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "try"}
+                    return {
+                        "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                    }
+                return _turn()
+
+        _exec_workflow(
+            {
+                "task_id": "t39c-surgeon-guard",
+                "requirement": "Surgeon must see sibling exclusion guard",
+                "plan_content": "# Plan\n- AC-1: guard surgeon prompt\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -m py_compile app.py"],
+                "full_verify_commands": ["python3 -m py_compile app.py"],
+                "sibling_gate_retry_delay_seconds": 0,
+                "tier": "M",
+                "profile": "balanced",
+                "auto_commit": False,
+                "auto_push": False,
+                "auto_cleanup": False,
+            },
+            ws,
+            SurgeonGuardAgent39c,
+        )
+        assert surgeon_prompts_39c, "expected Surgeon escalation"
+        assert "pkg/sib.go" in surgeon_prompts_39c[0] and "sib-guard" in surgeon_prompts_39c[0] and "严禁建议" in surgeon_prompts_39c[0], surgeon_prompts_39c[0]
+
+    # 39d (AC-4): Workflow & MCP dual-end parity for cleaned untracked artifacts and equivalent shared files
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws = Path(tmpdir)
+        _init_temp_git_repo(ws)
+        (ws / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n", encoding="utf-8")
+        subprocess.run(["git", "add", "go.mod"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "chore: add go.mod"], cwd=str(ws), check=True)
+
+        # Modify go.mod identically across current task and two stable siblings
+        (ws / "go.mod").write_text("module example.com/demo\n\ngo 1.23\n", encoding="utf-8")
+        gomod_h = _hash_workspace_file(ws, "go.mod")
+        (ws / "app.py").write_text("def greet() -> str:\n    return '39d'\n", encoding="utf-8")
+        app_h = _hash_workspace_file(ws, "app.py")
+        # Create and delete an untracked build artifact `server`
+        (ws / "server").write_bytes(b"\x7fELFbuild")
+        srv_h = _hash_workspace_file(ws, "server")
+        (ws / "server").unlink()
+
+        _write_sib(ws, "sib-approved", planned=["go.mod", "b.py"], owned=["go.mod"], owned_hashes={"go.mod": gomod_h}, status="APPROVED")
+        _write_sib(ws, "sib-blocked", planned=["go.mod", "c.py"], owned=["go.mod"], owned_hashes={"go.mod": gomod_h}, status="APPROVED", closeout_status="BLOCKED_CONCURRENT_CONFLICT")
+
+        iso_wf = _resolve_concurrent_isolation_wf(
+            ws,
+            ["app.py", "go.mod"],
+            current_task_id="t39d",
+            planned_files=["app.py", "go.mod"],
+            owned_files=["app.py", "go.mod", "server"],
+            owned_file_hashes={"app.py": app_h, "go.mod": gomod_h, "server": srv_h},
+        )
+        iso_mcp = _resolve_concurrent_isolation_mcp(
+            ws,
+            ["app.py", "go.mod"],
+            current_task_id="t39d",
+            planned_files=["app.py", "go.mod"],
+            owned_files=["app.py", "go.mod", "server"],
+            owned_file_hashes={"app.py": app_h, "go.mod": gomod_h, "server": srv_h},
+        )
+        for tag, iso in (("wf", iso_wf), ("mcp", iso_mcp)):
+            assert iso["sibling_conflict_files"] == [], f"{tag}: {iso}"
+            assert iso["externally_modified_task_files"] == [], f"{tag}: {iso}"
+            assert iso["equivalent_shared_files"] == ["go.mod"], f"{tag}: {iso}"
+            assert iso["cleaned_untracked_owned_files"] == ["server"], f"{tag}: {iso}"
+
+        # Reverse 1: HEAD-tracked file deleted externally -> MUST hard block
+        (ws / "tracked_tmp.py").write_text("X = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "tracked_tmp.py"], cwd=str(ws), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "chore: tracked_tmp"], cwd=str(ws), check=True)
+        tracked_h = _hash_workspace_file(ws, "tracked_tmp.py")
+        (ws / "tracked_tmp.py").unlink()
+        for tag, fn in (("wf", _resolve_concurrent_isolation_wf), ("mcp", _resolve_concurrent_isolation_mcp)):
+            iso_r1 = fn(
+                ws, ["app.py"], current_task_id="t39d",
+                planned_files=["app.py"], owned_files=["app.py", "tracked_tmp.py"],
+                owned_file_hashes={"app.py": app_h, "tracked_tmp.py": tracked_h},
+            )
+            assert iso_r1["externally_modified_task_files"] == ["tracked_tmp.py"], f"{tag}: {iso_r1}"
+            assert iso_r1["cleaned_untracked_owned_files"] == [], f"{tag}: {iso_r1}"
+
+        # Reverse 2: planned_files entry deleted externally -> MUST hard block even if untracked
+        (ws / "planned_new.py").write_text("P = 1\n", encoding="utf-8")
+        pn_h = _hash_workspace_file(ws, "planned_new.py")
+        (ws / "planned_new.py").unlink()
+        for tag, fn in (("wf", _resolve_concurrent_isolation_wf), ("mcp", _resolve_concurrent_isolation_mcp)):
+            iso_r2 = fn(
+                ws, ["app.py"], current_task_id="t39d",
+                planned_files=["app.py", "planned_new.py"], owned_files=["app.py", "planned_new.py"],
+                owned_file_hashes={"app.py": app_h, "planned_new.py": pn_h},
+            )
+            assert iso_r2["externally_modified_task_files"] == ["planned_new.py"], f"{tag}: {iso_r2}"
+
+        # Reverse 3: sibling hash mismatch -> MUST hard block
+        _write_sib(ws, "sib-approved", planned=["go.mod"], owned=["go.mod"], owned_hashes={"go.mod": "deadbeef"}, status="APPROVED")
+        for tag, fn in (("wf", _resolve_concurrent_isolation_wf), ("mcp", _resolve_concurrent_isolation_mcp)):
+            iso_r3 = fn(
+                ws, ["app.py", "go.mod"], current_task_id="t39d",
+                planned_files=["app.py", "go.mod"], owned_files=["app.py", "go.mod"],
+                owned_file_hashes={"app.py": app_h, "go.mod": gomod_h},
+            )
+            assert iso_r3["sibling_conflict_files"] == ["go.mod"], f"{tag}: {iso_r3}"
+
+        # Reverse 4: sibling still editing (IMPLEMENTING) even with matching hash -> MUST hard block
+        _write_sib(ws, "sib-approved", planned=["go.mod"], owned=["go.mod"], owned_hashes={"go.mod": gomod_h}, status="IMPLEMENTING")
+        for tag, fn in (("wf", _resolve_concurrent_isolation_wf), ("mcp", _resolve_concurrent_isolation_mcp)):
+            iso_r4 = fn(
+                ws, ["app.py", "go.mod"], current_task_id="t39d",
+                planned_files=["app.py", "go.mod"], owned_files=["app.py", "go.mod"],
+                owned_file_hashes={"app.py": app_h, "go.mod": gomod_h},
+            )
+            assert iso_r4["sibling_conflict_files"] == ["go.mod"], f"{tag}: {iso_r4}"
+
+        # Reverse 5: sibling missing hash -> MUST hard block
+        _write_sib(ws, "sib-approved", planned=["go.mod"], owned=["go.mod"], owned_hashes={}, status="APPROVED")
+        for tag, fn in (("wf", _resolve_concurrent_isolation_wf), ("mcp", _resolve_concurrent_isolation_mcp)):
+            iso_r5 = fn(
+                ws, ["app.py", "go.mod"], current_task_id="t39d",
+                planned_files=["app.py", "go.mod"], owned_files=["app.py", "go.mod"],
+                owned_file_hashes={"app.py": app_h, "go.mod": gomod_h},
+            )
+            assert iso_r5["sibling_conflict_files"] == ["go.mod"], f"{tag}: {iso_r5}"
+
+        # Reverse 6: active editing status + stale closeout.status (even with matching hash & engine_active=False) -> MUST hard block
+        _write_sib(ws, "sib-approved", planned=["go.mod", "b.py"], owned=["go.mod"], owned_hashes={"go.mod": gomod_h}, status="APPROVED")
+        for active_st, stale_co in (
+            ("PLANNING", "BLOCKED_CONCURRENT_CONFLICT"),
+            ("READY_FOR_IMPL", "AWAITING_P2_DECISION"),
+            ("IMPLEMENTING", "BLOCKED_CONCURRENT_CONFLICT"),
+            ("FIXING", "AWAITING_P2_DECISION"),
+            ("REVIEWING", "AWAITING_P2_DECISION"),
+            ("READY_FOR_REVIEW", "BLOCKED_CONCURRENT_CONFLICT"),
+            ("CHANGES_REQUESTED", "AWAITING_P2_DECISION"),
+        ):
+            _write_sib(
+                ws, "sib-blocked", planned=["go.mod", "c.py"], owned=["go.mod"],
+                owned_hashes={"go.mod": gomod_h}, status=active_st, closeout_status=stale_co, engine_active=False,
+            )
+            for tag, fn in (("wf", _resolve_concurrent_isolation_wf), ("mcp", _resolve_concurrent_isolation_mcp)):
+                iso_r6 = fn(
+                    ws, ["app.py", "go.mod"], current_task_id="t39d",
+                    planned_files=["app.py", "go.mod"], owned_files=["app.py", "go.mod"],
+                    owned_file_hashes={"app.py": app_h, "go.mod": gomod_h},
+                )
+                assert iso_r6["sibling_conflict_files"] == ["go.mod"], f"{tag} ({active_st}/{stale_co}): {iso_r6}"
+                assert iso_r6["equivalent_shared_files"] == [], f"{tag} ({active_st}/{stale_co}): {iso_r6}"
+
+        # Reverse 7: engine_active=True even with stable APPROVED status & matching hash -> MUST hard block
+        _write_sib(
+            ws, "sib-blocked", planned=["go.mod", "c.py"], owned=["go.mod"],
+            owned_hashes={"go.mod": gomod_h}, status="APPROVED", closeout_status="BLOCKED_CONCURRENT_CONFLICT", engine_active=False,
+        )
+        for st_val, co_val in (("APPROVED", ""), ("AWAITING_P2_DECISION", "AWAITING_P2_DECISION"), ("APPROVED", "BLOCKED_CONCURRENT_CONFLICT")):
+            _write_sib(
+                ws, "sib-approved", planned=["go.mod", "b.py"], owned=["go.mod"],
+                owned_hashes={"go.mod": gomod_h}, status=st_val, closeout_status=co_val, engine_active=True,
+            )
+            for tag, fn in (("wf", _resolve_concurrent_isolation_wf), ("mcp", _resolve_concurrent_isolation_mcp)):
+                iso_r7 = fn(
+                    ws, ["app.py", "go.mod"], current_task_id="t39d",
+                    planned_files=["app.py", "go.mod"], owned_files=["app.py", "go.mod"],
+                    owned_file_hashes={"app.py": app_h, "go.mod": gomod_h},
+                )
+                assert iso_r7["sibling_conflict_files"] == ["go.mod"], f"{tag} (engine_active=True, {st_val}/{co_val}): {iso_r7}"
+                assert iso_r7["equivalent_shared_files"] == [], f"{tag} (engine_active=True, {st_val}/{co_val}): {iso_r7}"
+
+        # Restore matching stable siblings & test MCP finalize_workflow succeeds cleanly
+        _write_sib(ws, "sib-approved", planned=["go.mod", "b.py"], owned=["go.mod"], owned_hashes={"go.mod": gomod_h}, status="APPROVED")
+        (ws / ".handoff" / "t39d").mkdir(parents=True, exist_ok=True)
+        (ws / ".handoff" / "t39d" / "state.json").write_text(json.dumps({
+            "task_id": "t39d",
+            "status": "APPROVED",
+            "plan_contract": {"planned_files": ["app.py", "go.mod"]},
+            "owned_files": ["app.py", "go.mod", "server"],
+            "owned_file_hashes": {"app.py": app_h, "go.mod": gomod_h, "server": srv_h},
+            "git_baseline": {"is_git_repo": True, "initial_dirty_files": ["pre_dirty.txt"]},
+            "last_impl": {"summary": "ok"},
+        }), encoding="utf-8")
+        res_fin = mcp_mod.tool_finalize_workflow({
+            "workspace_path": str(ws),
+            "task_id": "t39d",
+            "commit_message": "feat(mod): 等价共享文件放行",
+            "auto_commit": True,
+            "auto_push": False,
+            "auto_cleanup": False,
+        })
+        assert res_fin["ok"] is True and res_fin["status"] == "COMPLETED", res_fin
+        assert res_fin["equivalent_shared_files"] == ["go.mod"], res_fin
+        assert res_fin["cleaned_untracked_owned_files"] == ["server"], res_fin
+
+    # 39d-githead (P2-1): _is_path_in_git_head fail-closed parity (Workflow & MCP)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ws_committed = Path(tmpdir) / "committed"
+        ws_committed.mkdir()
+        _init_temp_git_repo(ws_committed)
+        (ws_committed / "tracked.py").write_text("X = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "tracked.py"], cwd=str(ws_committed), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "chore: tracked"], cwd=str(ws_committed), check=True)
+        (ws_committed / "untracked.py").write_text("U = 1\n", encoding="utf-8")
+
+        ws_unborn = Path(tmpdir) / "unborn"
+        ws_unborn.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(ws_unborn), check=True)
+
+        ws_nongit = Path(tmpdir) / "nongit"
+        ws_nongit.mkdir()
+
+        for tag, fn in (("wf", _is_path_in_git_head_wf), ("mcp", _is_path_in_git_head_mcp)):
+            # Positive: committed repo tracked vs untracked
+            assert fn(ws_committed, "tracked.py") is True, f"{tag}: tracked file must return True"
+            assert fn(ws_committed, "untracked.py") is False, f"{tag}: untracked file must return False"
+            # Positive: real unborn Git repo (no commits yet) -> False
+            assert fn(ws_unborn, "anything.py") is False, f"{tag}: unborn repo must return False"
+            # Negative (fail-closed): non-git directory -> True
+            assert fn(ws_nongit, "anything.py") is True, f"{tag}: non-git dir must fail closed (True)"
+
+        # Negative (fail-closed): mocked git failures/timeouts -> True
+        orig_wf_raw = wf_ns["_run_git_raw"]
+        orig_mcp_raw = mcp_mod._run_git_raw
+        fail_closed_cases = [
+            ("timeout_head", lambda _ws, args, timeout=30: (1, "", "Command timed out after 10 seconds")),
+            ("missing_git_127", lambda _ws, args, timeout=30: (127, "", "git binary not found")),
+            ("other_error_2", lambda _ws, args, timeout=30: (2, "", "unexpected git error")),
+            (
+                "rc128_not_inside_wt",
+                lambda _ws, args, timeout=30: (
+                    (128, "", "fatal: corrupt") if args[0] == "rev-parse" and "--verify" in args
+                    else (128, "", "fatal: not a git repository")
+                ),
+            ),
+            (
+                "rc128_detached_head",
+                lambda _ws, args, timeout=30: (
+                    (128, "", "fatal: Needed a single revision") if "--verify" in args
+                    else (0, "true\n", "") if "--is-inside-work-tree" in args
+                    else (1, "", "")
+                ),
+            ),
+            (
+                "rc128_show_ref_timeout",
+                lambda _ws, args, timeout=30: (
+                    (128, "", "fatal: Needed a single revision") if "--verify" in args and "HEAD" in args
+                    else (0, "true\n", "") if "--is-inside-work-tree" in args
+                    else (0, "refs/heads/main\n", "") if args[0] == "symbolic-ref"
+                    else (1, "", "Command timed out")
+                ),
+            ),
+            (
+                "rc128_show_ref_exists",
+                lambda _ws, args, timeout=30: (
+                    (128, "", "fatal: Needed a single revision") if "--verify" in args and "HEAD" in args
+                    else (0, "true\n", "") if "--is-inside-work-tree" in args
+                    else (0, "refs/heads/main\n", "") if args[0] == "symbolic-ref"
+                    else (0, "", "")
+                ),
+            ),
+            (
+                "ls_tree_error",
+                lambda _ws, args, timeout=30: (
+                    (0, "abc123\n", "") if args[0] == "rev-parse"
+                    else (1, "", "Command timed out")
+                ),
+            ),
+        ]
+        try:
+            for case_name, fake_raw in fail_closed_cases:
+                wf_ns["_run_git_raw"] = fake_raw
+                mcp_mod._run_git_raw = fake_raw
+                assert _is_path_in_git_head_wf(ws_committed, "tracked.py") is True, f"wf {case_name} must fail closed"
+                assert _is_path_in_git_head_mcp(ws_committed, "tracked.py") is True, f"mcp {case_name} must fail closed"
+        finally:
+            wf_ns["_run_git_raw"] = orig_wf_raw
+            mcp_mod._run_git_raw = orig_mcp_raw
+
+    # 39e (AC-5): use_slim_agents=True bypasses Prefix Cache Guard on P2 Work downgrade; False preserves it
+    for slim_flag, expect_downgrade, expect_action in (
+        (True, True, "bypass_guard_slim"),
+        (False, False, "skip_downgrade"),
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            _init_temp_git_repo(ws)
+            tid_e = f"t39e-slim-{int(slim_flag)}"
+            tdir_e = ws / ".handoff" / tid_e
+            tdir_e.mkdir(parents=True, exist_ok=True)
+            (tdir_e / "01-plan-handoff.md").write_text("# Plan\n- AC-1: p2 downgrade guard\n", encoding="utf-8")
+            (ws / "app.py").write_text("def greet() -> str:\n    return 'v1'\n", encoding="utf-8")
+            now_ep = time.time()
+            (tdir_e / "state.json").write_text(json.dumps({
+                "task_id": tid_e,
+                "status": "APPROVED",
+                "tier": "M",
+                "profile": "balanced",
+                "round": 1,
+                "model_display_names": {
+                    "planner": "Gemini Helium (High)",
+                    "implementer": "Gemini Helium (High)",
+                    "reviewer": "Gemini Neon (High)",
+                    "p2_reviewer": "Gemini Neon (Medium)",
+                },
+                "model_last_active_at": {"Gemini Helium (High)": now_ep},
+                "plan_contract": {
+                    "planned_files": ["app.py"],
+                    "fast_verify_commands": ["python3 -c 'print(1)'"],
+                    "full_verify_commands": ["python3 -c 'print(1)'"],
+                },
+                "last_review": {
+                    "round": 1,
+                    "verdict": "APPROVED",
+                    "p0_count": 0,
+                    "p1_count": 0,
+                    "p2_count": 1,
+                    "p2_issues": ["[Standards] `app.py:1` 补 docstring"],
+                },
+                "artifacts": {"impl_handoffs": [], "reviews": [], "diffs": []},
+            }), encoding="utf-8")
+
+            class SlimGuardAgent39e:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = f"s39e-{id(self)}"
+
+                def __await__(self):
+                    async def _os():
+                        return {"commit_type": "style", "scope": "app", "subject": "补 docstring", "body": ""}
+                    return _os().__await__()
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Hi.\"\"\"\n    return 'v1'\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "", "summary": "p2 done"}
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        }
+                    return _turn()
+
+            _, logs_39e = _exec_workflow(
+                {
+                    "task_id": tid_e,
+                    "p2_fix_all": True,
+                    "use_slim_agents": slim_flag,
+                    "tier": "M",
+                    "profile": "balanced",
+                    "auto_commit": False,
+                    "auto_push": False,
+                    "auto_cleanup": False,
+                },
+                ws,
+                SlimGuardAgent39e,
+            )
+            st_e = _read_state(ws, tid_e)
+            assert st_e["p2_work_downgraded"] is expect_downgrade, st_e
+            decisions = st_e["metrics"]["prefix_cache_decisions"]
+            assert any(d.get("stage") == "p2_work_downgrade" and d.get("action") == expect_action for d in decisions), decisions
+            if slim_flag:
+                assert any("bypassed Prefix Cache Guard under use_slim_agents=True" in l for l in logs_39e), logs_39e
+            else:
+                assert st_e["p2_work_downgrade_reason"] == "skipped_warm_prefix_cache", st_e
+
+    # 39f (AC-6): auto_fix_p2_max_items default=0, invalid clamp, <=N inline warm 1-pass closeout, >N pause
+    assert _parse_non_negative_int(-3) == 0
+    assert _parse_non_negative_int("bad") == 0
+    assert _parse_non_negative_int(True) == 0
+    assert _parse_non_negative_int(None) == 0
+    assert _parse_non_negative_int(2) == 2
+
+    def _run_auto_p2_case(max_items_arg, p2_list: list[str], *, break_gate_on_p2: bool = False):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            _init_temp_git_repo(ws)
+            counts = {"work": 0, "rev": 0, "rev_cids": []}
+
+            class AutoP2Agent39f:
+                def __init__(self, prompt=None, schema=None, role="", type_name="self", workspace="inherit", model=None):
+                    self.role = role
+                    self.model = model
+                    self.conversation_id = f"s39f-{id(self)}"
+
+                def __await__(self):
+                    async def _os():
+                        if "Surgeon" in self.role:
+                            return {
+                                "root_cause": "broken syntax in app.py",
+                                "target_files": ["app.py"],
+                                "fix_steps": ["fix syntax"],
+                                "failure_category": "code_defect",
+                                "env_blocker_commands": [],
+                            }
+                        return {"commit_type": "feat", "scope": "app", "subject": "完成功能与 P2 优化", "body": ""}
+                    return _os().__await__()
+
+                def __call__(self, prompt, schema=None):
+                    async def _turn():
+                        if "Work Agent" in self.role:
+                            counts["work"] += 1
+                            if counts["work"] == 1:
+                                (ws / "app.py").write_text("def greet() -> str:\n    return 'r1'\n", encoding="utf-8")
+                                return {"round": 1, "tests_passed": True, "impl_markdown": "", "summary": "r1"}
+                            if break_gate_on_p2:
+                                (ws / "app.py").write_text("def greet( -> str:\n", encoding="utf-8")
+                            else:
+                                (ws / "app.py").write_text("def greet() -> str:\n    \"\"\"Greet.\"\"\"\n    return 'p2'\n", encoding="utf-8")
+                            return {"round": 2, "tests_passed": True, "impl_markdown": "", "summary": "auto p2"}
+                        counts["rev"] += 1
+                        counts["rev_cids"].append(self.conversation_id)
+                        # Always emit 1 minor P2 on auto re-review too, verifying loop terminates after 1 pass!
+                        p2_out = [{"location": "app.py:1", "title": "minor note", "evidence": "style", "fix_criteria": "optional"}]
+                        if counts["rev"] == 1:
+                            p2_out = [
+                                {
+                                    "location": f"app.py:{1 + i * 80}",
+                                    "title": t,
+                                    "evidence": f"distinct evidence {t}",
+                                    "fix_criteria": f"apply polish {t}",
+                                }
+                                for i, t in enumerate(p2_list)
+                            ]
+                        return {
+                            "standards": {"axis": "standards", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": p2_out, "markdown_report": "", "summary": "ok"},
+                            "spec": {"axis": "spec", "passed": True, "p0_issues": [], "p1_issues": [], "p2_issues": [], "markdown_report": "", "summary": "ok"},
+                        }
+                    return _turn()
+
+            wf_args = {
+                "task_id": "t39f",
+                "requirement": "Test auto_fix_p2_max_items",
+                "plan_content": "# Plan\n- AC-1: greet\n",
+                "planned_files": ["app.py"],
+                "fast_verify_commands": ["python3 -m py_compile app.py"],
+                "full_verify_commands": ["python3 -m py_compile app.py"],
+                "tier": "M",
+                "profile": "balanced",
+                "auto_commit": True,
+                "auto_push": False,
+                "auto_cleanup": False,
+            }
+            if max_items_arg is not None:
+                wf_args["auto_fix_p2_max_items"] = max_items_arg
+            _, logs_f = _exec_workflow(wf_args, ws, AutoP2Agent39f)
+            return _read_state(ws, "t39f"), counts, logs_f
+
+    # Default (0) pauses
+    st_def, cnt_def, _ = _run_auto_p2_case(None, ["doc1"])
+    assert st_def["context_policy"]["auto_fix_p2_max_items"] == 0
+    assert st_def["closeout"]["status"] == "AWAITING_P2_DECISION", st_def["closeout"]
+    assert cnt_def["work"] == 1 and cnt_def["rev"] == 1, cnt_def
+
+    # Negative clamps to 0 and pauses
+    st_neg, cnt_neg, _ = _run_auto_p2_case(-2, ["doc1"])
+    assert st_neg["context_policy"]["auto_fix_p2_max_items"] == 0
+    assert st_neg["closeout"]["status"] == "AWAITING_P2_DECISION", st_neg["closeout"]
+    assert cnt_neg["work"] == 1, cnt_neg
+
+    # > max_items pauses
+    st_over, cnt_over, _ = _run_auto_p2_case(1, ["doc1", "doc2"])
+    assert st_over["closeout"]["status"] == "AWAITING_P2_DECISION", st_over["closeout"]
+    assert cnt_over["work"] == 1 and not st_over.get("auto_p2_fix_executed"), cnt_over
+
+    # <= max_items executes 1 warm pass, reuses reviewer session, auto-closes out (no infinite loop!)
+    st_auto, cnt_auto, logs_auto = _run_auto_p2_case(2, ["doc1"])
+    assert st_auto.get("auto_p2_fix_executed") is True, st_auto
+    assert st_auto["closeout"]["status"] == "COMPLETED" and st_auto["closeout"]["committed"] is True, st_auto["closeout"]
+    assert cnt_auto["work"] == 2 and cnt_auto["rev"] == 2, cnt_auto
+    assert len(set(cnt_auto["rev_cids"])) == 1, cnt_auto["rev_cids"]
+    assert any("Auto P2 Fix" in l for l in logs_auto), logs_auto
+
+    # Gate failure during auto P2 fix must NOT auto-commit
+    st_brk, cnt_brk, _ = _run_auto_p2_case(2, ["doc1"], break_gate_on_p2=True)
+    assert st_brk["closeout"]["status"] == "SKIPPED_NOT_APPROVED" and st_brk["closeout"]["committed"] is False, st_brk["closeout"]
+    assert cnt_brk["work"] >= 2, cnt_brk
+
+
 def main() -> None:
     errors = validate_structure()
     if errors:
@@ -12713,6 +13485,9 @@ def main() -> None:
 
     run_workflow_concurrent_session_isolation_tests()
     print("38. Workflow E2E (concurrent session isolation: owned_files/hashes, sibling & external exclusion, P2/LocalGateFix inheritance, BLOCKED_CONCURRENT_CONFLICT & MCP finalize): PASS")
+
+    run_workflow_audit_12sessions_5opts_tests()
+    print("39. Workflow E2E (12-session audit 5 opts: SKILL path, local gate override, Surgeon sibling guard & transient retry, cleaned untracked & equivalent shared parity, slim Prefix Cache Guard bypass & auto_fix_p2_max_items): PASS")
 
 
 if __name__ == "__main__":

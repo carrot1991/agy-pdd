@@ -47,7 +47,8 @@
 | | `local_gate_parallel_grace_seconds` | `10.0` | `local_gate_mode="auto"` 下额外全量命令的同步等待宽限秒数 |
 | | `local_gate_timeout_seconds` / `full_verify_timeout_seconds` / `max_gate_retries` | `90` / `240` / `2` | 快门禁单命令超时（`90s`）、全量门禁单命令超时（`240s`，解耦慢测试避免 `go test -race`/`mvn test` 等健康全量套件误超时；仅显式传 `local_gate_timeout_seconds` 时向后兼容同值生效，续跑自动继承）及连续门禁失败触发 Surgeon / 终止上限 |
 | | `enable_static_ast_gate` | `True` | Phase 3.5 0-Token 静态 AST 规范门禁（检查裸 `except:`、静默吞异常、未脱敏密钥输出；`skip_impl=True` 自动并入评审报告） |
-| | `enable_local_gate_env_blocker_memory` | `True` | 宿主机只读/外部环境阻塞经独立 Surgeon 核验后按指纹跨轮记忆，新增回归立即打回（`lean` 不免审） |
+| | `enable_local_gate_env_blocker_memory` | `True` | 宿主机只读/外部环境阻塞经独立 Surgeon 核验后按指纹跨轮记忆，新增回归立即打回（`lean` 不免审）；确定性本地门禁全绿时自动覆盖过时的 `tests_passed=False` 自报值并保留 `impl_reported_failed=True` 遥测 |
+| | `sibling_gate_retry_delay_seconds` | `10.0` | 活跃兄弟文件引发同包瞬态编译失败（日志命中 `sibling_excluded_files` 且不命中本任务范围、且无非命令硬失败）时，打回/升级 Surgeon 前至多 1 次短退避自动重试秒数（`<= 0` 关闭） |
 | | `inline_diff_max_bytes` | `45000` | 内联 Diff 上限（超限时优先内联生产代码） |
 | | `new_file_inline_max_chars` | `24000` | 新增未跟踪文件防双重读阈值（`<=24k` 标 `COMPLETE` 完整内联禁重读，`>24k` 仅输出符号大纲索引） |
 | | `prod_func_context_max_chars` | `16000` | Phase 4 0-Token 生产变更函数完整体预注入预算（`<= 0` 关闭） |
@@ -77,8 +78,9 @@
 | | `target_range_max_total_chars` | `38000` | Work R1 `target_ranges` 0-Token 预注入总字符预算（支持两阶段余量小文件 `COMPLETE` 合并） |
 | | `target_range_coalesce_max_lines` | `260` | 小型生产文件在预算余量内整文件合并并标注 `COMPLETE` 的行数上限（`<= 0` 关闭） |
 | | `work_callee_max_total_chars` | `10000` | Work R1 独立预算预注入只读依赖契约（合并 Planner `callee_ranges` 与 AST 同仓导入兜底，`<= 0` 关闭） |
-| | `p2_light_work_max_items` | `2` | 轻量 `p2_fix_mode` 续跑（选修 `<= 2` 项、非 `quality`、无显式覆盖）自动降档 `Helium Medium` 锁模（`<= 0` 关闭全部 P2 降档） |
+| | `p2_light_work_max_items` | `2` | 轻量 `p2_fix_mode` 续跑（选修 `<= 2` 项、非 `quality`、无显式覆盖）自动降档 `Helium Medium` 锁模（`<= 0` 关闭全部 P2 降档；`use_slim_agents=True` 时解除 Prefix Cache Guard 拦截直接降档） |
 | | `p2_light_work_localized_max_items` | `4` | `3–4` 项单点微调 P2（精确行号、`<=30` 行跨度、生产文件 `<=3`、无重构/并发高危词）自动降档 `Helium Medium` 上限 |
+| | `auto_fix_p2_max_items` | `0` | 可选热缓存直通 P2 闭环阈值（整数，默认 `0` 关闭，非法/负值安全钳位为 `0`；`> 0` 且常规评审达成 `APPROVED && P0=0 && P1=0 && 0 < P2 <= N` 时在当前运行内执行 1 轮热缓存 P2 修复与增量复审，通过后直接进入 Phase 6 收尾；超阈值仍暂停 `AWAITING_P2_DECISION`） |
 | | `standards_max_chars` / `work_standards_max_chars` / `recheck_standards_max_chars` | `18000` / `8000` / `4000` | 按角色分级的仓库规范摘要字符预算（Planner/Standards `18k`、Work R1 `8k`、Spec/复审/`p2_fix_mode` `4k`；低优文档恒为单行索引） |
 | | `requirement_passthrough_max_chars` | `6000` | 向 Plan Critic、Work Agent 与双轴评审前缀静态透传原始用户需求的字符预算（超长时自动保留后文显式签名/常量/契约行，防 Planner 缩写导致签名衰减，`<= 0` 关闭） |
 | **P2 与收尾** | `p2_fix_all` / `p2_fix_items` | `False` / `[]` | P2 顺手修复续跑闭环（支持 1-based 序号、`P2-N` 与文本匹配） |

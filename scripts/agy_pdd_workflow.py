@@ -1302,17 +1302,70 @@ def _snapshot_workspace_dirty_hashes(ws: Path) -> dict[str, str]:
     return {p: _hash_workspace_file(ws, p) for p in sorted(paths)}
 
 
-def _collect_sibling_task_claims(ws: Path, current_task_id: str | None = None) -> dict[str, list[str]]:
-    """Scan active sibling .handoff/*/state.json dirs and map claimed paths -> sorted sibling task IDs."""
+_EQUIVALENT_STABLE_STATUSES = frozenset({"APPROVED", "AWAITING_P2_DECISION"})
+_EQUIVALENT_STABLE_CLOSEOUT_STATUSES = frozenset({"AWAITING_P2_DECISION", "BLOCKED_CONCURRENT_CONFLICT"})
+_EQUIVALENT_ACTIVE_STATUSES = frozenset({
+    "PLANNING",
+    "READY_FOR_IMPL",
+    "IMPLEMENTING",
+    "FIXING",
+    "REVIEWING",
+    "READY_FOR_REVIEW",
+    "CHANGES_REQUESTED",
+})
+
+
+def _parse_non_negative_int(val: object, default: int = 0) -> int:
+    """Parse an integer config value, clamping invalid, bool, or negative inputs to 0."""
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else 0
+
+
+def _is_path_in_git_head(ws: Path, norm_p: str) -> bool:
+    """Return True if norm_p exists in git HEAD (fail-closed True on unexpected git error)."""
+    if not shutil.which("git"):
+        return True
+    rc_h, _, _ = _run_git_raw(ws, ["rev-parse", "--verify", "HEAD"], timeout=10)
+    if rc_h != 0:
+        # Only return False when confirmed inside a Git work tree with an explicit unborn HEAD.
+        # Timeout (rc=1 with stderr), missing git (rc=127), or any other git error fails closed (True).
+        if rc_h == 128:
+            rc_wt, out_wt, _ = _run_git_raw(ws, ["rev-parse", "--is-inside-work-tree"], timeout=10)
+            if rc_wt == 0 and out_wt.strip().lower() == "true":
+                rc_sym, out_sym, _ = _run_git_raw(ws, ["symbolic-ref", "--quiet", "HEAD"], timeout=10)
+                ref_name = out_sym.strip()
+                if rc_sym == 0 and ref_name.startswith("refs/"):
+                    rc_sr, _, err_sr = _run_git_raw(
+                        ws, ["show-ref", "--verify", "--quiet", ref_name], timeout=10
+                    )
+                    if rc_sr == 1 and not err_sr.strip():
+                        return False
+        return True
+    rc_lt, out_lt, _ = _run_git_raw(ws, ["ls-tree", "--name-only", "HEAD", "--", norm_p], timeout=10)
+    if rc_lt != 0:
+        return True
+    return bool(out_lt.strip())
+
+
+def _collect_sibling_task_metadata(
+    ws: Path, current_task_id: str | None = None
+) -> tuple[dict[str, list[str]], dict[str, dict]]:
+    """Scan active sibling .handoff/*/state.json dirs and return (claims_map, sibling_meta_map)."""
     hroot = ws / ".handoff"
     if not hroot.is_dir():
-        return {}
+        return {}, {}
     cur_tid = str(current_task_id or "").strip()
     claim_map: dict[str, set[str]] = {}
+    sibling_meta: dict[str, dict] = {}
     try:
         children = sorted(hroot.iterdir(), key=lambda p: p.name)
     except OSError:
-        return {}
+        return {}, {}
     for child in children:
         if not child.is_dir():
             continue
@@ -1331,8 +1384,23 @@ def _collect_sibling_task_claims(ws: Path, current_task_id: str | None = None) -
         if cur_tid and sib_tid == cur_tid:
             continue
         closeout = sib_state.get("closeout")
-        if isinstance(closeout, dict) and closeout.get("committed") is True:
+        closeout_dict = closeout if isinstance(closeout, dict) else {}
+        if closeout_dict.get("committed") is True:
             continue
+        sib_raw_hashes = sib_state.get("owned_file_hashes")
+        sib_norm_hashes: dict[str, str] = {}
+        if isinstance(sib_raw_hashes, dict):
+            for hk, hv in sib_raw_hashes.items():
+                nhk = _normalize_rel_path(str(hk or ""))
+                if nhk and isinstance(hv, str):
+                    sib_norm_hashes[nhk] = hv
+        sibling_meta[child.name] = {
+            "task_id": sib_tid,
+            "status": str(sib_state.get("status") or "").strip().upper(),
+            "closeout_status": str(closeout_dict.get("status") or "").strip().upper(),
+            "engine_active": bool(sib_state.get("engine_active")),
+            "owned_file_hashes": sib_norm_hashes,
+        }
         plan_contract = sib_state.get("plan_contract")
         raw_sib_planned = plan_contract.get("planned_files") if isinstance(plan_contract, dict) else []
         sib_planned = raw_sib_planned if isinstance(raw_sib_planned, list) else []
@@ -1340,7 +1408,13 @@ def _collect_sibling_task_claims(ws: Path, current_task_id: str | None = None) -
         sib_owned = raw_sib_owned if isinstance(raw_sib_owned, list) else []
         for p in _normalize_task_file_list([*sib_planned, *sib_owned]):
             claim_map.setdefault(p, set()).add(child.name)
-    return {p: sorted(tids) for p, tids in sorted(claim_map.items())}
+    return {p: sorted(tids) for p, tids in sorted(claim_map.items())}, sibling_meta
+
+
+def _collect_sibling_task_claims(ws: Path, current_task_id: str | None = None) -> dict[str, list[str]]:
+    """Scan active sibling .handoff/*/state.json dirs and map claimed paths -> sorted sibling task IDs."""
+    claims, _ = _collect_sibling_task_metadata(ws, current_task_id)
+    return claims
 
 
 def _resolve_concurrent_isolation(
@@ -1353,17 +1427,25 @@ def _resolve_concurrent_isolation(
     owned_file_hashes: dict[str, str] | None = None,
 ) -> dict:
     """Isolate sibling/external concurrent files and detect shared conflicts or post-window tampering."""
-    sibling_claims = _collect_sibling_task_claims(ws, current_task_id)
+    sibling_claims, sibling_meta = _collect_sibling_task_metadata(ws, current_task_id)
     planned_set = set(_normalize_task_file_list(planned_files))
     tracking_enabled = owned_files is not None
     owned_set = set(_normalize_task_file_list(owned_files)) if tracking_enabled else set()
     current_scope_set = planned_set | owned_set
+    norm_owned_hashes: dict[str, str] = {}
+    if isinstance(owned_file_hashes, dict):
+        for rk, rv in owned_file_hashes.items():
+            nk = _normalize_rel_path(str(rk or ""))
+            if nk and isinstance(rv, str):
+                norm_owned_hashes[nk] = rv
 
     sibling_excluded: set[str] = set()
     sibling_excluded_map: dict[str, list[str]] = {}
     external_excluded: set[str] = set()
     sibling_conflicts: set[str] = set()
     sibling_conflict_map: dict[str, list[str]] = {}
+    equivalent_shared: set[str] = set()
+    equivalent_shared_map: dict[str, list[str]] = {}
 
     for raw_p in candidate_paths:
         norm_p = _normalize_rel_path(raw_p)
@@ -1373,8 +1455,28 @@ def _resolve_concurrent_isolation(
         in_current_scope = norm_p in current_scope_set
         if sib_owners:
             if in_current_scope:
-                sibling_conflicts.add(norm_p)
-                sibling_conflict_map[norm_p] = list(sib_owners)
+                disk_hash = _hash_workspace_file(ws, norm_p)
+                cur_owned_hash = norm_owned_hashes.get(norm_p, "")
+                valid_disk_hash = bool(disk_hash) and disk_hash not in ("deleted", "unreadable", "dir")
+                all_sibs_match = valid_disk_hash and cur_owned_hash == disk_hash and all(
+                    (
+                        isinstance(meta := sibling_meta.get(sid), dict)
+                        and meta.get("owned_file_hashes", {}).get(norm_p) == disk_hash
+                        and not meta.get("engine_active")
+                        and meta.get("status") not in _EQUIVALENT_ACTIVE_STATUSES
+                        and (
+                            meta.get("status") in _EQUIVALENT_STABLE_STATUSES
+                            or meta.get("closeout_status") in _EQUIVALENT_STABLE_CLOSEOUT_STATUSES
+                        )
+                    )
+                    for sid in sib_owners
+                )
+                if all_sibs_match:
+                    equivalent_shared.add(norm_p)
+                    equivalent_shared_map[norm_p] = list(sib_owners)
+                else:
+                    sibling_conflicts.add(norm_p)
+                    sibling_conflict_map[norm_p] = list(sib_owners)
             else:
                 sibling_excluded.add(norm_p)
                 sibling_excluded_map[norm_p] = list(sib_owners)
@@ -1382,19 +1484,28 @@ def _resolve_concurrent_isolation(
             external_excluded.add(norm_p)
 
     externally_modified: list[str] = []
-    if isinstance(owned_file_hashes, dict) and owned_file_hashes:
-        for raw_p, expected_hash in sorted(owned_file_hashes.items()):
-            norm_p = _normalize_rel_path(raw_p)
-            if not norm_p or not isinstance(expected_hash, str):
-                continue
-            if _hash_workspace_file(ws, norm_p) != expected_hash:
-                externally_modified.append(norm_p)
+    cleaned_untracked: list[str] = []
+    if norm_owned_hashes:
+        for norm_p, expected_hash in sorted(norm_owned_hashes.items()):
+            actual_hash = _hash_workspace_file(ws, norm_p)
+            if actual_hash != expected_hash:
+                if (
+                    actual_hash == "deleted"
+                    and norm_p not in planned_set
+                    and not _is_path_in_git_head(ws, norm_p)
+                ):
+                    cleaned_untracked.append(norm_p)
+                else:
+                    externally_modified.append(norm_p)
 
     return {
         "sibling_claims": sibling_claims,
         "sibling_excluded_files": sorted(sibling_excluded),
         "sibling_excluded_map": {k: sibling_excluded_map[k] for k in sorted(sibling_excluded_map)},
         "external_excluded_files": sorted(external_excluded),
+        "equivalent_shared_files": sorted(equivalent_shared),
+        "equivalent_shared_map": {k: equivalent_shared_map[k] for k in sorted(equivalent_shared_map)},
+        "cleaned_untracked_owned_files": sorted(set(cleaned_untracked)),
         "sibling_conflict_files": sorted(sibling_conflicts),
         "sibling_conflict_map": {k: sibling_conflict_map[k] for k in sorted(sibling_conflict_map)},
         "externally_modified_task_files": sorted(set(externally_modified)),
@@ -3699,6 +3810,9 @@ def _capture_task_diff_bundle(
         "sibling_excluded_files": list(concurrent_info["sibling_excluded_files"]),
         "sibling_excluded_map": dict(concurrent_info["sibling_excluded_map"]),
         "external_excluded_files": list(concurrent_info["external_excluded_files"]),
+        "equivalent_shared_files": list(concurrent_info["equivalent_shared_files"]),
+        "equivalent_shared_map": dict(concurrent_info["equivalent_shared_map"]),
+        "cleaned_untracked_owned_files": list(concurrent_info["cleaned_untracked_owned_files"]),
         "sibling_conflict_files": list(concurrent_info["sibling_conflict_files"]),
         "sibling_conflict_map": dict(concurrent_info["sibling_conflict_map"]),
         "externally_modified_task_files": list(concurrent_info["externally_modified_task_files"]),
@@ -4857,9 +4971,6 @@ def _run_local_quality_gate(
     failed_commands: list[str] = []
     static_issues: list[dict] = []
 
-    if not impl_tests_passed:
-        failures.append("Work Agent reported `tests_passed=False`. All tests/checks must pass before Review.")
-
     # 1. git diff --check (conflict markers / whitespace errors)
     rc_chk, out_chk = _run_git(ws, ["diff", "--check", "--", ".", ":(exclude).handoff"])
     if rc_chk not in (0, 127) and out_chk.strip():
@@ -4965,6 +5076,18 @@ def _run_local_quality_gate(
                 failed_commands.append(cmd)
                 failures.append(f"Verification command error `{cmd}`: {exc}")
 
+    # Deterministic local gate takes precedence over stale self-reported tests_passed=False
+    # ONLY when at least one verify command actually executed, all passed, and no hard non-command failure exists.
+    if not impl_tests_passed:
+        if execute_commands and cmd_results and (not failed_commands) and (not hard_non_cmd_failures):
+            override_msg = (
+                "Work Agent reported tests_passed=False; overridden because all deterministic local gate commands passed."
+            )
+            warnings.append(override_msg)
+            log(f"[Local Gate R{round_num} Try {attempt}] {override_msg}")
+        else:
+            failures.append("Work Agent reported `tests_passed=False`. All tests/checks must pass before Review.")
+
     cmd_failure_sigs = _extract_gate_cmd_failure_sigs(cmd_results)
     return {
         "passed": len(failures) == 0,
@@ -4982,6 +5105,86 @@ def _run_local_quality_gate(
         "static_issues": static_issues,
         "static_audit_collect": bool(static_audit_collect and bool(static_issues)),
     }
+
+
+def _format_sibling_surgeon_guard(diff_bundle_arg: dict | None) -> str:
+    """Format strict read-only boundary rule listing active sibling task files for Surgeon prompts."""
+    if not isinstance(diff_bundle_arg, dict):
+        return ""
+    sib_files = list(diff_bundle_arg.get("sibling_excluded_files") or [])
+    if not sib_files:
+        return ""
+    sib_map = diff_bundle_arg.get("sibling_excluded_map") or {}
+    bullets = "\n".join(
+        f"- `{f}` (sibling={sib_map.get(f, [])})"
+        for f in sib_files
+    )
+    return (
+        "\n\n## 活跃兄弟任务隔离文件（严禁建议或指挥修改）\n"
+        f"{bullets}\n"
+        "**硬规则**：严禁建议、指示或指挥修改上述任何活跃兄弟任务文件；"
+        "若报错仅源于活跃兄弟任务在同包/同模块写入中的半成品文件，"
+        "不得将其列为本任务 `target_files`，也不得下令跨边界修改。"
+    )
+
+
+def _match_path_in_error_text(text_norm: str, rel_path: str) -> bool:
+    """Return True if normalized relative path appears as a distinct path token in error text."""
+    p = _normalize_rel_path(rel_path)
+    if not p or not text_norm:
+        return False
+    pattern = rf"(?<![A-Za-z0-9_-]){re.escape(p)}(?![A-Za-z0-9_.-])"
+    return bool(re.search(pattern, text_norm))
+
+
+def _detect_transient_sibling_gate_interference(
+    gate_res: dict,
+    diff_bundle: dict,
+    task_scope_files: set[str],
+    ws: Path | None = None,
+) -> list[str]:
+    """Return active sibling files referenced by a failed gate when no task file or hard non-cmd failure is hit."""
+    if gate_res.get("hard_non_cmd_failures"):
+        return []
+    sib_files = [
+        np for f in (diff_bundle.get("sibling_excluded_files") or [])
+        if (np := _normalize_rel_path(str(f or "")))
+    ]
+    if not sib_files:
+        return []
+    chunks: list[str] = []
+    for f in (gate_res.get("failures") or []):
+        if f:
+            chunks.append(str(f))
+    for cr in (gate_res.get("cmd_results") or []):
+        if not isinstance(cr, dict):
+            continue
+        if int(cr.get("exit_code") or 0) == 0:
+            continue
+        if cr.get("summary"):
+            chunks.append(str(cr["summary"]))
+        log_rel = str(cr.get("log_path") or "").strip()
+        if ws is not None and log_rel:
+            lp = ws / log_rel
+            try:
+                if lp.is_file():
+                    raw = lp.read_text(encoding="utf-8", errors="replace")
+                    if len(raw) > 32768:
+                        raw = raw[:16384] + "\n" + raw[-16384:]
+                    chunks.append(raw)
+            except OSError:
+                pass
+    if not chunks:
+        return []
+    combined = "\n".join(chunks).replace("\\", "/")
+    norm_scope = {_normalize_rel_path(str(p or "")) for p in (task_scope_files or set()) if _normalize_rel_path(str(p or ""))}
+    sib_hits = sorted({p for p in sib_files if _match_path_in_error_text(combined, p)})
+    if not sib_hits:
+        return []
+    own_hits = {p for p in norm_scope if _match_path_in_error_text(combined, p)}
+    if own_hits:
+        return []
+    return sib_hits
 
 
 class _ParallelFullGateTask:
@@ -5935,6 +6138,20 @@ def _write_impl_handoff(
             "\n### 已隔离外部并发文件（Work 窗口外写入）\n"
             + "\n".join(f"- `{f}`" for f in diff_bundle["external_excluded_files"])
         )
+    if diff_bundle.get("equivalent_shared_files"):
+        eq_map = diff_bundle.get("equivalent_shared_map") or {}
+        appendix.append(
+            "\n### 等价共享文件（逐字节一致且兄弟均在稳定态，已放行）\n"
+            + "\n".join(
+                f"- `{f}` (sibling={eq_map.get(f, [])})"
+                for f in diff_bundle["equivalent_shared_files"]
+            )
+        )
+    if diff_bundle.get("cleaned_untracked_owned_files"):
+        appendix.append(
+            "\n### 已清理未跟踪临时产物（已安全忽略）\n"
+            + "\n".join(f"- `{f}`" for f in diff_bundle["cleaned_untracked_owned_files"])
+        )
     if diff_bundle.get("sibling_conflict_files"):
         conf_map = diff_bundle.get("sibling_conflict_map") or {}
         appendix.append(
@@ -5971,10 +6188,16 @@ def _write_impl_handoff(
     state["round"] = round_num
     if not preserve_status:
         state["status"] = "READY_FOR_REVIEW"
+    if gate_res and gate_res.get("cmd_results"):
+        recorded_tests_passed = bool(gate_res.get("passed"))
+    else:
+        recorded_tests_passed = bool(impl_res.get("tests_passed", True)) and (
+            bool(gate_res.get("passed")) if gate_res else True
+        )
     last_impl_obj = {
         "round": round_num,
         "impl_path": rel,
-        "tests_passed": bool(impl_res.get("tests_passed", True)) and (gate_res["passed"] if gate_res else True),
+        "tests_passed": recorded_tests_passed,
         "changed_files": diff_bundle.get("changed_files") or [],
         "branch": str(diff_bundle.get("branch") or ""),
         "diff_stat_summary": _summarize_diff_stat(diff_bundle),
@@ -7268,6 +7491,8 @@ local_gate_mode = str(args.get("local_gate_mode") or "auto").strip().lower()
 if local_gate_mode not in ("auto", "serial"):
     raise ValueError(f"Invalid local_gate_mode={local_gate_mode!r}; expected 'auto' or 'serial'.")
 local_gate_parallel_grace_seconds = max(0.0, float(args.get("local_gate_parallel_grace_seconds", 10.0)))
+raw_sibling_gate_retry_delay_arg = args.get("sibling_gate_retry_delay_seconds")
+auto_fix_p2_max_items = _parse_non_negative_int(args.get("auto_fix_p2_max_items", 0), 0)
 requested_tier = str(args.get("tier") or "auto").strip()
 profile = str(args.get("profile") or "balanced").strip().lower()
 blocking_policy = str(args.get("blocking_policy") or "P0+P1").strip().upper()
@@ -7536,6 +7761,18 @@ local_gate_timeout_seconds, full_verify_timeout_seconds = _resolve_gate_timeouts
     raw_full_verify_timeout_arg,
     prev_context_policy,
 )
+if raw_sibling_gate_retry_delay_arg is not None:
+    try:
+        sibling_gate_retry_delay_seconds = max(0.0, float(raw_sibling_gate_retry_delay_arg))
+    except (TypeError, ValueError):
+        sibling_gate_retry_delay_seconds = 10.0
+elif isinstance(prev_context_policy, dict) and prev_context_policy.get("sibling_gate_retry_delay_seconds") is not None:
+    try:
+        sibling_gate_retry_delay_seconds = max(0.0, float(prev_context_policy["sibling_gate_retry_delay_seconds"]))
+    except (TypeError, ValueError):
+        sibling_gate_retry_delay_seconds = 10.0
+else:
+    sibling_gate_retry_delay_seconds = 10.0
 use_slim_agents, slim_agents_source = _resolve_use_slim_agents(
     raw_use_slim_agents_arg,
     prev_context_policy,
@@ -7692,6 +7929,8 @@ state["context_policy"] = {
     "r1_tier_m_single_turn_max_payload_tokens": r1_tier_m_single_turn_max_payload_tokens,
     "p2_light_work_max_items": p2_light_work_max_items,
     "p2_light_work_localized_max_items": p2_light_work_localized_max_items,
+    "auto_fix_p2_max_items": auto_fix_p2_max_items,
+    "sibling_gate_retry_delay_seconds": sibling_gate_retry_delay_seconds,
     "p2_single_turn_max_bytes": p2_single_turn_max_bytes,
     "p2_single_turn_prod_max_bytes": p2_single_turn_prod_max_bytes,
     "r2_reboot_single_turn_max_prod_bytes": r2_reboot_single_turn_max_prod_bytes,
@@ -7785,7 +8024,22 @@ if p2_work_downgrade_reason:
         "Gemini Helium (Medium)",
         cross_session_prefix_cache_ttl_seconds,
     )
-    if src_warm and not dst_warm:
+    guard_blocks_downgrade = (not slim_agent_runtime["enabled"]) and src_warm and (not dst_warm)
+    if slim_agent_runtime["enabled"] and src_warm and (not dst_warm):
+        prefix_cache_decisions.append({
+            "stage": "p2_work_downgrade",
+            "action": "bypass_guard_slim",
+            "from_model": "Gemini Helium (High)",
+            "to_model": "Gemini Helium (Medium)",
+            "orig_reason": p2_work_downgrade_reason,
+            "warm_age_seconds": round(src_age or 0.0, 1),
+            "ttl_seconds": cross_session_prefix_cache_ttl_seconds,
+        })
+        log(
+            f"[P2 Work Downgrade] bypassed Prefix Cache Guard under use_slim_agents=True "
+            f"(source age={src_age or 0.0:.0f}s < {cross_session_prefix_cache_ttl_seconds}s)"
+        )
+    if guard_blocks_downgrade:
         orig_reason = p2_work_downgrade_reason
         p2_work_downgrade_reason = "skipped_warm_prefix_cache"
         prefix_cache_decisions.append({
@@ -8111,6 +8365,9 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
     sibling_excluded_files = list(diff_bundle_c.get("sibling_excluded_files") or [])
     sibling_excluded_map = dict(diff_bundle_c.get("sibling_excluded_map") or {})
     external_excluded_files = list(diff_bundle_c.get("external_excluded_files") or [])
+    equivalent_shared_files = list(diff_bundle_c.get("equivalent_shared_files") or [])
+    equivalent_shared_map = dict(diff_bundle_c.get("equivalent_shared_map") or {})
+    cleaned_untracked_owned_files = list(diff_bundle_c.get("cleaned_untracked_owned_files") or [])
     sibling_conflict_files = list(diff_bundle_c.get("sibling_conflict_files") or [])
     sibling_conflict_map = dict(diff_bundle_c.get("sibling_conflict_map") or {})
     externally_modified_files = list(diff_bundle_c.get("externally_modified_task_files") or [])
@@ -8125,6 +8382,10 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
         log(f"[Closeout] isolated sibling task file(s): {sibling_excluded_files} (map={sibling_excluded_map})")
     if external_excluded_files:
         log(f"[Closeout] isolated external concurrent file(s): {external_excluded_files}")
+    if equivalent_shared_files:
+        log(f"[Closeout] allowed equivalent shared file(s): {equivalent_shared_files} (map={equivalent_shared_map})")
+    if cleaned_untracked_owned_files:
+        log(f"[Closeout] ignored cleaned untracked owned artifact(s): {cleaned_untracked_owned_files}")
     closeout_meta = {
         "branch": str(diff_bundle_c.get("branch") or "").strip(),
         "changed_files": list(task_files),
@@ -8135,6 +8396,9 @@ async def _execute_phase6_closeout(impl_summary_text: str, suggested_commit_raw:
         "sibling_excluded_files": sibling_excluded_files,
         "sibling_excluded_map": sibling_excluded_map,
         "external_excluded_files": external_excluded_files,
+        "equivalent_shared_files": equivalent_shared_files,
+        "equivalent_shared_map": equivalent_shared_map,
+        "cleaned_untracked_owned_files": cleaned_untracked_owned_files,
     }
 
     if sibling_conflict_files or externally_modified_files:
@@ -9035,6 +9299,8 @@ try:
     single_reviewer = None
     standards_reviewer = None
     spec_reviewer = None
+    auto_p2_reviewer = None
+    auto_p2_fix_executed = False
     review_mode = ""
     review_routing_metrics: dict = {}
     prev_patch_text = ""
@@ -9465,13 +9731,14 @@ try:
                 claim_block = (
                     "\n\n若核实**全部**失败命令均确属与本次 Diff 完全无关的宿主机缺失环境/只读挂载/外部服务前提且严禁弱化安全断言，请返回 `failure_category=\"env_blocker\"` 并在 `env_blocker_commands` 列出对应命令；否则返回 `failure_category=\"code_defect\"`。"
                 )
+            sibling_guard_block = _format_sibling_surgeon_guard(diff_bundle_arg)
             surgeon_prompt = f"""{_cold_context_header()}你是短上下文外科手术诊断专家（严禁直接大改代码，仅定位根因与最小补丁方案；结束前清理所有残留后台任务）。
 
 ## 核心规划摘要
 {static_plan_text[:6000]}
 
 ## 当前变更统计
-{diff_bundle_arg.get("diff_stat") or diff_bundle_arg.get("status")}
+{diff_bundle_arg.get("diff_stat") or diff_bundle_arg.get("status")}{sibling_guard_block}
 
 ## 失败的本地质量门禁报错
 {failure_text_arg}{claim_block}
@@ -9499,6 +9766,7 @@ try:
                 + "\n".join(f"- 步骤: {s}" for s in surgeon_res["fix_steps"])
             )
             return surgeon_res, advice, surgeon_exec_model
+        sibling_retry_used = False
         while True:
             # Support self-healing verify commands returned by Work Agent (R1 initial impl, gate-fix bounce-back, or folded async-gate fix)
             # guarded by syntax check and task-level failed_verify_cmd_sigs blacklist.
@@ -9618,6 +9886,16 @@ try:
                 log(
                     f"[Local Gate R{round_num}] isolated external concurrent file(s): "
                     f"{diff_bundle['external_excluded_files']}"
+                )
+            if diff_bundle.get("equivalent_shared_files"):
+                log(
+                    f"[Local Gate R{round_num}] allowed equivalent shared file(s): "
+                    f"{diff_bundle['equivalent_shared_files']} (map={diff_bundle.get('equivalent_shared_map')})"
+                )
+            if diff_bundle.get("cleaned_untracked_owned_files"):
+                log(
+                    f"[Local Gate R{round_num}] ignored cleaned untracked owned artifact(s): "
+                    f"{diff_bundle['cleaned_untracked_owned_files']}"
                 )
             if diff_bundle.get("overlap_included_files"):
                 log(
@@ -9783,6 +10061,27 @@ try:
                     f"(0 new failures; matched {len(env_eval['matched_sigs'])} known fingerprint(s)) -> proceeding to Review ({impl_rel})"
                 )
                 return latest_impl, diff_bundle, gate_res, impl_rel, None
+
+            if (
+                (not sibling_retry_used)
+                and sibling_gate_retry_delay_seconds > 0
+                and (not gate_res.get("timed_out_commands"))
+            ):
+                sib_interference_hits = _detect_transient_sibling_gate_interference(
+                    gate_res,
+                    diff_bundle,
+                    set(_normalize_task_file_list([*planned_files, *(state.get("owned_files") or [])])),
+                    ws=workspace_root,
+                )
+                if sib_interference_hits:
+                    sibling_retry_used = True
+                    log(
+                        f"[Local Gate R{round_num}] TRANSIENT_SIBLING_RETRY "
+                        f"(hits={sib_interference_hits}, delay={sibling_gate_retry_delay_seconds:.1f}s): "
+                        "retried once before bounce-back/Surgeon"
+                    )
+                    await asyncio.sleep(sibling_gate_retry_delay_seconds)
+                    continue
 
             curr_patch_hash = hashlib.sha256((diff_bundle.get("full_patch") or "").encode("utf-8", errors="replace")).hexdigest()[:16]
             curr_cmd_sig_tuple = tuple(sorted((env_eval["cmd_sigs"] or {}).keys()))
@@ -11675,10 +11974,11 @@ try:
         if (round_num - start_round + 1) >= 2 and (repeated_p0 or p0_count > 0):
             surgeon_exec_model = models["surgeon"]
             phase(f"5a. Surgeon Escalation for Persistent P0 ({surgeon_exec_model} · Round {next_round})")
+            sibling_guard_p0 = _format_sibling_surgeon_guard(diff_bundle)
             surgeon_prompt = f"""{_cold_context_header()}你是短上下文外科手术专家（不替换主 Work Agent 缓存，只产出精确根因与最小补丁方案）。
 
 ## 规划关键约束
-{static_plan_text[:6000]}
+{static_plan_text[:6000]}{sibling_guard_p0}
 
 ## 持续未清零的 P0 问题
 {chr(10).join(f'- {x}' for x in p0_issues)}
@@ -11779,14 +12079,293 @@ try:
     final_p1_cnt = int((final_review or {}).get("p1_count") or 0)
     final_p2_cnt = int((final_review or {}).get("p2_count") or len(final_p2))
 
+    # Opt-in AC-6: Single-pass warm-cache in-run P2 fix + incremental re-review when auto_fix_p2_max_items > 0
+    if (
+        auto_fix_p2_max_items > 0
+        and (not auto_p2_fix_executed)
+        and (not closeout_only)
+        and (not p2_fix_mode)
+        and active_full_gate_task is None
+        and final_verdict == "APPROVED"
+        and final_p0_cnt == 0
+        and final_p1_cnt == 0
+        and 0 < final_p2_cnt <= auto_fix_p2_max_items
+    ):
+        auto_p2_fix_executed = True
+        auto_p2_items = list(final_p2)
+        auto_p2_round = int(state.get("round") or start_round) + 1
+        state["status"] = "FIXING"
+        state["auto_p2_fix_executed"] = True
+        _persist_state(workspace_root, task_id, state)
+        phase(f"5. Auto P2 Warm Fix ({models['implementer']} · Round {auto_p2_round} · {len(auto_p2_items)}/{auto_fix_p2_max_items} item(s))")
+        auto_p2_bullets = "\n".join(f"- P2-{idx}: {item}" for idx, item in enumerate(auto_p2_items, start=1))
+        prev_sc_validated = _validate_suggested_commit(
+            impl_res.get("suggested_commit") or (state.get("last_impl") or {}).get("suggested_commit")
+        )
+        auto_p2_commit_note = (
+            f"\n- **前序核心提交建议（请合并概括整个任务，勿仅写本轮 P2 补丁）**: "
+            f"`{prev_sc_validated['commit_type']}` / `{prev_sc_validated.get('scope', '')}` / `{prev_sc_validated['subject']}`"
+            if prev_sc_validated
+            else ""
+        )
+        warm_auto_p2_prompt = f"""常规双轴评审已达成 `APPROVED`（P0=0, P1=0），且触发了 `auto_fix_p2_max_items={auto_fix_p2_max_items}` 单次热缓存自动 P2 闭环。请在本会话直接顺手修复以下 {len(auto_p2_items)} 项 P2 建议（**仅修以下选定项，严禁顺带改动无关代码**）：
+
+{auto_p2_bullets}{auto_p2_commit_note}
+
+要求：
+1. 逐条彻底修复上述 P2 项，保持原有 AC 行为不变且不引入回归。
+2. {_render_verify_instruction_fix()}
+3. 返回 JSON（`round={auto_p2_round}`、`tests_passed`、`summary` ≤120 字概括修复要点，**`impl_markdown` 留空 `""`**），并顺手在 `suggested_commit` 中返回合并概括整个任务的中文 Conventional Commit 建议（禁止带 `AI-Coding`/`AI-Agent`/`AI-Model` 标签）。"""
+        auto_p2_excerpts = _extract_issue_source_excerpts(workspace_root, auto_p2_items)
+        auto_p2_excerpt_block = (
+            f"\n\n## 待修复 P2 源码摘录（0-Token 预注入 ±40 行）\n{auto_p2_excerpts}"
+            if auto_p2_excerpts
+            else ""
+        )
+        cold_auto_p2_prompt = f"""{work_cold_fix_static_prefix}
+
+## 当前仓库净变更概览（Checkpoint Clean Reboot）
+{diff_bundle.get("diff_stat") or diff_bundle.get("status")}{auto_p2_excerpt_block}
+
+---
+{warm_auto_p2_prompt}"""
+        log(
+            f"[Auto P2 Fix] triggered inline warm P2 loop at R{auto_p2_round} "
+            f"(p2_count={len(auto_p2_items)} <= auto_fix_p2_max_items={auto_fix_p2_max_items})"
+        )
+        impl_res, _ = await _run_work_turn_tracked(
+            warm_auto_p2_prompt,
+            cold_auto_p2_prompt,
+            active_impl_schema,
+            f"AutoP2Fix R{auto_p2_round}",
+        )
+        impl_res, diff_bundle, gate_res, impl_handoff_rel, _ = await _ensure_local_gate_and_handoff(
+            auto_p2_round,
+            impl_res,
+            preserve_suggested_commit=True,
+            allow_parallel_full=False,
+        )
+        auto_diffs_dir = task_dir / "diffs"
+        auto_diffs_dir.mkdir(parents=True, exist_ok=True)
+        auto_patch_text = diff_bundle.get("full_patch") or ""
+        auto_patch_file = auto_diffs_dir / f"r{auto_p2_round}.patch"
+        auto_patch_file.write_text(auto_patch_text + "\n", encoding="utf-8")
+        auto_snapshot = _capture_round_file_snapshot(workspace_root, diff_bundle.get("changed_files") or [])
+        _save_round_file_snapshot(auto_diffs_dir / f"r{auto_p2_round}.snapshot.json", auto_p2_round, auto_snapshot)
+        auto_patch_rel = str(auto_patch_file.relative_to(workspace_root))
+        if auto_patch_rel not in state["artifacts"].setdefault("diffs", []):
+            state["artifacts"]["diffs"].append(auto_patch_rel)
+
+        if not (gate_res.get("passed") or gate_res.get("env_blocker_only")):
+            auto_gate_fail_review = _deterministic_gatekeeper_merge(
+                ws=workspace_root,
+                tid=task_id,
+                round_num=auto_p2_round,
+                max_rounds_val=auto_p2_round,
+                state=state,
+                standards_res={
+                    "axis": "standards",
+                    "passed": False,
+                    "p0_issues": list(gate_res.get("failures") or ["Auto P2 fix local gate failed"]),
+                    "p1_issues": [],
+                    "p2_issues": [],
+                    "markdown_report": "自动 P2 修复后本地确定性门禁未通过，阻止自动收尾。",
+                    "summary": "Auto P2 fix blocked by local gate failure.",
+                },
+                spec_res={
+                    "axis": "spec",
+                    "passed": True,
+                    "p0_issues": [],
+                    "p1_issues": [],
+                    "p2_issues": [],
+                    "markdown_report": "已由本地门禁拦截。",
+                    "summary": "Halted by local gate.",
+                },
+                reviewer_label="0-token-local-gate",
+                review_mode="auto-p2-local-gate-blocked",
+                inherit_prev_p2=False,
+            )
+            final_review = auto_gate_fail_review
+            log(f"[Auto P2 Fix] local gate failed after R{auto_p2_round}; halting before auto closeout.")
+        else:
+            auto_inc_diff, _ = _compute_incremental_patch_with_bytes(
+                prev_patch_text,
+                auto_patch_text,
+                prev_snapshot=prev_file_snapshot,
+                curr_snapshot=auto_snapshot,
+                prev_round=prev_snapshot_round or (auto_p2_round - 1),
+                curr_round=auto_p2_round,
+                ws=workspace_root,
+            )
+            auto_gate_summary = _format_local_gate_summary(gate_res)
+            auto_oop_files = gate_res.get("out_of_plan_files") or []
+            auto_p2_tail = _build_p2_combined_tail(
+                auto_p2_round,
+                auto_inc_diff,
+                auto_oop_files,
+                auto_p2_items,
+                gate_summary=auto_gate_summary,
+            )
+            auto_p2_cold_prefix = _build_recheck_cold_prefix(diff_bundle, auto_patch_rel, auto_gate_summary)
+            auto_p2_cold_prompt = auto_p2_cold_prefix + "\n\n" + auto_p2_tail
+
+            # Prefer warm reuse of existing single_reviewer; otherwise use p2_reviewer (warm same-family if non-slim)
+            can_reuse_single_warm = False
+            if single_reviewer is not None:
+                warm_ok_rev, _ = single_reviewer.can_warm_reuse(time.monotonic(), _est_tokens(auto_p2_tail))
+                can_reuse_single_warm = bool(warm_ok_rev)
+
+            if can_reuse_single_warm:
+                target_p2_rev = single_reviewer
+                auto_rev_label = single_reviewer.display_model
+                auto_p2_review_mode = "single-session-single-turn-combined"
+                log(f"[Auto P2 Fix] warm-reusing active reviewer session ({auto_rev_label}) for R{auto_p2_round}")
+            else:
+                auto_p2_rev_model = models.get("p2_reviewer") or models.get("reviewer") or "Gemini Neon (Medium)"
+                explicit_overrides_auto = _extract_model_overrides(args)
+                has_explicit_p2_rev_auto = bool(explicit_overrides_auto.get("p2_reviewer")) or (
+                    (not models.get("p2_reviewer")) and bool(explicit_overrides_auto.get("reviewer"))
+                )
+                if profile != "economy" and not has_explicit_p2_rev_auto:
+                    chosen_auto_rev, chosen_auto_info = _select_warm_same_family_model(
+                        model_last_active_at,
+                        auto_p2_rev_model,
+                        cross_session_prefix_cache_ttl_seconds,
+                        max_effort_rank=3,
+                        allow_upgrade=(not slim_agent_runtime["enabled"]),
+                    )
+                    if chosen_auto_info.get("reused") and not chosen_auto_info.get("same_as_default"):
+                        auto_p2_rev_model = chosen_auto_rev
+                        _record_warm_prefix_reuse("auto_p2_reviewer", "Auto P2 Fix reviewer", chosen_auto_info)
+                auto_p2_reviewer = ManagedSession(
+                    role_base=f"Auto P2 Reviewer ({auto_p2_rev_model})",
+                    type_name=_resolve_agent_type("reviewer"),
+                    model=auto_p2_rev_model,
+                    ttl_seconds=cache_ttl_seconds,
+                    watermark_tokens=context_watermark_tokens,
+                    display_model=auto_p2_rev_model,
+                    ttl_tiered=cache_ttl_tiered,
+                    on_turn_complete=_on_model_turn_complete,
+                    resolve_type_name=lambda: _resolve_agent_type("reviewer"),
+                    on_agent_fallback=_trigger_slim_agent_fallback,
+                )
+                target_p2_rev = auto_p2_reviewer
+                auto_rev_label = auto_p2_rev_model
+                auto_p2_review_mode = "single-session-single-turn-combined"
+                log(f"[Auto P2 Fix] launching p2_reviewer ({auto_rev_label}) for R{auto_p2_round}")
+
+            phase(f"4. Auto P2 Incremental Re-Review ({auto_rev_label} · Round {auto_p2_round})")
+            if is_lean_profile:
+                auto_lean_tail = _build_lean_defect_tail(
+                    auto_p2_round,
+                    True,
+                    [],
+                    auto_inc_diff,
+                    auto_oop_files,
+                    p2_recheck_items=auto_p2_items,
+                    gate_summary=auto_gate_summary,
+                )
+                auto_lean_res, _ = await target_p2_rev.run_turn(
+                    auto_lean_tail if can_reuse_single_warm else (auto_p2_cold_prefix + "\n\n" + auto_lean_tail),
+                    auto_p2_cold_prefix + "\n\n" + auto_lean_tail,
+                    LEAN_DEFECT_REVIEW_SCHEMA,
+                    f"Auto P2 Lean Review R{auto_p2_round}",
+                )
+                lp0 = list(auto_lean_res.get("p0_issues") or []) if isinstance(auto_lean_res, dict) else []
+                lp1 = list(auto_lean_res.get("p1_issues") or []) if isinstance(auto_lean_res, dict) else []
+                lp2 = list(auto_lean_res.get("p2_issues") or []) if (isinstance(auto_lean_res, dict) and collect_p2) else []
+                lsum = str((auto_lean_res or {}).get("summary") or "").strip() if isinstance(auto_lean_res, dict) else ""
+                lpass = bool((auto_lean_res or {}).get("passed", len(lp0) == 0 and len(lp1) == 0)) if isinstance(auto_lean_res, dict) else False
+                auto_std_res = {
+                    "axis": "standards",
+                    "passed": lpass,
+                    "p0_issues": lp0,
+                    "p1_issues": lp1,
+                    "p2_issues": lp2,
+                    "markdown_report": lsum or ("自动 P2 复审通过。" if lpass else "详见下方 P0/P1 清单。"),
+                    "summary": lsum or ("PASS" if lpass else "CHANGES_REQUESTED"),
+                }
+                auto_spec_res = {
+                    "axis": "spec",
+                    "passed": lpass,
+                    "p0_issues": [],
+                    "p1_issues": [],
+                    "p2_issues": [],
+                    "markdown_report": "已合并至 Auto P2 Lean 单回合复审。",
+                    "summary": "Merged into Auto P2 Lean review.",
+                }
+                auto_p2_review_mode = "single-session-lean-defect"
+            else:
+                auto_comb_res, _ = await target_p2_rev.run_turn(
+                    auto_p2_tail if can_reuse_single_warm else auto_p2_cold_prompt,
+                    auto_p2_cold_prompt,
+                    COMBINED_DUAL_AXIS_REVIEW_SCHEMA,
+                    f"Auto P2 Combined Review R{auto_p2_round}",
+                )
+                raw_std_a = auto_comb_res.get("standards") if isinstance(auto_comb_res, dict) else None
+                raw_spec_a = auto_comb_res.get("spec") if isinstance(auto_comb_res, dict) else None
+                auto_std_res = (
+                    dict(raw_std_a)
+                    if isinstance(raw_std_a, dict)
+                    else {
+                        "axis": "standards",
+                        "passed": False,
+                        "p0_issues": ["Combined review missing standards object"] if blocking_policy == "P0" else [],
+                        "p1_issues": [] if blocking_policy == "P0" else ["Combined review missing standards object"],
+                        "p2_issues": [],
+                        "markdown_report": "",
+                        "summary": "Missing standards payload",
+                    }
+                )
+                auto_std_res["axis"] = "standards"
+                auto_spec_res = (
+                    dict(raw_spec_a)
+                    if isinstance(raw_spec_a, dict)
+                    else {
+                        "axis": "spec",
+                        "passed": False,
+                        "p0_issues": ["Combined review missing spec object"] if blocking_policy == "P0" else [],
+                        "p1_issues": [] if blocking_policy == "P0" else ["Combined review missing spec object"],
+                        "p2_issues": [],
+                        "markdown_report": "",
+                        "summary": "Missing spec payload",
+                    }
+                )
+                auto_spec_res["axis"] = "spec"
+
+            final_review = _deterministic_gatekeeper_merge(
+                ws=workspace_root,
+                tid=task_id,
+                round_num=auto_p2_round,
+                max_rounds_val=auto_p2_round,
+                state=state,
+                standards_res=auto_std_res,
+                spec_res=auto_spec_res,
+                reviewer_label=auto_rev_label,
+                review_mode=auto_p2_review_mode,
+                inherit_prev_p2=False,
+            )
+            review_mode = auto_p2_review_mode
+            log(
+                f"[Auto P2 Gatekeeper R{auto_p2_round}] verdict={final_review['verdict']} "
+                f"p0={final_review['p0_count']} p1={final_review['p1_count']} p2={final_review['p2_count']} "
+                f"-> {final_review['review_path']}"
+            )
+        final_p2 = list((final_review or {}).get("p2_issues") or [])
+        final_verdict = str((final_review or {}).get("verdict") or "").upper()
+        final_p0_cnt = int((final_review or {}).get("p0_count") or 0)
+        final_p1_cnt = int((final_review or {}).get("p1_count") or 0)
+        final_p2_cnt = int((final_review or {}).get("p2_count") or len(final_p2))
+
     should_auto_closeout = (
         closeout_only
-        or (p2_fix_mode and final_verdict == "APPROVED" and final_p0_cnt == 0 and final_p1_cnt == 0)
-        or (not p2_fix_mode and final_verdict == "APPROVED" and final_p0_cnt == 0 and final_p1_cnt == 0 and final_p2_cnt == 0)
+        or ((p2_fix_mode or auto_p2_fix_executed) and final_verdict == "APPROVED" and final_p0_cnt == 0 and final_p1_cnt == 0)
+        or (not p2_fix_mode and not auto_p2_fix_executed and final_verdict == "APPROVED" and final_p0_cnt == 0 and final_p1_cnt == 0 and final_p2_cnt == 0)
     )
     should_pause_for_p2 = (
         not closeout_only
         and not p2_fix_mode
+        and not auto_p2_fix_executed
         and final_verdict == "APPROVED"
         and final_p0_cnt == 0
         and final_p1_cnt == 0
@@ -11797,6 +12376,7 @@ try:
         (single_reviewer.reboots if single_reviewer else 0)
         + (standards_reviewer.reboots if standards_reviewer else 0)
         + (spec_reviewer.reboots if spec_reviewer else 0)
+        + (auto_p2_reviewer.reboots if auto_p2_reviewer else 0)
     )
 
     # Preserve fallback model changes on normal runs without letting p2_fix_mode downgrade overwrite primary model
@@ -11842,7 +12422,7 @@ try:
         for cid in work_session.conversation_ids:
             _record_run_session_id(cid)
     rev_cids: list[str] = []
-    for r_sess in (single_reviewer, standards_reviewer, spec_reviewer):
+    for r_sess in (single_reviewer, standards_reviewer, spec_reviewer, auto_p2_reviewer):
         if r_sess is not None:
             for cid in r_sess.conversation_ids:
                 if cid not in rev_cids:
@@ -11867,6 +12447,10 @@ try:
         phase_metrics["spec_reviewer"] = _format_usage_metrics(
             spec_reviewer.total_usage(), spec_reviewer.total_duration_seconds, model=spec_reviewer.model
         )
+    if auto_p2_reviewer is not None:
+        phase_metrics["auto_p2_reviewer"] = _format_usage_metrics(
+            auto_p2_reviewer.total_usage(), auto_p2_reviewer.total_duration_seconds, model=auto_p2_reviewer.model
+        )
 
 
     def _resolve_phase_model_label(phase_key: str, phase_metric: dict | None = None) -> str:
@@ -11882,6 +12466,8 @@ try:
             return standards_reviewer.model
         if phase_key == "spec_reviewer" and spec_reviewer is not None:
             return spec_reviewer.model
+        if phase_key == "auto_p2_reviewer" and auto_p2_reviewer is not None:
+            return auto_p2_reviewer.model
         if phase_key == "committer":
             default_cm = "0-token-template" if (commit_mode == "template" or (commit_mode == "auto" and profile in ("economy", "lean"))) else commit_model
             return str(closeout_result.get("commit_model") or default_cm)
@@ -12044,6 +12630,8 @@ try:
         + (f", externally_modified_files={closeout_result['externally_modified_files']}" if closeout_result.get("externally_modified_files") else "")
         + (f", sibling_excluded_files={closeout_result['sibling_excluded_files']}" if closeout_result.get("sibling_excluded_files") else "")
         + (f", external_excluded_files={closeout_result['external_excluded_files']}" if closeout_result.get("external_excluded_files") else "")
+        + (f", equivalent_shared_files={closeout_result['equivalent_shared_files']}" if closeout_result.get("equivalent_shared_files") else "")
+        + (f", cleaned_untracked_owned_files={closeout_result['cleaned_untracked_owned_files']}" if closeout_result.get("cleaned_untracked_owned_files") else "")
     )
 
     obs_parts = [f"calls={total_calls}", f"cold_start_in={cold_start_in}"]

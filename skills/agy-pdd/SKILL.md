@@ -53,7 +53,7 @@ description: >-
 
 ### 1. 启动执行通道
 
-#### 通道 A（推荐，全自动闭环）：通过 `run_workflow` 执行 `scripts/agy_pdd_workflow.py`
+#### 通道 A（推荐，全自动闭环）：通过 `run_workflow` 执行 `scripts/agy_pdd_workflow.py`（位于当前 `SKILL.md` 向上两级目录的 `../../scripts/agy_pdd_workflow.py`，切勿在 `skills/agy-pdd/` 下查找）
 
 常用启动模式（按场景择一；详细参数见 [references/workflow-reference.md](./references/workflow-reference.md)）：
 - **从头规划**：`Args = {"requirement": "<用户需求>", "tier": "auto", "profile": "balanced", "max_rounds": 3, "use_slim_agents": <True|False>}`
@@ -64,7 +64,7 @@ description: >-
 - **跳过 P2 一键极省收尾**（要求状态已 `APPROVED`）：`{"task_id": "<task-id>", "closeout_only": True}`
 
 核心开关与 **`use_slim_agents` 显式判定清单**：
-- **常用顶层参数**：`workspace_root`（可选跨仓路径，优先于 `Cwd` 与 `WORKSPACES[0]`）；`tier` / `profile` / `blocking_policy`（`"P0+P1"` 默认或 `"P0"`）/ `max_rounds`（`lean` 档建议省略以保留默认 `2`）；`auto_commit` / `auto_push` / `auto_cleanup`（默认 `True`）；`commit_mode`（`"auto"` / `"llm"` / `"template"`）。
+- **常用顶层参数**：`workspace_root`（可选跨仓路径，优先于 `Cwd` 与 `WORKSPACES[0]`）；`tier` / `profile` / `blocking_policy`（`"P0+P1"` 默认或 `"P0"`）/ `max_rounds`（`lean` 档建议省略以保留默认 `2`）；`auto_fix_p2_max_items`（默认 `0` 关闭；`> 0` 时若常规评审 `P0=0 && P1=0 && 0 < P2 <= N` 自动在当前运行内执行 1 轮热缓存 P2 修复与增量复审后收尾）；`auto_commit` / `auto_push` / `auto_cleanup`（默认 `True`）；`commit_mode`（`"auto"` / `"llm"` / `"template"`）。
 - **`use_slim_agents` 主 Agent 零调研判定清单（最高优先级；新任务启动 `run_workflow` 必须显式传布尔值 `True`/`False`，勿省略或依赖 `"auto"`）**：
   - **传 `True`（纯本地代码闭环，含 `balanced` 下大多数纯代码任务）**：需求只在当前仓库读/写代码与跑命令测试；若涉及外部文档（Confluence/Figma/日志等），已由主会话先提取完摘要写入 `requirement` 或 `plan_content`。
   - **传 `False`（需完整工具/规则生态）**：子 Agent 执行途中仍需主动调用 MCP（如 Doris/Apollo/GitLab/知识图谱）、联网检索（`search_web`）、浏览器或外部 Skill，或强依赖未写入仓库 `AGENTS.md` 的个人全局规则。
@@ -79,7 +79,7 @@ description: >-
 ## Phase 6 自动收尾规则与最终汇报纪律
 
 - **常规评审 `P0=0 && P1=0 && P2=0`**：自动触发 Phase 6（优先 0-Token 复用 `suggested_commit`，缺失按档位回退 `0-token-template` 或 1-shot `Helium Low` → 密钥守卫 & `git_baseline` 隔离提交 → 自动 `git push [-u]` → 仅 commit 成功后清理 `.handoff/<task-id>/`）。
-- **常规评审 `P0=0 && P1=0 && P2>0`**：**暂停收尾**，保留 `.handoff/<task-id>/` 与 `.active-workflow.json`（状态 `AWAITING_P2_DECISION`），向用户展示编号 P2 清单（`P2-1`、`P2-2`...）并提供三选一：① 修复全部（`p2_fix_all=True`）、② 修复指定（`p2_fix_items=[...]`）、③ 跳过直接收尾（`closeout_only=True`）。
+- **常规评审 `P0=0 && P1=0 && P2>0`**：默认（`auto_fix_p2_max_items=0`）**暂停收尾**，保留 `.handoff/<task-id>/` 与 `.active-workflow.json`（状态 `AWAITING_P2_DECISION`），向用户展示编号 P2 清单（`P2-1`、`P2-2`...）并提供三选一：① 修复全部（`p2_fix_all=True`）、② 修复指定（`p2_fix_items=[...]`）、③ 跳过直接收尾（`closeout_only=True`）。（若显式设置 `auto_fix_p2_max_items > 0` 且 `P2 <= auto_fix_p2_max_items`，则在当前运行内自动执行 1 轮热缓存 P2 修复与增量复审，通过后直通 Phase 6 收尾；超阈值仍暂停。）
 - **最终汇总汇报（严禁重复执行冗余 shell 校验）**：
   - 当 `Local Gate PASS` 且 `closeout_status` 为 `AWAITING_P2_DECISION` 或 `COMPLETED` 时，主会话应直接基于 `FINAL_SUMMARY` / `CLOSEOUT_RESULT` / 评审报告汇总汇报，**禁止再重复执行 `git status` / `git diff` / `git log` 或重跑已通过测试命令**（仅在以下情形例外：① `PUSH_FAILED` / `COMMIT_FAILED` / `BLOCKED_SECRET_FILE` / `BLOCKED_CONCURRENT_CONFLICT`；② 本次启动时工作区非干净 / 存在 `initial_dirty_files`，须先执行轻量 `git status --short` 核对重叠与遗留改动；③ 用户明确要求演示）。
   - 汇报必含：

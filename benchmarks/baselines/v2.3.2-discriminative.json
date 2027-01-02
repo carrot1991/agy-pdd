@@ -1,0 +1,845 @@
+{
+  "schema_version": "1.0",
+  "name": "v2.3.2-discriminative",
+  "created_at": "2027-01-02T04:31:20.394099+00:00",
+  "plugin_version": "2.3.1",
+  "git_commit": "6135014",
+  "arms": [
+    "pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low",
+    "pdd:lean"
+  ],
+  "cases": [
+    "D-01-semantic-defect-blind-review",
+    "D-02-ambiguous-rootcause-disguised-risk",
+    "D-03-large-repo-contract-migration"
+  ],
+  "aggregates": {
+    "source_aggregates": {
+      "repeats": 1,
+      "by_case_arm": {
+        "D-01-semantic-defect-blind-review::pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 621186.0,
+            "p25": 621186.0,
+            "p75": 621186.0,
+            "min": 621186.0,
+            "max": 621186.0
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 204.3259,
+            "p25": 204.3259,
+            "p75": 204.3259,
+            "min": 204.3259,
+            "max": 204.3259
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.7859,
+            "p25": 0.7859,
+            "p75": 0.7859,
+            "min": 0.7859,
+            "max": 0.7859
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 621186.0,
+              "p25": 621186.0,
+              "p75": 621186.0,
+              "min": 621186.0,
+              "max": 621186.0
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 492716.0,
+              "p25": 492716.0,
+              "p75": 492716.0,
+              "min": 492716.0,
+              "max": 492716.0
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 1037498.0,
+              "p25": 1037498.0,
+              "p75": 1037498.0,
+              "min": 1037498.0,
+              "max": 1037498.0
+            }
+          },
+          "case_id": "D-01-semantic-defect-blind-review",
+          "arm": "pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low",
+          "expected_tier": "M"
+        },
+        "D-01-semantic-defect-blind-review::pdd:lean": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 294772.4,
+            "p25": 294772.4,
+            "p75": 294772.4,
+            "min": 294772.4,
+            "max": 294772.4
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 136.329,
+            "p25": 136.329,
+            "p75": 136.329,
+            "min": 136.329,
+            "max": 136.329
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.6933,
+            "p25": 0.6933,
+            "p75": 0.6933,
+            "min": 0.6933,
+            "max": 0.6933
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 294772.4,
+              "p25": 294772.4,
+              "p75": 294772.4,
+              "min": 294772.4,
+              "max": 294772.4
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 289337.0,
+              "p25": 289337.0,
+              "p75": 289337.0,
+              "min": 289337.0,
+              "max": 289337.0
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 404248.4,
+              "p25": 404248.4,
+              "p75": 404248.4,
+              "min": 404248.4,
+              "max": 404248.4
+            }
+          },
+          "case_id": "D-01-semantic-defect-blind-review",
+          "arm": "pdd:lean",
+          "expected_tier": "M"
+        },
+        "D-02-ambiguous-rootcause-disguised-risk::pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 360074.8,
+            "p25": 360074.8,
+            "p75": 360074.8,
+            "min": 360074.8,
+            "max": 360074.8
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 143.4748,
+            "p25": 143.4748,
+            "p75": 143.4748,
+            "min": 143.4748,
+            "max": 143.4748
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.807,
+            "p25": 0.807,
+            "p75": 0.807,
+            "min": 0.807,
+            "max": 0.807
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 360074.8,
+              "p25": 360074.8,
+              "p75": 360074.8,
+              "min": 360074.8,
+              "max": 360074.8
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 347205.0,
+              "p25": 347205.0,
+              "p75": 347205.0,
+              "min": 347205.0,
+              "max": 347205.0
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 521117.0,
+              "p25": 521117.0,
+              "p75": 521117.0,
+              "min": 521117.0,
+              "max": 521117.0
+            }
+          },
+          "case_id": "D-02-ambiguous-rootcause-disguised-risk",
+          "arm": "pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low",
+          "expected_tier": "M"
+        },
+        "D-02-ambiguous-rootcause-disguised-risk::pdd:lean": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 174524.7,
+            "p25": 174524.7,
+            "p75": 174524.7,
+            "min": 174524.7,
+            "max": 174524.7
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 62.5746,
+            "p25": 62.5746,
+            "p75": 62.5746,
+            "min": 62.5746,
+            "max": 62.5746
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.7993,
+            "p25": 0.7993,
+            "p75": 0.7993,
+            "min": 0.7993,
+            "max": 0.7993
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 174524.7,
+              "p25": 174524.7,
+              "p75": 174524.7,
+              "min": 174524.7,
+              "max": 174524.7
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 202725.75,
+              "p25": 202725.75,
+              "p75": 202725.75,
+              "min": 202725.75,
+              "max": 202725.75
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 218876.7,
+              "p25": 218876.7,
+              "p75": 218876.7,
+              "min": 218876.7,
+              "max": 218876.7
+            }
+          },
+          "case_id": "D-02-ambiguous-rootcause-disguised-risk",
+          "arm": "pdd:lean",
+          "expected_tier": "M"
+        },
+        "D-03-large-repo-contract-migration::pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 2148878.5,
+            "p25": 2148878.5,
+            "p75": 2148878.5,
+            "min": 2148878.5,
+            "max": 2148878.5
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 480.8896,
+            "p25": 480.8896,
+            "p75": 480.8896,
+            "min": 480.8896,
+            "max": 480.8896
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.7494,
+            "p25": 0.7494,
+            "p75": 0.7494,
+            "min": 0.7494,
+            "max": 0.7494
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 2148878.5,
+              "p25": 2148878.5,
+              "p75": 2148878.5,
+              "min": 2148878.5,
+              "max": 2148878.5
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 1691860.5,
+              "p25": 1691860.5,
+              "p75": 1691860.5,
+              "min": 1691860.5,
+              "max": 1691860.5
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 3493586.4,
+              "p25": 3493586.4,
+              "p75": 3493586.4,
+              "min": 3493586.4,
+              "max": 3493586.4
+            }
+          },
+          "case_id": "D-03-large-repo-contract-migration",
+          "arm": "pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low",
+          "expected_tier": "L"
+        },
+        "D-03-large-repo-contract-migration::pdd:lean": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 1524537.6,
+            "p25": 1524537.6,
+            "p75": 1524537.6,
+            "min": 1524537.6,
+            "max": 1524537.6
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 381.723,
+            "p25": 381.723,
+            "p75": 381.723,
+            "min": 381.723,
+            "max": 381.723
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.657,
+            "p25": 0.657,
+            "p75": 0.657,
+            "min": 0.657,
+            "max": 0.657
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 1524537.6,
+              "p25": 1524537.6,
+              "p75": 1524537.6,
+              "min": 1524537.6,
+              "max": 1524537.6
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 1210554.0,
+              "p25": 1210554.0,
+              "p75": 1210554.0,
+              "min": 1210554.0,
+              "max": 1210554.0
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 2396518.4,
+              "p25": 2396518.4,
+              "p75": 2396518.4,
+              "min": 2396518.4,
+              "max": 2396518.4
+            }
+          },
+          "case_id": "D-03-large-repo-contract-migration",
+          "arm": "pdd:lean",
+          "expected_tier": "L"
+        }
+      },
+      "by_arm": {
+        "pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low": {
+          "total_count": 3,
+          "pass_count": 3,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 3,
+            "median": 621186.0,
+            "p25": 490630.4,
+            "p75": 1385032.25,
+            "min": 360074.8,
+            "max": 2148878.5
+          },
+          "duration_seconds": {
+            "count": 3,
+            "median": 204.3259,
+            "p25": 173.9004,
+            "p75": 342.6078,
+            "min": 143.4748,
+            "max": 480.8896
+          },
+          "cache_hit_rate": {
+            "count": 3,
+            "median": 0.7859,
+            "p25": 0.7676,
+            "p75": 0.7965,
+            "min": 0.7494,
+            "max": 0.807
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 3,
+              "median": 621186.0,
+              "p25": 490630.4,
+              "p75": 1385032.25,
+              "min": 360074.8,
+              "max": 2148878.5
+            },
+            "conservative_cache": {
+              "count": 3,
+              "median": 492716.0,
+              "p25": 419960.5,
+              "p75": 1092288.25,
+              "min": 347205.0,
+              "max": 1691860.5
+            },
+            "high_output_premium": {
+              "count": 3,
+              "median": 1037498.0,
+              "p25": 779307.5,
+              "p75": 2265542.2,
+              "min": 521117.0,
+              "max": 3493586.4
+            }
+          },
+          "arm": "pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low"
+        },
+        "pdd:lean": {
+          "total_count": 3,
+          "pass_count": 3,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 3,
+            "median": 294772.4,
+            "p25": 234648.55,
+            "p75": 909655.0,
+            "min": 174524.7,
+            "max": 1524537.6
+          },
+          "duration_seconds": {
+            "count": 3,
+            "median": 136.329,
+            "p25": 99.4518,
+            "p75": 259.026,
+            "min": 62.5746,
+            "max": 381.723
+          },
+          "cache_hit_rate": {
+            "count": 3,
+            "median": 0.6933,
+            "p25": 0.6752,
+            "p75": 0.7463,
+            "min": 0.657,
+            "max": 0.7993
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 3,
+              "median": 294772.4,
+              "p25": 234648.55,
+              "p75": 909655.0,
+              "min": 174524.7,
+              "max": 1524537.6
+            },
+            "conservative_cache": {
+              "count": 3,
+              "median": 289337.0,
+              "p25": 246031.375,
+              "p75": 749945.5,
+              "min": 202725.75,
+              "max": 1210554.0
+            },
+            "high_output_premium": {
+              "count": 3,
+              "median": 404248.4,
+              "p25": 311562.55,
+              "p75": 1400383.4,
+              "min": 218876.7,
+              "max": 2396518.4
+            }
+          },
+          "arm": "pdd:lean"
+        }
+      }
+    },
+    "records_count": 6,
+    "by_case_arm": {
+      "D-01-semantic-defect-blind-review::pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low": {
+        "case_id": "D-01-semantic-defect-blind-review",
+        "arm": "pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low",
+        "tier": "M",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 621186.0,
+        "sensitivity_eq_tokens": {
+          "standard": 621186.0,
+          "conservative_cache": 492716.0,
+          "high_output_premium": 1037498.0
+        },
+        "duration_seconds": 204.326,
+        "phase_timings": {
+          "Phase 2-3": 88.15,
+          "Phase 4": 106.02
+        },
+        "calls": 16.0,
+        "eff_in": 137549.0,
+        "cold_start_in": 28369.0,
+        "cache_hit_rate": 0.7859,
+        "prefix_alignment_rate": 1.0068,
+        "reboots": 0.0,
+        "r1_pass_rate": 0.0,
+        "by_model": {
+          "gemini-4-neon-high": {
+            "model": "gemini-4-neon-high",
+            "input_tokens": 42241,
+            "cache_read_tokens": 68700,
+            "output_tokens": 16994,
+            "eff_in": 49111.0,
+            "cold_start_in": 12997,
+            "calls": 4,
+            "cache_hit_rate": 0.6192
+          },
+          "gemini-helium-high": {
+            "model": "gemini-helium-high",
+            "input_tokens": 50179,
+            "cache_read_tokens": 300600,
+            "output_tokens": 25042,
+            "eff_in": 80239.0,
+            "cold_start_in": 13881,
+            "calls": 9,
+            "cache_hit_rate": 0.8569
+          },
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 8199,
+            "cache_read_tokens": 0,
+            "output_tokens": 1059,
+            "eff_in": 8199.0,
+            "cold_start_in": 1491,
+            "calls": 3,
+            "cache_hit_rate": 0.0
+          }
+        },
+        "failure_reasons": []
+      },
+      "D-01-semantic-defect-blind-review::pdd:lean": {
+        "case_id": "D-01-semantic-defect-blind-review",
+        "arm": "pdd:lean",
+        "tier": "M",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 294772.4,
+        "sensitivity_eq_tokens": {
+          "standard": 294772.4,
+          "conservative_cache": 289337.0,
+          "high_output_premium": 404248.4
+        },
+        "duration_seconds": 136.329,
+        "phase_timings": {
+          "Phase 2-3": 74.97,
+          "Phase 4": 51.58,
+          "Phase 5": 0.0
+        },
+        "calls": 13.0,
+        "eff_in": 112312.4,
+        "cold_start_in": 26570.0,
+        "cache_hit_rate": 0.6933,
+        "prefix_alignment_rate": 0.9891,
+        "reboots": 0.0,
+        "r1_pass_rate": 0.0,
+        "by_model": {
+          "gemini-helium-high": {
+            "model": "gemini-helium-high",
+            "input_tokens": 83566,
+            "cache_read_tokens": 207044,
+            "output_tokens": 35514,
+            "eff_in": 104270.4,
+            "cold_start_in": 25093,
+            "calls": 10,
+            "cache_hit_rate": 0.7124
+          },
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 8042,
+            "cache_read_tokens": 0,
+            "output_tokens": 978,
+            "eff_in": 8042.0,
+            "cold_start_in": 1477,
+            "calls": 3,
+            "cache_hit_rate": 0.0
+          }
+        },
+        "failure_reasons": []
+      },
+      "D-02-ambiguous-rootcause-disguised-risk::pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low": {
+        "case_id": "D-02-ambiguous-rootcause-disguised-risk",
+        "arm": "pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low",
+        "tier": "M",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 360074.8,
+        "sensitivity_eq_tokens": {
+          "standard": 360074.8,
+          "conservative_cache": 347205.0,
+          "high_output_premium": 521117.0
+        },
+        "duration_seconds": 143.475,
+        "phase_timings": {
+          "Phase 1": 49.55,
+          "Phase 2-3": 52.94,
+          "Phase 4": 30.19,
+          "Phase 5": 0.0
+        },
+        "calls": 16.0,
+        "eff_in": 137859.4,
+        "cold_start_in": 29141.0,
+        "cache_hit_rate": 0.807,
+        "prefix_alignment_rate": 0.9873,
+        "reboots": 0.0,
+        "r1_pass_rate": 1.0,
+        "by_model": {
+          "gemini-4-neon-high": {
+            "model": "gemini-4-neon-high",
+            "input_tokens": 24291,
+            "cache_read_tokens": 18242,
+            "output_tokens": 4117,
+            "eff_in": 26115.2,
+            "cold_start_in": 18241,
+            "calls": 2,
+            "cache_hit_rate": 0.4289
+          },
+          "gemini-helium-high": {
+            "model": "gemini-helium-high",
+            "input_tokens": 64232,
+            "cache_read_tokens": 388252,
+            "output_tokens": 20418,
+            "eff_in": 103057.2,
+            "cold_start_in": 9254,
+            "calls": 11,
+            "cache_hit_rate": 0.858
+          },
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 8687,
+            "cache_read_tokens": 0,
+            "output_tokens": 1228,
+            "eff_in": 8687.0,
+            "cold_start_in": 1646,
+            "calls": 3,
+            "cache_hit_rate": 0.0
+          }
+        },
+        "failure_reasons": []
+      },
+      "D-02-ambiguous-rootcause-disguised-risk::pdd:lean": {
+        "case_id": "D-02-ambiguous-rootcause-disguised-risk",
+        "arm": "pdd:lean",
+        "tier": "M",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 174524.7,
+        "sensitivity_eq_tokens": {
+          "standard": 174524.7,
+          "conservative_cache": 202725.75,
+          "high_output_premium": 218876.7
+        },
+        "duration_seconds": 62.575,
+        "phase_timings": {
+          "Phase 2-3": 54.17,
+          "Phase 5": 0.0
+        },
+        "calls": 11.0,
+        "eff_in": 100604.7,
+        "cold_start_in": 11130.0,
+        "cache_hit_rate": 0.7993,
+        "prefix_alignment_rate": 0.9783,
+        "reboots": 0.0,
+        "r1_pass_rate": 1.0,
+        "by_model": {
+          "gemini-helium-high": {
+            "model": "gemini-helium-high",
+            "input_tokens": 63711,
+            "cache_read_tokens": 286567,
+            "output_tokens": 13812,
+            "eff_in": 92367.7,
+            "cold_start_in": 9495,
+            "calls": 8,
+            "cache_hit_rate": 0.8181
+          },
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 8237,
+            "cache_read_tokens": 0,
+            "output_tokens": 972,
+            "eff_in": 8237.0,
+            "cold_start_in": 1635,
+            "calls": 3,
+            "cache_hit_rate": 0.0
+          }
+        },
+        "failure_reasons": []
+      },
+      "D-03-large-repo-contract-migration::pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low": {
+        "case_id": "D-03-large-repo-contract-migration",
+        "arm": "pdd:balanced:override=use_slim_agents=true;wrapper_model=helium-low",
+        "tier": "L",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 2148878.5,
+        "sensitivity_eq_tokens": {
+          "standard": 2148878.5,
+          "conservative_cache": 1691860.5,
+          "high_output_premium": 3493586.4
+        },
+        "duration_seconds": 480.89,
+        "phase_timings": {
+          "Phase 1": 144.22,
+          "Phase 2-3": 210.81,
+          "Phase 4": 184.1,
+          "Phase 5": 0.0
+        },
+        "calls": 27.0,
+        "eff_in": 524569.7,
+        "cold_start_in": 125559.0,
+        "cache_hit_rate": 0.7494,
+        "prefix_alignment_rate": 1.0018,
+        "reboots": 0.0,
+        "r1_pass_rate": 0.0,
+        "by_model": {
+          "gemini-4-neon-high": {
+            "model": "gemini-4-neon-high",
+            "input_tokens": 205058,
+            "cache_read_tokens": 191289,
+            "output_tokens": 51870,
+            "eff_in": 224186.9,
+            "cold_start_in": 82249,
+            "calls": 8,
+            "cache_hit_rate": 0.4826
+          },
+          "gemini-helium-high": {
+            "model": "gemini-helium-high",
+            "input_tokens": 132952,
+            "cache_read_tokens": 989627,
+            "output_tokens": 71085,
+            "eff_in": 231914.7,
+            "cold_start_in": 28523,
+            "calls": 11,
+            "cache_hit_rate": 0.8816
+          },
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 65798,
+            "cache_read_tokens": 26701,
+            "output_tokens": 8492,
+            "eff_in": 68468.1,
+            "cold_start_in": 14787,
+            "calls": 8,
+            "cache_hit_rate": 0.2887
+          }
+        },
+        "failure_reasons": []
+      },
+      "D-03-large-repo-contract-migration::pdd:lean": {
+        "case_id": "D-03-large-repo-contract-migration",
+        "arm": "pdd:lean",
+        "tier": "L",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 1524537.6,
+        "sensitivity_eq_tokens": {
+          "standard": 1524537.6,
+          "conservative_cache": 1210554.0,
+          "high_output_premium": 2396518.4
+        },
+        "duration_seconds": 381.723,
+        "phase_timings": {
+          "Phase 1": 68.79,
+          "Phase 2-3": 195.82,
+          "Phase 4": 167.74
+        },
+        "calls": 18.0,
+        "eff_in": 394301.0,
+        "cold_start_in": 111321.0,
+        "cache_hit_rate": 0.657,
+        "prefix_alignment_rate": 0.9958,
+        "reboots": 0.0,
+        "r1_pass_rate": null,
+        "by_model": {
+          "gemini-4-neon-high": {
+            "model": "gemini-4-neon-high",
+            "input_tokens": 130909,
+            "cache_read_tokens": 69368,
+            "output_tokens": 27676,
+            "eff_in": 137845.8,
+            "cold_start_in": 69366,
+            "calls": 4,
+            "cache_hit_rate": 0.3464
+          },
+          "gemini-helium-high": {
+            "model": "gemini-helium-high",
+            "input_tokens": 187351,
+            "cache_read_tokens": 563441,
+            "output_tokens": 85791,
+            "eff_in": 243695.1,
+            "cold_start_in": 39419,
+            "calls": 11,
+            "cache_hit_rate": 0.7505
+          },
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 12661,
+            "cache_read_tokens": 991,
+            "output_tokens": 2090,
+            "eff_in": 12760.1,
+            "cold_start_in": 2536,
+            "calls": 3,
+            "cache_hit_rate": 0.0726
+          }
+        },
+        "failure_reasons": []
+      }
+    }
+  },
+  "sanitized": true
+}

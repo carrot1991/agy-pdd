@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.3.1).
+"""Local validator and comprehensive E2E test suite for the agy-pdd (反重力拼多多) Antigravity plugin (v2.3.2).
 
 Checks:
   1. Official Antigravity v1 plugin.json schema & naming constraints

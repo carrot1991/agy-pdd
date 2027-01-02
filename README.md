@@ -6,11 +6,11 @@
   <!-- plugin-badges:start -->
   <p>
     <a href="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml"><img src="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml/badge.svg" height="20" alt="CI Status" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.3.1-2563eb" height="20" alt="Release v2.3.1" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.3.2-2563eb" height="20" alt="Release v2.3.2" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
     <a href="scripts/agy_pdd_workflow.py"><img src="https://img.shields.io/badge/Python-3.10%2B%20Zero%20Deps-3776ab" height="20" alt="Python 3.10+ Zero Deps" /></a>
     <a href="#30-秒快速上手"><img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9" height="20" alt="Cross Platform" /></a>
-    <a href="docs/benchmarks.md"><img src="https://img.shields.io/badge/Benchmark-Up%20to%20--59.3%25%20Tokens-16a34a" height="20" alt="Benchmark Up to -59.3% Tokens" /></a>
+    <a href="docs/benchmarks.md"><img src="https://img.shields.io/badge/Benchmark-Up%20to%20--68.1%25%20Tokens-16a34a" height="20" alt="Benchmark Up to -68.1% Tokens" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569" height="20" alt="MIT License" /></a>
   </p>
   <!-- plugin-badges:end -->
@@ -26,11 +26,11 @@
   </p>
 </div>
 
-> **一句话定位**：专为 **Google Antigravity（Desktop App / CLI / IDE）** 打造的零外部依赖研发自动化插件（MCP Server + Multi-Agent Orchestrator）。丢给它一句需求，自动走完 **分级规划 → 锁模实施 → 0-Token 本地门禁 → 独立双轴 Code Review → P0/P1 阻断修复 → 安全自动提交** 全闭环——**带着完整独立代码评审，反而比裸跑顶配模型省高达 59.3% Token、提速 37.3%。**
+> **一句话定位**：专为 **Google Antigravity（Desktop App / CLI / IDE）** 打造的零外部依赖研发自动化插件（MCP Server + Multi-Agent Orchestrator）。丢给它一句需求，自动走完 **分级规划 → 锁模实施 → 0-Token 本地门禁 → 独立双轴 Code Review → P0/P1 阻断修复 → 安全自动提交** 全闭环——**带着完整独立代码评审，反而比裸跑顶配模型省高达 68.1% Token、提速 52.6%。**
 
 <div align="center">
 
-| 省高达 `-59.3%` Token | 提速高达 `-37.3%` | `100%` 缺陷召回 · `31/31` 全绿 | `0` 外部依赖 · 全平台 |
+| 省高达 `-68.1%` Token | 提速高达 `-52.6%` | `100%` 缺陷召回 · `31/31` 全绿 | `0` 外部依赖 · 全平台 |
 | :---: | :---: | :---: | :---: |
 | 带着独立双轴评审，成本仍远低于裸跑顶配 | 本地 0-Token 门禁 + 缓存复用 + 极简子 Agent | 实测覆盖 73 文件大仓架构迁移，0 次上下文熔断 | 纯 Python 3.10+ 标准库，macOS / Linux / Windows 一键装 |
 
@@ -79,17 +79,17 @@ Standards + Spec · P0/P1 阻断"]
 
 所有数据均基于**隐藏测试 + 硬规范一票否决门禁**，并采用 **100% 真实 `transcript.jsonl` 精确归因**（两套公开基准集共 9 题、**31/31 全绿**、**0 次上下文熔断**、3 组计价权重敏感性方向 100% 一致）：
 
-- **省钱不是靠“降智”**：在核心回归集（6 题）中，三档 **18/18 PASS**、`X-01` 预埋 P0/P1 缺陷召回率 **100%**；较无评审顶配 `neon-high`，`balanced` / `economy` / `lean` 分别省 **`-32.1%` / `-37.1%` / `-59.3%`** Token，端到端提速 **`-1.1%` / `-11.4%` / `-37.3%`**。
-- **73 文件大仓硬仗依然更省更快**：在包含零静态 AST 命中纯语义盲审（`D-01`）、模糊根因排查（`D-02`）与 **73 文件 / ~93KB 生产补丁多租户架构迁移（`D-03`）** 的高辨别度探针集中，5 臂 **13/13 PASS**；即使触发并行 Scout + 双独立并行评审 + R2 拦截返工，`balanced` 仍比无评审 `neon-high` 省 **`-16.9%`**，`economy` / `lean` 甚至比无评审中配 `neon-medium` 分别省 **`-16.1%` / `-28.1%`** 且耗时更短。
+- **省钱不是靠“降智”**：在核心回归集（6 题）中，三档 **18/18 PASS**、`X-01` 预埋 P0/P1 缺陷召回率 **100%**、`0` 次缓存击穿；较无评审顶配 `neon-high`，`balanced`（默认自带局部 P2 自动热修并清零提交）/ `economy` / `lean` 分别省 **`-22.0%` / `-37.1%` / `-68.1%`** Token，端到端提速 **`-2.7%` / `-11.4%` / `-52.6%`**。
+- **73 文件大仓硬仗依然更省更快**：在包含零静态 AST 命中纯语义盲审（`D-01`）、模糊根因排查（`D-02`）与 **73 文件 / ~93KB 生产补丁多租户架构迁移（`D-03`）** 的高辨别度探针集中，5 臂 **13/13 PASS**；即使触发并行 Scout + 双独立并行评审 + 局部 P2 热修清零，`balanced` 仍比无评审 `neon-high` 省 **`-17.3%`**、提速 **`-14.7%`**，`economy` / `lean` 甚至比无评审中配 `neon-medium` 分别省 **`-16.1%` / `-31.2%`** 且耗时更短（`lean` 提速 **`-25.2%`**）。
 
 ### 1. 核心回归集（`core` · 6 题 S/M/L 与缺陷召回闭环）
 
 | 档位 / 对照 | 定位与适用场景 | 质量门禁 | 正向 4 题总消耗（较 `neon-high`） | 正向 4 题总耗时 | 全量 6 题总消耗 |
 |---|---|---:|---:|---:|---:|
 | `baseline:neon-high` | 无评审裸跑顶配对照基线 | 4/4 PASS | `3,242.6k` | `794s` | — |
-| **`balanced`**（默认） | 日常主力开发，质量与成本兼得 | **6/6 PASS** | **`2,202.2k` (`-32.1%`)** | **`785s` (`-1.1%`)** | **`2,648.4k`** (`954s`) |
-| **`economy`** | 常规迭代，优先节省高档模型额度 | **6/6 PASS** | **`2,041.2k` (`-37.1%`)** | **`703s` (`-11.4%`)** | **`2,477.1k`** (`866s`) |
-| **`lean`** | Bugfix / 高频小改，极致性价比 | **6/6 PASS** | **`1,320.8k` (`-59.3%`)** | **`498s` (`-37.3%`)** | **`1,644.9k`** (`626s`) |
+| **`balanced`**（默认 · `v2.3.2`） | 日常主力开发，质量与成本兼得（含局部 P2 热修清零） | **6/6 PASS** | **`2,528.9k` (`-22.0%`)** | **`772s` (`-2.7%`)** | **`3,143.2k`** (`1,001s`) |
+| **`economy`**（基线） | 常规迭代，优先节省高档模型额度 | **6/6 PASS** | **`2,041.2k` (`-37.1%`)** | **`703s` (`-11.4%`)** | **`2,477.1k`** (`866s`) |
+| **`lean`**（`v2.3.2`） | Bugfix / 高频小改，极致性价比 | **6/6 PASS** | **`1,035.1k` (`-68.1%`)** | **`376s` (`-52.6%`)** | **`1,355.5k`** (`486s`) |
 
 ### 2. 高辨别度质量探针集（`discriminative` · 73 文件大仓迁移 + 零静检盲审）
 
@@ -97,11 +97,11 @@ Standards + Spec · P0/P1 阻断"]
 |---|---:|---:|---:|---:|---:|---:|
 | `baseline:neon-high` | 2/2 PASS | `3,035.3k` (`732s`) | 基准 | `+22.8%` | — | — |
 | `baseline:neon-medium` | 2/2 PASS | `2,471.2k` (`594s`) | `-18.6%` | 基准 | — | — |
-| **`balanced`**（默认） | **3/3 PASS** | **`2,522.2k`** (`693s`) | **`-16.9%`** | `+2.1%` *(高输出 `-4.6%`)* | **`3,090.2k`** | `898s` |
-| **`economy`**（省额） | **3/3 PASS** | **`2,073.0k`** (`583s`) | **`-31.7%`** | **`-16.1%`** | **`2,514.6k`** (`-18.6%`) | `783s` (`-12.8%`) |
-| **`lean`**（极省） | **3/3 PASS** | **`1,776.2k`** (`585s`) | **`-41.5%`** | **`-28.1%`** | **`2,014.7k`** (`-34.8%`) | `746s` (`-16.9%`) |
+| **`balanced`**（默认 · `v2.3.2`） | **3/3 PASS** | **`2,509.0k`** (`624s`) | **`-17.3%`** | `+1.5%` *(高输出 `-5.7%`)* | **`3,130.1k`** | `829s` |
+| **`economy`**（基线） | **3/3 PASS** | **`2,073.0k`** (`583s`) | **`-31.7%`** | **`-16.1%`** | **`2,514.6k`** (`-19.7%`) | `783s` (`-5.5%`) |
+| **`lean`**（`v2.3.2`） | **3/3 PASS** | **`1,699.1k`** (`444s`) | **`-44.0%`** | **`-31.2%`** | **`1,993.8k`** (`-36.3%`) | `581s` (`-29.9%`) |
 
-> 👉 查看分题明细、3 组权重敏感性校验、脱敏快照（[`v2.2.2-discriminative.md`](benchmarks/baselines/v2.2.2-discriminative.md)）与本地一键复现命令：**[基准测试与效果量化](docs/benchmarks.md)** ｜ **[基准框架手册](benchmarks/README.md)**
+> 👉 查看分题明细、3 组权重敏感性校验、脱敏快照（[`v2.3.2-balanced.md`](benchmarks/baselines/v2.3.2-balanced.md) / [`v2.3.2-lean.md`](benchmarks/baselines/v2.3.2-lean.md) / [`v2.3.2-discriminative.md`](benchmarks/baselines/v2.3.2-discriminative.md)）与本地一键复现命令：**[基准测试与效果量化](docs/benchmarks.md)** ｜ **[基准框架手册](benchmarks/README.md)**
 
 ---
 
@@ -191,7 +191,7 @@ python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py uninstall
 
 不同于简单的 Prompt 模板，AGY PDD 通过确定性 Python 状态机 + MCP 协议把“省额度”和“保质量”做成了硬约束：
 
-- **Prefix Cache 优先治理**：双轴评审静态前缀字节对齐、实时 `tokens_used()` 水位与 270s TTL 守卫，配合极简子 Agent（`pdd-lean-worker` / `pdd-lean-reviewer`）把冷启动开销降低 `-86% ~ -96.6%`。
+- **Prefix Cache 优先治理**：双轴评审静态前缀字节对齐、Schema 锁模防击穿、实时 `tokens_used()` 水位与 600s 实测校准 TTL 守卫，配合极简子 Agent（`pdd-lean-worker` / `pdd-lean-reviewer`）把冷启动开销降低 `-86% ~ -96.6%`。
 - **0-Token 本地门禁与 Gatekeeper**：编译、测试、密钥泄露检测、Static AST 静检以及双轴评审结果并集汇总全部由本地 Python 确定性执行，拦截低级错误零 LLM Token 消耗。
 - **根治多 Agent “传话筒失真”**：将有界原始用户需求与关键签名/常量契约直通 Plan Critic、Work Agent 与双轴评审，避免大仓重构中层层摘要导致的接口漏项。
 - **生产级 Git 安全边界与零遥测**：自动隔离启动前已有的无关脏文件、支持并发脏工作区重叠守卫、阻断敏感文件提交；纯本地 Python 标准库运行，零外部依赖、零遥测上报。
@@ -240,13 +240,19 @@ python3 ~/.gemini/config/plugins/agy-pdd/scripts/install.py uninstall
 | **[参数配置与进阶用法](docs/configuration.md)** | 全量 `Args` 参数参考、典型配置示例、断点续跑、极简子 Agent 与 P2 顺手修复闭环 |
 | **[基准测试与效果量化](docs/benchmarks.md)** | 各档位分题实测对比表、3 组权重敏感性分析、脱敏快照索引与本地复现命令 |
 | **[基准测试框架手册](benchmarks/README.md)** | 9 题公开场景（`core` + `discriminative`）、多语言外仓重放、一票否决门禁与 `benchmark.py` 子命令 |
-| **[本地校验与版本发布](docs/development.md)** | 结构与 32 组 E2E 回归校验、SemVer 发版流程与参与贡献指南 |
+| **[本地校验与版本发布](docs/development.md)** | 结构与 40 组 E2E 回归校验、SemVer 发版流程与参与贡献指南 |
 | **[变更日志](CHANGELOG.md)** | 遵循 Keep a Changelog 规范的完整版本发布历史 |
 | **[安全策略](SECURITY.md)** | 纯本地零遥测执行边界、权限说明与安全漏洞私密反馈流程 |
 
 ---
 
 ## 最新动态
+
+### v2.3.2
+
+- **全链路缓存治理与 Schema 锁模升级**：基于 12 个真实迁移会话量化审计落地 5 项无损质量优化——① `balanced` 默认启用局部小批量 P2 热缓存直通（`auto_fix_p2_max_items=4` + `auto_fix_p2_localized_only=True`，支持并行双评后热复用 `standards_reviewer`）；② Tier M 同模型任务自动启用同会话两阶段 Plan-Then-Act（`same_session_plan_mode="same_model"`，附 0-Token 只读门禁）；③ `ManagedSession` 新增 `finish` Schema 锁模防前缀击穿（统一 `SAME_SESSION_WORK_SCHEMA` 与 `AXIS_REVIEW_SCHEMA` 锁定复审），消除热复用 `cr=0` 失效；④ 校准真实缓存 TTL（`600s` 分档 `600/540/480s`）、局部修复 `200K` 动态水位与 `75KB` 并行双评门槛；⑤ 强化 Worker 批处理与门禁失败 `±30` 行源码预注入、主控 Pre-Flight 禁预读源码纪律。
+- **同仓并发会话隔离与显式模型路由加固**：新增 Work 窗口哈希归属追踪（`owned_files`/`owned_file_hashes`）、兄弟/外部并发文件隔离与 `BLOCKED_CONCURRENT_CONFLICT` 硬阻断；消除子 Agent 模糊档位别名回退，并修复门禁客观测评覆盖、Surgeon 兄弟隔离与 `git HEAD` fail-closed 校验。
+- **最新 `v2.3.2` 基准实测（`balanced` + `lean` 全量 18/18 PASS、0 重启、0 缓存击穿）**：`lean` 在核心回归集正向 4 题较无评审顶配 `neon-high` 降耗跃升至 **`-68.1%`**、提速 **`-52.6%`**（73 文件大仓 `D-03` 提速 `-25.5%`）；`balanced` 在默认自带局部 P2 自动清零下缓存命中率最高提升 **`+28.8pp`**（`M-01 80.2%`、`M-02 84.5%`、`D-02 80.7%`），`D-03` 降耗 `-9.9%` 且提速 `-15.5%`；回归测试扩展至 **40 组 E2E + 136 项基准单测**。
 
 ### v2.3.1
 

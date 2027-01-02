@@ -6,11 +6,11 @@
   <!-- plugin-badges:start -->
   <p>
     <a href="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml"><img src="https://github.com/carrot1991/agy-pdd/actions/workflows/ci.yml/badge.svg" height="20" alt="CI Status" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.3.1-2563eb" height="20" alt="Release v2.3.1" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v2.3.2-2563eb" height="20" alt="Release v2.3.2" /></a>
     <a href="plugin.json"><img src="https://img.shields.io/badge/Antigravity-Plugin%20v1-0f172a" height="20" alt="Antigravity Plugin v1" /></a>
     <a href="scripts/agy_pdd_workflow.py"><img src="https://img.shields.io/badge/Python-3.10%2B%20Zero%20Deps-3776ab" height="20" alt="Python 3.10+ Zero Deps" /></a>
     <a href="#quick-start"><img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-0ea5e9" height="20" alt="Cross Platform" /></a>
-    <a href="docs/benchmarks.md"><img src="https://img.shields.io/badge/Benchmark-Up%20to%20--59.3%25%20Tokens-16a34a" height="20" alt="Benchmark Up to -59.3% Tokens" /></a>
+    <a href="docs/benchmarks.md"><img src="https://img.shields.io/badge/Benchmark-Up%20to%20--68.1%25%20Tokens-16a34a" height="20" alt="Benchmark Up to -68.1% Tokens" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569" height="20" alt="MIT License" /></a>
   </p>
   <!-- plugin-badges:end -->
@@ -26,11 +26,11 @@
   </p>
 </div>
 
-> **In one sentence**: A zero-dependency autonomous engineering loop plugin (MCP Server + Multi-Agent Orchestrator) for **Google Antigravity (Desktop App / CLI / IDE)**. Give it a single prompt and it drives **Tiered Planning → Cache-Locked Implementation → 0-Token Local Quality Gate → Independent Dual-Axis Code Review → P0/P1 Blocking Fix Loop → Safe Git Closeout**—**shipping with independent code review while spending up to 59.3% fewer tokens and 37.3% less wall-clock time than running a raw top-tier model.**
+> **In one sentence**: A zero-dependency autonomous engineering loop plugin (MCP Server + Multi-Agent Orchestrator) for **Google Antigravity (Desktop App / CLI / IDE)**. Give it a single prompt and it drives **Tiered Planning → Cache-Locked Implementation → 0-Token Local Quality Gate → Independent Dual-Axis Code Review → P0/P1 Blocking Fix Loop → Safe Git Closeout**—**shipping with independent code review while spending up to 68.1% fewer tokens and 52.6% less wall-clock time than running a raw top-tier model.**
 
 <div align="center">
 
-| Up to `-59.3%` Tokens | Up to `-37.3%` Faster | `100%` Defect Recall · `31/31` PASS | `0` External Deps · Cross-Platform |
+| Up to `-68.1%` Tokens | Up to `-52.6%` Faster | `100%` Defect Recall · `31/31` PASS | `0` External Deps · Cross-Platform |
 | :---: | :---: | :---: | :---: |
 | Ships with independent review yet costs far less than raw top-tier runs | 0-Token local gate + prefix cache reuse + slim subagents | Verified up to a 73-file architecture migration with 0 context reboots | Pure Python 3.10+ stdlib · macOS / Linux / Windows |
 
@@ -77,17 +77,17 @@ Standards + Spec · P0/P1 Blocking"]
 
 Every run is verified against **hidden tests + hard standards veto gates** with **100% real `transcript.jsonl` token attribution** across 2 public suites (9 tasks total, **31/31 PASS**, **0 context-limit reboots**, and 100% directional consistency across 3 pricing weight profiles):
 
-- **Cost savings without quality compromises**: Across the 6-task `core` regression suite, all three profiles pass **18/18** with **100%** seeded P0/P1 defect recall (`X-01`), cutting token cost by **`-32.1%` / `-37.1%` / `-59.3%`** and wall-clock time by **`-1.1%` / `-11.4%` / `-37.3%`** vs unreviewed `neon-high`.
-- **Proven on real-world scale**: On the `discriminative` suite—including zero-AST pure semantic blind review (`D-01`), disguised cross-module root-cause debugging (`D-02`), and a **73-file / ~93 KB production-patch migration (`D-03`)**—all 5 arms pass **13/13**. Even when triggering parallel Scouts, dual parallel reviewers, and an R2 rework loop, `balanced` saves **`-16.9%`** vs unreviewed `neon-high`, while `economy` and `lean` beat unreviewed `neon-medium` by **`-16.1%`** and **`-28.1%`** with lower latency.
+- **Cost savings without quality compromises**: Across the 6-task `core` regression suite, all three profiles pass **18/18** with **100%** seeded P0/P1 defect recall (`X-01`) and **0 cache wipes**; vs unreviewed `neon-high`, `balanced` (now including default in-run localized P2 auto-polish & commit), `economy`, and `lean` cut token cost by **`-22.0%` / `-37.1%` / `-68.1%`** and wall-clock time by **`-2.7%` / `-11.4%` / `-52.6%`**.
+- **Proven on real-world scale**: On the `discriminative` suite—including zero-AST pure semantic blind review (`D-01`), disguised cross-module root-cause debugging (`D-02`), and a **73-file / ~93 KB production-patch migration (`D-03`)**—all 5 arms pass **13/13**. Even when triggering parallel Scouts, dual parallel reviewers, and in-run P2 polish, `balanced` saves **`-17.3%`** tokens and **`-14.7%`** wall time vs unreviewed `neon-high`, while `economy` and `lean` beat unreviewed `neon-medium` by **`-16.1%`** and **`-31.2%`** (`lean` **`-25.2%`** faster).
 
 ### 1. Core Regression Suite (`core` · 6 S/M/L & defect-recall tasks)
 
 | Profile / Baseline | Best For | Quality Gate | Positive 4 Tasks (vs `neon-high`) | Positive 4 Wall Time | All 6 Tasks Tokens |
 |---|---|---:|---:|---:|---:|
 | `baseline:neon-high` | Raw top-tier model without review | 4/4 PASS | `3,242.6k` | `794s` | — |
-| **`balanced`** *(default)* | Daily feature work (quality + cost balance) | **6/6 PASS** | **`2,202.2k` (`-32.1%`)** | **`785s` (`-1.1%`)** | **`2,648.4k`** (`954s`) |
-| **`economy`** | Quota-conscious regular iteration | **6/6 PASS** | **`2,041.2k` (`-37.1%`)** | **`703s` (`-11.4%`)** | **`2,477.1k`** (`866s`) |
-| **`lean`** | Bugfixes & high-frequency small changes | **6/6 PASS** | **`1,320.8k` (`-59.3%`)** | **`498s` (`-37.3%`)** | **`1,644.9k`** (`626s`) |
+| **`balanced`** *(default · `v2.3.2`)* | Daily feature work (incl. warm localized P2 polish) | **6/6 PASS** | **`2,528.9k` (`-22.0%`)** | **`772s` (`-2.7%`)** | **`3,143.2k`** (`1,001s`) |
+| **`economy`** *(baseline)* | Quota-conscious regular iteration | **6/6 PASS** | **`2,041.2k` (`-37.1%`)** | **`703s` (`-11.4%`)** | **`2,477.1k`** (`866s`) |
+| **`lean`** *(`v2.3.2`)* | Bugfixes & high-frequency small changes | **6/6 PASS** | **`1,035.1k` (`-68.1%`)** | **`376s` (`-52.6%`)** | **`1,355.5k`** (`486s`) |
 
 ### 2. High-Discrimination Suite (`discriminative` · 73-file migration & zero-AST blind review)
 
@@ -95,11 +95,11 @@ Every run is verified against **hidden tests + hard standards veto gates** with 
 |---|---:|---:|---:|---:|---:|---:|
 | `baseline:neon-high` | 2/2 PASS | `3,035.3k` (`732s`) | baseline | `+22.8%` | — | — |
 | `baseline:neon-medium` | 2/2 PASS | `2,471.2k` (`594s`) | `-18.6%` | baseline | — | — |
-| **`balanced`** *(default)* | **3/3 PASS** | **`2,522.2k`** (`693s`) | **`-16.9%`** | `+2.1%` *(high-out `-4.6%`)* | **`3,090.2k`** | `898s` |
-| **`economy`** | **3/3 PASS** | **`2,073.0k`** (`583s`) | **`-31.7%`** | **`-16.1%`** | **`2,514.6k`** (`-18.6%`) | `783s` (`-12.8%`) |
-| **`lean`** | **3/3 PASS** | **`1,776.2k`** (`585s`) | **`-41.5%`** | **`-28.1%`** | **`2,014.7k`** (`-34.8%`) | `746s` (`-16.9%`) |
+| **`balanced`** *(default · `v2.3.2`)* | **3/3 PASS** | **`2,509.0k`** (`624s`) | **`-17.3%`** | `+1.5%` *(high-out `-5.7%`)* | **`3,130.1k`** | `829s` |
+| **`economy`** *(baseline)* | **3/3 PASS** | **`2,073.0k`** (`583s`) | **`-31.7%`** | **`-16.1%`** | **`2,514.6k`** (`-19.7%`) | `783s` (`-5.5%`) |
+| **`lean`** *(`v2.3.2`)* | **3/3 PASS** | **`1,699.1k`** (`444s`) | **`-44.0%`** | **`-31.2%`** | **`1,993.8k`** (`-36.3%`) | `581s` (`-29.9%`) |
 
-> 👉 Full per-task metrics, 3-weight sensitivity analysis, snapshots ([`v2.2.2-discriminative.md`](benchmarks/baselines/v2.2.2-discriminative.md)), and local replay commands: **[Benchmarks Report](docs/benchmarks.md)** ｜ **[Benchmark Harness Guide](benchmarks/README.md)**
+> 👉 Full per-task metrics, 3-weight sensitivity analysis, snapshots ([`v2.3.2-balanced.md`](benchmarks/baselines/v2.3.2-balanced.md) / [`v2.3.2-lean.md`](benchmarks/baselines/v2.3.2-lean.md) / [`v2.3.2-discriminative.md`](benchmarks/baselines/v2.3.2-discriminative.md)), and local replay commands: **[Benchmarks Report](docs/benchmarks.md)** ｜ **[Benchmark Harness Guide](benchmarks/README.md)**
 
 ---
 
@@ -189,7 +189,7 @@ Individual stages can also be invoked standalone: `/plan-handoff` · `/impl-hand
 
 Instead of loose prompt templates, AGY PDD enforces cost and quality guarantees through a deterministic Python state machine and MCP server:
 
-- **Prefix-Cache-First Governance**: Byte-identical static prefixes across dual-axis reviewers, real-time `tokens_used()` watermarks, and 270s cache TTL guards—paired with ultra-slim subagents (`pdd-lean-worker` / `pdd-lean-reviewer`) that cut cold-start prompt overhead by `-86%` to `-96.6%`.
+- **Prefix-Cache-First Governance**: Byte-identical static prefixes across dual-axis reviewers, schema-locked warm reuse, real-time `tokens_used()` watermarks, and 600s calibrated cache TTL guards—paired with ultra-slim subagents (`pdd-lean-worker` / `pdd-lean-reviewer`) that cut cold-start prompt overhead by `-86%` to `-96.6%`.
 - **0-Token Local Quality Gate & Gatekeeper**: Builds, tests, secret scanning, Static AST checks, and dual-axis review merging all run deterministically in local Python—catching preventable errors with zero review LLM tokens.
 - **No More Multi-Agent "Telephone-Game" Decay**: Bounded original requirement and contract signatures pass directly into Plan Critic, Work Agent, and both reviewers, preventing silent signature drift during large migrations.
 - **Production-Safe Git Boundaries & Zero Telemetry**: Baseline dirty-file isolation, concurrent workspace overlap guards, and sensitive-file blockers—running 100% locally on Python stdlib with zero telemetry.
@@ -236,13 +236,19 @@ Yes. Phase 0 records a Git baseline and file-hash snapshot of pre-existing dirty
 | **[Configuration & Advanced Usage](docs/configuration.md)** | Full `Args` reference, recipes, resume flags, slim subagents, and P2 polish loop *(ZH)* |
 | **[Benchmarks Report](docs/benchmarks.md)** | Per-task tables, 3-weight sensitivity analysis, snapshots, and replay commands *(ZH)* |
 | **[Benchmark Harness Guide](benchmarks/README.md)** | 9 public cases (`core` + `discriminative`), multi-language external repo replay, and CLI *(ZH)* |
-| **[Validation, Release & Contributing](docs/development.md)** | 32 E2E regression suites, SemVer release automation, and contribution guide *(ZH)* |
+| **[Validation, Release & Contributing](docs/development.md)** | 40 E2E regression suites, SemVer release automation, and contribution guide *(ZH)* |
 | **[Changelog](CHANGELOG.md)** | Complete version history following Keep a Changelog |
 | **[Security Policy](SECURITY.md)** | Local-only execution boundary, zero-telemetry guarantee, and vulnerability reporting |
 
 ---
 
 ## What's New
+
+### v2.3.2
+
+- **Full-Pipeline Cache Governance & Schema-Locked Warm Reuse**: Landed 5 lossless optimizations driven by a 12-session production audit—① default localized warm-cache P2 auto-polish for `balanced` (`auto_fix_p2_max_items=4`, `auto_fix_p2_localized_only=True`, plus `standards_reviewer` reuse after parallel dual-review); ② same-model Tier M same-session two-phase Plan-Then-Act (`same_session_plan_mode="same_model"`) with a 0-Token read-only mutation guard; ③ `ManagedSession` finish-schema locking (`SAME_SESSION_WORK_SCHEMA` & `AXIS_REVIEW_SCHEMA` lock) preventing 100% KV cache resets on warm reuse; ④ calibrated cache TTL (`600s` tiered `600/540/480s`), `200K` localized-fix watermark override, and `75KB` dual-session threshold; ⑤ batched worker execution, ±30-line local-gate failure excerpts, and parent Pre-Flight anti-preread discipline.
+- **Concurrent Same-Repo Session Isolation & Explicit Model Routing Hardening**: Added pre/post file-hash ownership tracking (`owned_files`/`owned_file_hashes`), sibling/external dirty-file isolation, and `BLOCKED_CONCURRENT_CONFLICT` fail-closed protection across workflow & MCP; removed ambiguous tier-alias fallbacks, added objective local-gate override & transient sibling retry, and tightened fail-closed `git HEAD` checks.
+- **Refreshed `v2.3.2` Benchmarks (18/18 PASS, 0 reboots, 0 cache wipes)**: `lean` now cuts `core` positive-4 token cost by **`-68.1%`** and wall time by **`-52.6%`** vs unreviewed `neon-high` (`D-03` 73-file migration `-25.5%` faster); `balanced` boosts cache hit rates up to **`+28.8pp`** (`M-01 80.2%`, `M-02 84.5%`, `D-02 80.7%`) while automatically polishing localized P2s to zero and speeding up `D-03` by `-15.5%`; regression suite expanded to **40 E2E groups + 136 unit tests**.
 
 ### v2.3.1
 

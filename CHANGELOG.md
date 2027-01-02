@@ -9,6 +9,29 @@
 
 ## [Unreleased]
 
+## [v2.3.2] - 2027-01-02
+
+### 新增
+- **同仓并发会话文件隔离与冲突硬阻断**：在 `scripts/agy_pdd_workflow.py` 与 `scripts/handoff_mcp_server.py` 双端实现 Work Agent 执行窗口 pre/post 哈希归属追踪（`owned_files`/`owned_file_hashes`，支持 `AWAITING_P2_DECISION`、`LocalGateFix` 与 `closeout_only` 继承），自动隔离兄弟 `.handoff` 活跃任务与外部无 `.handoff` 并发改动，并在共享文件冲突或窗口外篡改时触发 `BLOCKED_CONCURRENT_CONFLICT` 硬阻断；同步消除已删未跟踪产物、等价共享文件 `APPROVED` 死锁与活跃兄弟借残留 `closeout.status` 绕过阻断的边界漏洞。
+- **局部 P2 默认热缓存自动闭环（2B）**：新增 `auto_fix_p2_max_items` 与 `auto_fix_p2_localized_only` 参数（`balanced` 未显式传参时默认 `4` + `True`，其余档位默认 `0` + `False`；显式传参严格向后兼容），对 `<= 4` 项局部 P2 直接在当前热会话执行 1 轮热修复、增量复审并直通自动收尾；支持并行双评（`single_reviewer is None`）后热复用 `standards_reviewer`，非局部/重重构/超阈值 P2 仍暂停询问用户。
+- **Tier M 同模型同会话两阶段 Plan-Then-Act（3B）**：新增 `same_session_plan_mode`（默认 `"same_model"`，可选 `"off"`），当 `balanced` Tier M 未触发高危升级且 `planner_exec_model == models["implementer"]` 时，Phase 1 在同一 `work_session` 内执行只读规划（附 0-Token 工作区哈希变更 Fail-Closed 守卫与完整 Plan 契约校验），随后无缝热复用进入 Phase 2 实施；Phase 4 独立双轴评审继续保持 100% 独立会话隔离。
+
+### 优化
+- **热会话 `finish` Schema 锁模防前缀缓存击穿**：在 `ManagedSession` 新增 `locked_schema_sig` 与 `matches_schema()` 校验；3B 统一锁定 `SAME_SESSION_WORK_SCHEMA` 并精简 `warm_impl_r1_prompt` 去除重复被调依赖摘录；2B Auto P2 与 R2+ 单会话复审复用已锁定 `AXIS_REVIEW_SCHEMA` 的评审会话时保持原 Schema 字节一致，彻底消除热复用时服务端重写工具定义导致的 `cache_read = 0` 缓存击穿。
+- **真实缓存 TTL 校准、局部修复动态水位与双评门槛优化（L5）**：基于 12 个真实迁移会话 730 轮日志实证，将默认 `cache_ttl_seconds` 由 `270` 校准至 `600`（分段 `600/540/480s`，阈值 `100K/150K`），同步对齐 MCP `tool_init_workflow` 默认值；新增 `localized_fix_watermark_tokens=200000` 保护 140K–185K 热 Worker 执行局部小修免于无谓冷重启；将 `dual_session_patch_bytes` 默认值由 `45000` 提升至 `75000`，让中等重改动优先走高命中率的 `single-session-two-turn`；并在 `use_slim_agents=True` 下解除无效跨会话 Prefix Cache Guard 拦截。
+- **消除 2048 尾部回退税与主控 Pre-Flight 瘦身（L3 + L4）**：强化 `agents/pdd-lean-worker.md` 与工作流提示词的多处编辑/复合命令批处理及同会话禁重读纪律；`_build_local_gate_fix_prompts` 自动解析报错点并 0-Token 预注入 `±30` 行源码摘录；`skills/agy-pdd/SKILL.md` 明示主入口脚本路径 `../../scripts/agy_pdd_workflow.py` 并禁止主会话在启动工作流前预读 `spec-*.md` 全文或参考业务源码。
+
+### 修复
+- **加固子 Agent 显式模型路由**：移除 `fallback`、参数覆盖与 CLI 桥接链路中的模糊档位别名（`pro`/`flash`/`flash_lite`）回退，确保子 Agent 严格按显式模型名与强度执行。
+- **本地门禁客观采信、Surgeon 兄弟隔离与 `git HEAD` fail-closed 校验**：本地确定性门禁全绿时优先采信客观结果避免自报 `tests_passed=False` 误打回或误唤 Surgeon；Surgeon 注入兄弟文件隔离禁令并支持同包瞬态编译干扰一次退避重试；统一双端 `_is_path_in_git_head` 的 fail-closed 语义；收紧 StaticAST `silent_exception_swallow` 修复建议以明确传播输入校验与存储/IO 异常。
+
+### 基准与工程化
+- **刷新 `v2.3.2` 官方脱敏基线快照（`balanced` + `lean` 全量 18/18 PASS、`0 reboots`、`0` 次缓存击穿）**：
+  - 新增 [v2.3.2-balanced.md](benchmarks/baselines/v2.3.2-balanced.md)（[JSON](benchmarks/baselines/v2.3.2-balanced.json)）、[v2.3.2-lean.md](benchmarks/baselines/v2.3.2-lean.md)（[JSON](benchmarks/baselines/v2.3.2-lean.json)）与 [v2.3.2-discriminative.md](benchmarks/baselines/v2.3.2-discriminative.md)（[JSON](benchmarks/baselines/v2.3.2-discriminative.json)），保持既有无评审基线与 `economy` 基线不变；
+  - `lean` 在 `core` 正向 4 题较无评审 `baseline:neon-high` 降耗跃升至 **`-68.1%`**（`3,242.6k → 1,035.1k`）、提速 **`-52.6%`**（`794s → 376s`），较 `v2.2.1-lean` 再降耗 `-21.6%`、提速 `-24.4%`；在 `discriminative` 正向 2 题较 `neon-high` 降耗 **`-44.0%`**、较 `neon-medium` 降耗 **`-31.2%`**，`D-03` 73 文件迁移提速 `-25.5%`；
+  - `balanced` 在默认自带局部 P2 自动清零与自动提交下，`core` 正向 4 题仍较 `neon-high` 降耗 **`-22.0%`**、提速 **`-2.7%`**（`M-01` / `M-02` 缓存命中率跃升至 `80.2%` / `84.5%`）；`discriminative` 正向 2 题降耗 **`-17.3%`**、提速 **`-14.7%`**（`D-02` 命中率 `51.9% → 80.7%`，`D-03` 提速 `-15.5%`）。
+- **回归测试扩展至 40 组 E2E + 136 项基准单测**：`scripts/validate_plugin.py` 新增 Scenarios 37–40 完整覆盖显式路由加固、同仓并发隔离、12 会话审计优化及 2B/3B/L3–L5 与 Schema 锁模正反向回归。
+
 ## [v2.3.1] - 2026-12-29
 
 ### 修复
@@ -235,7 +258,8 @@
 ### 新增
 - 重构为 Cache-First、Tier-Routed（S/M/L）、0-Token 本地门禁与 0-Token Python Gatekeeper 双轴评审闭环架构。
 
-[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.3.1...main
+[Unreleased]: https://github.com/carrot1991/agy-pdd/compare/v2.3.2...main
+[v2.3.2]: https://github.com/carrot1991/agy-pdd/compare/v2.3.1...v2.3.2
 [v2.3.1]: https://github.com/carrot1991/agy-pdd/compare/v2.3.0...v2.3.1
 [v2.3.0]: https://github.com/carrot1991/agy-pdd/compare/v2.2.3...v2.3.0
 [v2.2.3]: https://github.com/carrot1991/agy-pdd/compare/v2.2.2...v2.2.3

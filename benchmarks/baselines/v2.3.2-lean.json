@@ -1,0 +1,767 @@
+{
+  "schema_version": "1.0",
+  "name": "v2.3.2-lean",
+  "created_at": "2027-01-02T04:31:19.785973+00:00",
+  "plugin_version": "2.3.1",
+  "git_commit": "6135014",
+  "arms": [
+    "pdd:lean"
+  ],
+  "cases": [
+    "L-01-tier-l-arch",
+    "M-01-tier-m-light",
+    "M-02-tier-m-heavy",
+    "S-01-tier-s-bugfix",
+    "X-01-review-r2-defect",
+    "X-02-skip-plan-p2-fix"
+  ],
+  "aggregates": {
+    "source_aggregates": {
+      "repeats": 1,
+      "by_case_arm": {
+        "L-01-tier-l-arch::pdd:lean": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 552330.6,
+            "p25": 552330.6,
+            "p75": 552330.6,
+            "min": 552330.6,
+            "max": 552330.6
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 178.8793,
+            "p25": 178.8793,
+            "p75": 178.8793,
+            "min": 178.8793,
+            "max": 178.8793
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.7056,
+            "p25": 0.7056,
+            "p75": 0.7056,
+            "min": 0.7056,
+            "max": 0.7056
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 552330.6,
+              "p25": 552330.6,
+              "p75": 552330.6,
+              "min": 552330.6,
+              "max": 552330.6
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 479748.75,
+              "p25": 479748.75,
+              "p75": 479748.75,
+              "min": 479748.75,
+              "max": 479748.75
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 834247.9,
+              "p25": 834247.9,
+              "p75": 834247.9,
+              "min": 834247.9,
+              "max": 834247.9
+            }
+          },
+          "case_id": "L-01-tier-l-arch",
+          "arm": "pdd:lean",
+          "expected_tier": "L"
+        },
+        "M-01-tier-m-light::pdd:lean": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 113568.8,
+            "p25": 113568.8,
+            "p75": 113568.8,
+            "min": 113568.8,
+            "max": 113568.8
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 48.8569,
+            "p25": 48.8569,
+            "p75": 48.8569,
+            "min": 48.8569,
+            "max": 48.8569
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.7046,
+            "p25": 0.7046,
+            "p75": 0.7046,
+            "min": 0.7046,
+            "max": 0.7046
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 113568.8,
+              "p25": 113568.8,
+              "p75": 113568.8,
+              "min": 113568.8,
+              "max": 113568.8
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 118527.5,
+              "p25": 118527.5,
+              "p75": 118527.5,
+              "min": 118527.5,
+              "max": 118527.5
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 147750.8,
+              "p25": 147750.8,
+              "p75": 147750.8,
+              "min": 147750.8,
+              "max": 147750.8
+            }
+          },
+          "case_id": "M-01-tier-m-light",
+          "arm": "pdd:lean",
+          "expected_tier": "M"
+        },
+        "M-02-tier-m-heavy::pdd:lean": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 311650.3,
+            "p25": 311650.3,
+            "p75": 311650.3,
+            "min": 311650.3,
+            "max": 311650.3
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 124.5306,
+            "p25": 124.5306,
+            "p75": 124.5306,
+            "min": 124.5306,
+            "max": 124.5306
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.7539,
+            "p25": 0.7539,
+            "p75": 0.7539,
+            "min": 0.7539,
+            "max": 0.7539
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 311650.3,
+              "p25": 311650.3,
+              "p75": 311650.3,
+              "min": 311650.3,
+              "max": 311650.3
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 329151.75,
+              "p25": 329151.75,
+              "p75": 329151.75,
+              "min": 329151.75,
+              "max": 329151.75
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 411832.3,
+              "p25": 411832.3,
+              "p75": 411832.3,
+              "min": 411832.3,
+              "max": 411832.3
+            }
+          },
+          "case_id": "M-02-tier-m-heavy",
+          "arm": "pdd:lean",
+          "expected_tier": "M"
+        },
+        "S-01-tier-s-bugfix::pdd:lean": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 57513.6,
+            "p25": 57513.6,
+            "p75": 57513.6,
+            "min": 57513.6,
+            "max": 57513.6
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 24.0068,
+            "p25": 24.0068,
+            "p75": 24.0068,
+            "min": 24.0068,
+            "max": 24.0068
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.5906,
+            "p25": 0.5906,
+            "p75": 0.5906,
+            "min": 0.5906,
+            "max": 0.5906
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 57513.6,
+              "p25": 57513.6,
+              "p75": 57513.6,
+              "min": 57513.6,
+              "max": 57513.6
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 59460.0,
+              "p25": 59460.0,
+              "p75": 59460.0,
+              "min": 59460.0,
+              "max": 59460.0
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 71283.6,
+              "p25": 71283.6,
+              "p75": 71283.6,
+              "min": 71283.6,
+              "max": 71283.6
+            }
+          },
+          "case_id": "S-01-tier-s-bugfix",
+          "arm": "pdd:lean",
+          "expected_tier": "S"
+        },
+        "X-01-review-r2-defect::pdd:lean": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 279095.0,
+            "p25": 279095.0,
+            "p75": 279095.0,
+            "min": 279095.0,
+            "max": 279095.0
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 90.5512,
+            "p25": 90.5512,
+            "p75": 90.5512,
+            "min": 90.5512,
+            "max": 90.5512
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.6634,
+            "p25": 0.6634,
+            "p75": 0.6634,
+            "min": 0.6634,
+            "max": 0.6634
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 279095.0,
+              "p25": 279095.0,
+              "p75": 279095.0,
+              "min": 279095.0,
+              "max": 279095.0
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 226673.5,
+              "p25": 226673.5,
+              "p75": 226673.5,
+              "min": 226673.5,
+              "max": 226673.5
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 432854.4,
+              "p25": 432854.4,
+              "p75": 432854.4,
+              "min": 432854.4,
+              "max": 432854.4
+            }
+          },
+          "case_id": "X-01-review-r2-defect",
+          "arm": "pdd:lean",
+          "expected_tier": "M"
+        },
+        "X-02-skip-plan-p2-fix::pdd:lean": {
+          "total_count": 1,
+          "pass_count": 1,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 1,
+            "median": 41325.8,
+            "p25": 41325.8,
+            "p75": 41325.8,
+            "min": 41325.8,
+            "max": 41325.8
+          },
+          "duration_seconds": {
+            "count": 1,
+            "median": 19.395,
+            "p25": 19.395,
+            "p75": 19.395,
+            "min": 19.395,
+            "max": 19.395
+          },
+          "cache_hit_rate": {
+            "count": 1,
+            "median": 0.509,
+            "p25": 0.509,
+            "p75": 0.509,
+            "min": 0.509,
+            "max": 0.509
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 1,
+              "median": 41325.8,
+              "p25": 41325.8,
+              "p75": 41325.8,
+              "min": 41325.8,
+              "max": 41325.8
+            },
+            "conservative_cache": {
+              "count": 1,
+              "median": 42093.0,
+              "p25": 42093.0,
+              "p75": 42093.0,
+              "min": 42093.0,
+              "max": 42093.0
+            },
+            "high_output_premium": {
+              "count": 1,
+              "median": 50223.8,
+              "p25": 50223.8,
+              "p75": 50223.8,
+              "min": 50223.8,
+              "max": 50223.8
+            }
+          },
+          "case_id": "X-02-skip-plan-p2-fix",
+          "arm": "pdd:lean",
+          "expected_tier": "M"
+        }
+      },
+      "by_arm": {
+        "pdd:lean": {
+          "total_count": 6,
+          "pass_count": 6,
+          "pass_at_1": 1.0,
+          "pass_at_k": 1.0,
+          "k": 1,
+          "weighted_eq_tokens": {
+            "count": 6,
+            "median": 196331.9,
+            "p25": 71527.4,
+            "p75": 303511.475,
+            "min": 41325.8,
+            "max": 552330.6
+          },
+          "duration_seconds": {
+            "count": 6,
+            "median": 69.704,
+            "p25": 30.2193,
+            "p75": 116.0358,
+            "min": 19.395,
+            "max": 178.8793
+          },
+          "cache_hit_rate": {
+            "count": 6,
+            "median": 0.684,
+            "p25": 0.6088,
+            "p75": 0.7054,
+            "min": 0.509,
+            "max": 0.7539
+          },
+          "sensitivity_eq_tokens": {
+            "standard": {
+              "count": 6,
+              "median": 196331.9,
+              "p25": 71527.4,
+              "p75": 303511.475,
+              "min": 41325.8,
+              "max": 552330.6
+            },
+            "conservative_cache": {
+              "count": 6,
+              "median": 172600.5,
+              "p25": 74226.875,
+              "p75": 303532.1875,
+              "min": 42093.0,
+              "max": 479748.75
+            },
+            "high_output_premium": {
+              "count": 6,
+              "median": 279791.55,
+              "p25": 90400.4,
+              "p75": 427598.875,
+              "min": 50223.8,
+              "max": 834247.9
+            }
+          },
+          "arm": "pdd:lean"
+        }
+      }
+    },
+    "records_count": 6,
+    "by_case_arm": {
+      "L-01-tier-l-arch::pdd:lean": {
+        "case_id": "L-01-tier-l-arch",
+        "arm": "pdd:lean",
+        "tier": "L",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 552330.6,
+        "sensitivity_eq_tokens": {
+          "standard": 552330.6,
+          "conservative_cache": 479748.75,
+          "high_output_premium": 834247.9
+        },
+        "duration_seconds": 178.879,
+        "phase_timings": {
+          "Phase 1": 36.21,
+          "Phase 2-3": 78.77,
+          "Phase 4": 52.8,
+          "Phase 5": 0.0
+        },
+        "calls": 15.0,
+        "eff_in": 177037.0,
+        "cold_start_in": 60857.0,
+        "cache_hit_rate": 0.7056,
+        "prefix_alignment_rate": 0.9766,
+        "reboots": 0.0,
+        "r1_pass_rate": 1.0,
+        "by_model": {
+          "gemini-4-neon-high": {
+            "model": "gemini-4-neon-high",
+            "input_tokens": 31926,
+            "cache_read_tokens": 23283,
+            "output_tokens": 7949,
+            "eff_in": 34254.3,
+            "cold_start_in": 23282,
+            "calls": 2,
+            "cache_hit_rate": 0.4217
+          },
+          "gemini-helium-high": {
+            "model": "gemini-helium-high",
+            "input_tokens": 100801,
+            "cache_read_tokens": 317946,
+            "output_tokens": 36029,
+            "eff_in": 132595.6,
+            "cold_start_in": 35434,
+            "calls": 10,
+            "cache_hit_rate": 0.7593
+          },
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 10088,
+            "cache_read_tokens": 991,
+            "output_tokens": 1481,
+            "eff_in": 10187.1,
+            "cold_start_in": 2141,
+            "calls": 3,
+            "cache_hit_rate": 0.0894
+          }
+        },
+        "failure_reasons": []
+      },
+      "M-01-tier-m-light::pdd:lean": {
+        "case_id": "M-01-tier-m-light",
+        "arm": "pdd:lean",
+        "tier": "M",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 113568.8,
+        "sensitivity_eq_tokens": {
+          "standard": 113568.8,
+          "conservative_cache": 118527.5,
+          "high_output_premium": 147750.8
+        },
+        "duration_seconds": 48.857,
+        "phase_timings": {
+          "Phase 2-3": 39.37,
+          "Phase 5": 0.0
+        },
+        "calls": 8.0,
+        "eff_in": 56598.8,
+        "cold_start_in": 18099.0,
+        "cache_hit_rate": 0.7046,
+        "prefix_alignment_rate": 0.9811,
+        "reboots": 0.0,
+        "r1_pass_rate": 1.0,
+        "by_model": {
+          "gemini-helium-high": {
+            "model": "gemini-helium-high",
+            "input_tokens": 39239,
+            "cache_read_tokens": 106498,
+            "output_tokens": 10356,
+            "eff_in": 49888.8,
+            "cold_start_in": 16326,
+            "calls": 5,
+            "cache_hit_rate": 0.7308
+          },
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 6458,
+            "cache_read_tokens": 2520,
+            "output_tokens": 1038,
+            "eff_in": 6710.0,
+            "cold_start_in": 1773,
+            "calls": 3,
+            "cache_hit_rate": 0.2807
+          }
+        },
+        "failure_reasons": []
+      },
+      "M-02-tier-m-heavy::pdd:lean": {
+        "case_id": "M-02-tier-m-heavy",
+        "arm": "pdd:lean",
+        "tier": "M",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 311650.3,
+        "sensitivity_eq_tokens": {
+          "standard": 311650.3,
+          "conservative_cache": 329151.75,
+          "high_output_premium": 411832.3
+        },
+        "duration_seconds": 124.531,
+        "phase_timings": {
+          "Phase 2-3": 85.89,
+          "Phase 4": 27.05,
+          "Phase 5": 0.0
+        },
+        "calls": 12.0,
+        "eff_in": 144680.3,
+        "cold_start_in": 43091.0,
+        "cache_hit_rate": 0.7539,
+        "prefix_alignment_rate": 0.9879,
+        "reboots": 0.0,
+        "r1_pass_rate": 1.0,
+        "by_model": {
+          "gemini-helium-high": {
+            "model": "gemini-helium-high",
+            "input_tokens": 103948,
+            "cache_read_tokens": 335086,
+            "output_tokens": 31918,
+            "eff_in": 137456.6,
+            "cold_start_in": 40970,
+            "calls": 9,
+            "cache_hit_rate": 0.7632
+          },
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 6802,
+            "cache_read_tokens": 4217,
+            "output_tokens": 1476,
+            "eff_in": 7223.7,
+            "cold_start_in": 2121,
+            "calls": 3,
+            "cache_hit_rate": 0.3827
+          }
+        },
+        "failure_reasons": []
+      },
+      "S-01-tier-s-bugfix::pdd:lean": {
+        "case_id": "S-01-tier-s-bugfix",
+        "arm": "pdd:lean",
+        "tier": "S",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 57513.6,
+        "sensitivity_eq_tokens": {
+          "standard": 57513.6,
+          "conservative_cache": 59460.0,
+          "high_output_premium": 71283.6
+        },
+        "duration_seconds": 24.007,
+        "phase_timings": {
+          "Phase 2-3": 15.78,
+          "Phase 5": 0.0
+        },
+        "calls": 7.0,
+        "eff_in": 34563.6,
+        "cold_start_in": 9537.0,
+        "cache_hit_rate": 0.5906,
+        "prefix_alignment_rate": 0.9453,
+        "reboots": 0.0,
+        "r1_pass_rate": 1.0,
+        "by_model": {
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 7418,
+            "cache_read_tokens": 0,
+            "output_tokens": 894,
+            "eff_in": 7418.0,
+            "cold_start_in": 1392,
+            "calls": 3,
+            "cache_hit_rate": 0.0
+          },
+          "gemini-helium-medium": {
+            "model": "gemini-helium-medium",
+            "input_tokens": 22788,
+            "cache_read_tokens": 43576,
+            "output_tokens": 3696,
+            "eff_in": 27145.6,
+            "cold_start_in": 8145,
+            "calls": 4,
+            "cache_hit_rate": 0.6566
+          }
+        },
+        "failure_reasons": []
+      },
+      "X-01-review-r2-defect::pdd:lean": {
+        "case_id": "X-01-review-r2-defect",
+        "arm": "pdd:lean",
+        "tier": "X",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 279095.0,
+        "sensitivity_eq_tokens": {
+          "standard": 279095.0,
+          "conservative_cache": 226673.5,
+          "high_output_premium": 432854.4
+        },
+        "duration_seconds": 90.551,
+        "phase_timings": {
+          "Phase 2-3": 41.62,
+          "Phase 4": 38.63,
+          "Phase 5": 0.0
+        },
+        "calls": 13.0,
+        "eff_in": 81896.2,
+        "cold_start_in": 24628.0,
+        "cache_hit_rate": 0.6634,
+        "prefix_alignment_rate": 0.9346,
+        "reboots": 0.0,
+        "r1_pass_rate": 0.0,
+        "by_model": {
+          "gemini-4-neon-medium": {
+            "model": "gemini-4-neon-medium",
+            "input_tokens": 25490,
+            "cache_read_tokens": 29494,
+            "output_tokens": 5141,
+            "eff_in": 28439.4,
+            "cold_start_in": 11684,
+            "calls": 3,
+            "cache_hit_rate": 0.5364
+          },
+          "gemini-helium-high": {
+            "model": "gemini-helium-high",
+            "input_tokens": 34444,
+            "cache_read_tokens": 105318,
+            "output_tokens": 11493,
+            "eff_in": 44975.8,
+            "cold_start_in": 11361,
+            "calls": 7,
+            "cache_hit_rate": 0.7536
+          },
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 8481,
+            "cache_read_tokens": 0,
+            "output_tokens": 1148,
+            "eff_in": 8481.0,
+            "cold_start_in": 1583,
+            "calls": 3,
+            "cache_hit_rate": 0.0
+          }
+        },
+        "failure_reasons": []
+      },
+      "X-02-skip-plan-p2-fix::pdd:lean": {
+        "case_id": "X-02-skip-plan-p2-fix",
+        "arm": "pdd:lean",
+        "tier": "X",
+        "total_count": 1,
+        "pass_count": 1,
+        "quality_gate_passed": true,
+        "weighted_eq_tokens": 41325.8,
+        "sensitivity_eq_tokens": {
+          "standard": 41325.8,
+          "conservative_cache": 42093.0,
+          "high_output_premium": 50223.8
+        },
+        "duration_seconds": 19.395,
+        "phase_timings": {
+          "Phase 2-3": 10.95,
+          "Phase 5": 0.0
+        },
+        "calls": 7.0,
+        "eff_in": 26495.8,
+        "cold_start_in": 10303.0,
+        "cache_hit_rate": 0.509,
+        "prefix_alignment_rate": 0.8071,
+        "reboots": 0.0,
+        "r1_pass_rate": 0.0,
+        "by_model": {
+          "gemini-helium-low": {
+            "model": "gemini-helium-low",
+            "input_tokens": 6262,
+            "cache_read_tokens": 2224,
+            "output_tokens": 1196,
+            "eff_in": 6484.4,
+            "cold_start_in": 1622,
+            "calls": 3,
+            "cache_hit_rate": 0.2621
+          },
+          "gemini-helium-medium": {
+            "model": "gemini-helium-medium",
+            "input_tokens": 17745,
+            "cache_read_tokens": 22664,
+            "output_tokens": 1770,
+            "eff_in": 20011.4,
+            "cold_start_in": 8681,
+            "calls": 4,
+            "cache_hit_rate": 0.5609
+          }
+        },
+        "failure_reasons": []
+      }
+    }
+  },
+  "sanitized": true
+}

@@ -8,7 +8,7 @@ description: >-
   planning, implementation, independent dual-axis review, and P0/P1-gated fix loops.
 ---
 
-# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.3.1）
+# AGY PDD（反重力拼多多 · 快/好/省）自动化研发闭环工作流（v2.3.2）
 
 当用户触发 `/agy-pdd <需求描述>` 时，按「**省（分级路由 + 前缀缓存 + 水位熔断）> 好（规范前置 + 0-Token 本地门禁 + 独立双轴评审）> 快（0-Token Gatekeeper + 分层 Diff + 增量复审）**」执行全自动研发闭环。
 
